@@ -13,6 +13,8 @@ node_modules
 .vscode*
 *__pycache__*
 .venv
+.s1-cache/
+artifacts/s1/
 
 # Local Codex session prompts and logs
 .codex-*

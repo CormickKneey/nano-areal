@@ -24,7 +24,7 @@ Session lifecycle:
 from __future__ import annotations
 
 import asyncio
-import json
+import math
 import secrets
 import uuid
 from dataclasses import dataclass, field
@@ -32,11 +32,14 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from openai import AsyncOpenAI
 
+from nano_areal.engine.messages import (
+    anthropic_request_to_openai,
+    openai_completion_to_messages_sse,
+)
 from nano_areal.engine.types import InteractionRecord, TrajectoryTensors
-
 
 # ---------------------------------------------------------------------------
 # Session state
@@ -89,6 +92,8 @@ class OpenAIProxyServer:
         self.app = FastAPI(title="nano-areal proxy")
         self._vllm: AsyncOpenAI | None = None
         self._server_task: asyncio.Task | None = None
+        self._server = None
+        self.expected_policy_version: int | None = None
 
         self._setup_routes()
 
@@ -102,7 +107,8 @@ class OpenAIProxyServer:
         self._vllm = AsyncOpenAI(
             base_url=self.vllm_base_url,
             api_key="EMPTY",
-            http_client=httpx.AsyncClient(timeout=120.0),
+            http_client=httpx.AsyncClient(timeout=600.0),
+            max_retries=0,
         )
 
         config = uvicorn.Config(
@@ -112,17 +118,18 @@ class OpenAIProxyServer:
             log_level="warning",
         )
         server = uvicorn.Server(config)
+        self._server = server
         self._server_task = asyncio.create_task(server.serve())
         # Give the server a moment to bind
         await asyncio.sleep(0.5)
 
     async def stop(self):
         if self._server_task:
-            self._server_task.cancel()
+            self._server.should_exit = True
             try:
-                await self._server_task
-            except asyncio.CancelledError:
-                pass
+                await asyncio.wait_for(self._server_task, timeout=10.0)
+            except asyncio.TimeoutError:
+                self._server_task.cancel()
         if self._vllm:
             await self._vllm.close()
 
@@ -139,8 +146,13 @@ class OpenAIProxyServer:
         if key != ADMIN_KEY:
             raise HTTPException(status_code=401, detail="Invalid admin key")
 
-    def _require_session(self, authorization: str | None) -> ProxySession:
-        key = (authorization or "").removeprefix("Bearer ").strip()
+    def _require_session(
+        self,
+        authorization: str | None,
+        x_api_key: str | None = None,
+    ) -> ProxySession:
+        # BFCL sends Authorization: Bearer. dsh sends x-api-key.
+        key = (x_api_key or "").strip() or (authorization or "").removeprefix("Bearer ").strip()
         sid = self._key_to_session.get(key)
         if not sid or sid not in self._sessions:
             raise HTTPException(status_code=401, detail="Invalid session key")
@@ -153,16 +165,12 @@ class OpenAIProxyServer:
     # Token capture helpers
     # ------------------------------------------------------------------
 
-    def _tokenize_messages(self, messages: list[dict]) -> list[int]:
+    def _tokenize_messages(self, messages: list[dict], tools=None) -> list[int]:
         """Tokenize a message list as prompt (add_generation_prompt=True)."""
-        try:
-            return self.tokenizer.apply_chat_template(
-                messages, tokenize=True, add_generation_prompt=True
-            )
-        except Exception:
-            # Fallback: plain concatenation
-            text = " ".join(m.get("content") or "" for m in messages)
-            return self.tokenizer(text, add_special_tokens=True).input_ids
+        return self.tokenizer.apply_chat_template(
+            messages, tools=tools, tokenize=True, add_generation_prompt=True,
+            return_dict=False,
+        )
 
     def _tokenize_text(self, text: str) -> list[int]:
         """Tokenize raw text without special tokens."""
@@ -206,10 +214,25 @@ class OpenAIProxyServer:
         async def chat_completions(
             request: Request,
             authorization: str | None = Header(default=None),
+            x_api_key: str | None = Header(default=None),
         ):
-            session = self._require_session(authorization)
+            session = self._require_session(authorization, x_api_key)
             body = await request.json()
             return await self._handle_chat_completion(body, session)
+
+        @app.post("/v1/messages")
+        async def messages(
+            request: Request,
+            authorization: str | None = Header(default=None),
+            x_api_key: str | None = Header(default=None),
+        ):
+            # dsh sdk-minimal posts Anthropic Messages here and requires SSE.
+            session = self._require_session(authorization, x_api_key)
+            body = await request.json()
+            openai_body = anthropic_request_to_openai(body)
+            payload = await self._handle_chat_completion(openai_body, session, return_payload=True)
+            sse = openai_completion_to_messages_sse(payload)
+            return StreamingResponse(iter([sse]), media_type="text/event-stream")
 
         @app.post("/rl/set_reward")
         async def set_reward(
@@ -253,6 +276,7 @@ class OpenAIProxyServer:
                     "response_mask": t.response_mask.tolist(),
                     "logprobs": t.logprobs.tolist(),
                     "reward": t.reward,
+                    "truncated": t.truncated,
                 }
                 for t in tensors
             ]
@@ -266,12 +290,15 @@ class OpenAIProxyServer:
     # ------------------------------------------------------------------
 
     async def _handle_chat_completion(
-        self, body: dict, session: ProxySession
-    ) -> JSONResponse:
+        self,
+        body: dict,
+        session: ProxySession,
+        return_payload: bool = False,
+    ) -> JSONResponse | dict:
         messages: list[dict] = body.get("messages", [])
 
         # 1. Tokenize prompt
-        prompt_ids = self._tokenize_messages(messages)
+        prompt_ids = self._tokenize_messages(messages, body.get("tools"))
 
         # 2. Find parent (for multi-turn reward discount tree)
         parent_id = self._find_parent_id(messages, session)
@@ -285,6 +312,7 @@ class OpenAIProxyServer:
             "top_p": body.get("top_p", 1.0),
             "logprobs": True,
             "top_logprobs": 1,
+            "extra_body": {"return_token_ids": True, "top_k": -1},
         }
         if body.get("tools"):
             vllm_kwargs["tools"] = body["tools"]
@@ -312,10 +340,39 @@ class OpenAIProxyServer:
         token_logprobs: list[float] = []
         if choice.logprobs and choice.logprobs.content:
             token_logprobs = [lp.logprob for lp in choice.logprobs.content]
-        # Pad/trim logprobs to match output_ids length
-        if len(token_logprobs) < len(output_ids):
-            token_logprobs += [0.0] * (len(output_ids) - len(token_logprobs))
-        token_logprobs = token_logprobs[: len(output_ids)]
+        exact = (response.model_extra or {}).get("nano_areal")
+        if exact is not None:
+            if (self.expected_policy_version is not None
+                    and exact.get("policy_version") != self.expected_policy_version):
+                raise HTTPException(502, "Backend policy version differs from rollout version")
+            prompt_ids = exact["prompt_token_ids"]
+            output_ids = exact["completion_token_ids"]
+            token_logprobs = exact["token_logprobs"]
+            expected_prompt = self.tokenizer.apply_chat_template(
+                messages, tools=body.get("tools"), tokenize=True,
+                add_generation_prompt=True, return_dict=False,
+            )
+            if prompt_ids != expected_prompt:
+                raise HTTPException(502, "Backend prompt tokenization differs from proxy")
+        elif getattr(response, "prompt_token_ids", None) is not None:
+            backend_prompt = response.prompt_token_ids
+            output_ids = getattr(choice, "token_ids", None)
+            if backend_prompt != prompt_ids:
+                raise HTTPException(502, "Backend prompt tokenization differs from proxy")
+            if self.expected_policy_version is not None:
+                raise HTTPException(502, "Backend does not report a policy version")
+            prompt_ids = backend_prompt
+            if (response.usage is None
+                    or response.usage.prompt_tokens != len(prompt_ids)
+                    or output_ids is None
+                    or response.usage.completion_tokens != len(output_ids)):
+                raise HTTPException(502, "Backend token IDs differ from usage")
+        else:
+            raise HTTPException(502, "Trajectories require exact backend token IDs")
+        if not output_ids or len(token_logprobs) != len(output_ids):
+            raise HTTPException(502, "Missing or misaligned behavior logprobs")
+        if not all(math.isfinite(value) and value <= 0 for value in token_logprobs):
+            raise HTTPException(502, "Invalid behavior logprobs")
 
         # 5. Build full sequence: prompt + output
         full_ids = prompt_ids + output_ids
@@ -343,17 +400,33 @@ class OpenAIProxyServer:
             response_content=content,
             tool_calls=tool_calls_dict,
             parent_id=parent_id,
+            finish_reason=_finish_reason(choice.finish_reason),
         )
         session.interactions[rid] = rec
         session._last_id = rid
 
-        # 8. Return standard ChatCompletion JSON to agent
-        return JSONResponse(content=response.model_dump())
+        # 8. Return standard ChatCompletion JSON, or the payload for Messages SSE.
+        payload = response.model_dump()
+        reasoning = getattr(choice.message, "reasoning_content", None)
+        if reasoning and payload.get("choices"):
+            payload["choices"][0].setdefault("message", {})["reasoning_content"] = reasoning
+        if return_payload:
+            return payload
+        return JSONResponse(content=payload)
 
 
 # ---------------------------------------------------------------------------
 # Reward backpropagation + trajectory assembly
 # ---------------------------------------------------------------------------
+
+def _finish_reason(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    enum_value = getattr(value, "value", None)
+    return enum_value if isinstance(enum_value, str) else str(value)
+
 
 def _build_trajectories(
     session: ProxySession,
@@ -417,7 +490,7 @@ class OpenAIProxyClient:
     async def __aenter__(self):
         self._http = httpx.AsyncClient(
             base_url=self.proxy_base_url,
-            timeout=30.0,
+            timeout=600.0,
         )
         r = await self._http.post(
             "/rl/start_session",
@@ -432,10 +505,11 @@ class OpenAIProxyClient:
     async def __aexit__(self, *args):
         if self._http and self.session_id:
             try:
-                await self._http.post(
+                ended = await self._http.post(
                     "/rl/end_session",
                     headers={"Authorization": f"Bearer {self.api_key}"},
                 )
+                ended.raise_for_status()
                 r = await self._http.post(
                     "/export_trajectories",
                     headers={"Authorization": f"Bearer {ADMIN_KEY}"},
@@ -449,11 +523,15 @@ class OpenAIProxyClient:
                         response_mask=torch.tensor(t["response_mask"], dtype=torch.float),
                         logprobs=torch.tensor(t["logprobs"], dtype=torch.float),
                         reward=t["reward"],
+                        truncated=t.get("truncated", False),
                     )
                     for t in r.json()
                 ]
             except Exception:
-                pass
+                if not args or args[0] is None:
+                    raise
+            finally:
+                await self._http.aclose()
         if self._http:
             await self._http.aclose()
 
@@ -468,18 +546,20 @@ class OpenAIProxyClient:
         self._discount = discount
         assert self._http and self.api_key
         if isinstance(rewards, (int, float)):
-            await self._http.post(
+            response = await self._http.post(
                 "/rl/set_reward",
                 headers={"Authorization": f"Bearer {self.api_key}"},
                 json={"reward": float(rewards)},
             )
+            response.raise_for_status()
         else:
             for rid, r in rewards.items():
-                await self._http.post(
+                response = await self._http.post(
                     "/rl/set_reward",
                     headers={"Authorization": f"Bearer {self.api_key}"},
                     json={"interaction_id": rid, "reward": float(r)},
                 )
+                response.raise_for_status()
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
