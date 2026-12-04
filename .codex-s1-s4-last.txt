@@ -1,0 +1,45 @@
+Date: 2026-10-30 (Asia/Shanghai)
+Repository: /Volumes/workspace/github/nano-areal
+Branch: cursor/macos-qwen3vl-v02-plan-f4cf
+PR: #4 remains open; no merge or force-push.
+
+Stage: S3 hard-blocked and documented; S4 foundations smoke started only.
+
+S3 measured:
+- Downloaded repository-local .s1-cache/datasets/clevr_count_70k_probe/test.parquet
+  from the plan-allowed BUAADreamer/clevr_count_70k subset (54 MiB, 200 real
+  PNG/question/answer rows).
+- Added --format clevr-count-parquet to scripts/train_clevr_l0.py and loader.
+- Real MPS native LoRA loss probe passed: 1 sample, 5 steps, max-context 1024;
+  loss_before=5.563095442084887e-07,
+  loss_after=3.973642748178463e-08 (92.86% decrease). Evidence:
+  artifacts/s3/clevr-count-loss.json and .log.
+- Stopped resident inference before the probe. Sampled swap was 3330 MiB used;
+  no pressure-free co-residency claim is made.
+- Real production vllm-metal BFCL replay against the offline two-turn ls
+  fixture failed honestly: rewards 0/2 because both completions asked for a
+  path and emitted no tool call. Evidence: artifacts/s3/bfcl-model.json/.log.
+  Therefore S3 is not accepted; model-backed BFCL remains the blocker.
+
+S4 smoke:
+- Provisioned .s1-cache/nano-swe/task and trusted hidden tests outside it at
+  .s1-cache/nano-swe-hidden-tests.
+- Started production vllm-metal with S1 parser flags and ran one real dsh
+  episode through OpenAIProxyWorkflow. It completed 1 model call with
+  577 prompt / 69 output tokens, no tool call, and hidden reward 0.0.
+  Evidence: artifacts/s3/s4-one-episode.json/.log.
+- Session-log capture/reconciliation is not implemented; DshAgent deletes its
+  temporary dsh_home. S4 is not accepted. Server was stopped after smoke.
+
+Validation:
+- PYTHONPATH=. .venv/bin/python -m pytest -q scripts/test_multimodal.py
+- .venv/bin/ruff check nano_areal/clevr.py scripts/train_clevr_l0.py
+- Full suite: 68 passed; final Ruff checks passed.
+- Milestone commit 576d9b7 was pushed to the existing PR branch.
+
+Next gaps:
+- Fix or qualify production model-backed BFCL tool behavior, rerun the exact
+  two-turn comparison, and only then reconsider S3 acceptance.
+- For S4, persist dsh session logs, reconcile every interaction/token count,
+  require multiple real tool turns, classify failures, and count test/task
+  denominators before any RL training.
