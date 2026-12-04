@@ -1,6 +1,30 @@
 # S3 multimodal foundation: October 30, 2026
 
-## Status: hard-blocked, not S3 acceptance
+## Status: measured S3 gates pass after prompt correction
+
+### Current result: unchanged BFCL 2/2, October 30
+
+The production hermes probe now returns real `ls(path=".")` calls on both
+unchanged user turns, `List files` and `Again`, with unchanged schemas,
+ground truth, automatic tool choice, temperature 0 and 128 output tokens.
+The general system prompt now tells the agent to execute actionable requests,
+defines the default filesystem directory as `.`, and preserves arguments on
+repeat requests. It contains no fixture-specific user strings or expected
+function names. Merely defining a default directory without the execution
+instruction reached only 1/2; that failed diagnostic is retained too.
+
+Reproduce with the production server command in `docs/s4-foundations.md`:
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/probe_bfcl_tools.py --parser hermes \
+  --output artifacts/s3/bfcl-action-hermes-replay.json
+```
+
+Evidence: `artifacts/s3/bfcl-cwd-hermes.json` (1/2) and
+`artifacts/s3/bfcl-action-hermes.json` (2/2). The CLEVR-count loss-drop
+measurement below is unchanged. These measured S3 gates now pass; this does
+not establish broader BFCL accuracy or S4 training readiness. Earlier blocked
+results below are historical, not the current result.
 
 ### Follow-up: parser correction and unchanged fixture, October 30
 
@@ -121,7 +145,7 @@ PYTHONPATH=. .venv/bin/python scripts/train_clevr_l0.py \
 Run this **without a resident inference server** first. The smallest real
 probe command above is the one used for the measured result.
 
-## BFCL model-backed gate
+## Historical BFCL model-backed failure
 
 The offline two-turn `ls` fixture still passes with its fake provider, but the
 same two-turn fixture was sent to the production vllm-metal completion path.
@@ -136,8 +160,9 @@ logged probe: vllm-metal server with `--enable-auto-tool-choice
 --tool-call-parser qwen3_xml`, one `ls(path)` tool, user turns `List files`
 and `Again`, `temperature=0`, and `max_tokens=128`.
 
-S3 therefore remains hard-blocked on model-backed BFCL behavior. The CLEVR
-gate is green; fake-provider BFCL tests do not replace this failure.
+At that milestone S3 was hard-blocked on model-backed BFCL behavior. The
+current successful unchanged comparison is documented at the top; fake-provider
+BFCL tests and explicit-path diagnostics did not replace that requirement.
 
 To reproduce production image transport, launch the S1 server with
 `--kv-cache-memory-bytes 1342177280` in place of
@@ -148,9 +173,14 @@ PYTHONPATH=. .venv/bin/python scripts/probe_vllm_http.py --proxy-image \
   --output artifacts/s3/vllm-image-proxy.json
 ```
 
-## S4 next command: one real tool task, not training
+## Historical S4 no-tool smoke (superseded)
 
-No multi-hour S4 run was started. Because S3 is hard-blocked and documented,
+The current implementation, actual HumanEval task attempts, durable session
+capture, deadline correction, and accounting failures are documented in
+[S4 foundations](s4-foundations.md). The current bounded coding gate passes;
+full S4 training remains unaccepted.
+
+No multi-hour S4 run was started. While S3 was still hard-blocked,
 the foundations smoke was run without starting RL training. A local nano-swe
 task checkout, its prompt, and a trusted hidden-test directory **outside** the
 checkout were provisioned. Start the production server with the S1 tool-parser
@@ -204,7 +234,7 @@ This is only a foundation smoke, not S4 acceptance. Before claiming S4,
 persist/reconcile dsh session logs against each proxy interaction, require
 real tool calls and multiple turns, classify timeouts/failures, count
 task/test denominators, and run the actual nano-swe hidden suite. The current
-agent deletes temporary dsh homes, so session-log capture still needs
-implementation. Withheld host-side tests are not an OS sandbox. Production
+agent deleted temporary dsh homes at that milestone; opt-in capture is now
+implemented in the S4 follow-up. Withheld host-side tests are not an OS sandbox. Production
 adapter/version synchronization for training also remains unverified; do not
 substitute the completed digit bandit for these gates.

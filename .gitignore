@@ -17,6 +17,7 @@ node_modules
 artifacts/s1/
 artifacts/s2/
 artifacts/s3/
+artifacts/s4/
 
 # Local Codex session prompts and logs
 .codex-*

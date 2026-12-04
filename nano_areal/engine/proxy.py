@@ -27,6 +27,7 @@ import asyncio
 import math
 import secrets
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -53,6 +54,9 @@ class ProxySession:
     interactions: dict[str, InteractionRecord] = field(default_factory=dict)
     _last_id: str | None = field(default=None, repr=False)
     active: bool = True
+    pending: set[asyncio.Task] = field(default_factory=set, repr=False)
+    requests: list[dict] = field(default_factory=list)
+    policy_identity: tuple[str, int] | None = None
 
     def last_interaction(self) -> InteractionRecord | None:
         return self.interactions.get(self._last_id) if self._last_id else None
@@ -97,6 +101,7 @@ class OpenAIProxyServer:
         self._server_task: asyncio.Task | None = None
         self._server = None
         self.expected_policy_version: int | None = None
+        self.policy_binding = None
 
         self._setup_routes()
 
@@ -121,20 +126,31 @@ class OpenAIProxyServer:
             log_level="warning",
         )
         server = uvicorn.Server(config)
+        server.capture_signals = nullcontext
         self._server = server
         self._server_task = asyncio.create_task(server.serve())
         # Give the server a moment to bind
         await asyncio.sleep(0.5)
 
     async def stop(self):
+        for session in tuple(self._sessions.values()):
+            await self._close_session(session)
         if self._server_task:
             self._server.should_exit = True
             try:
                 await asyncio.wait_for(self._server_task, timeout=10.0)
             except asyncio.TimeoutError:
                 self._server_task.cancel()
+                await asyncio.gather(self._server_task, return_exceptions=True)
         if self._vllm:
             await self._vllm.close()
+
+    async def _close_session(self, session: ProxySession):
+        session.active = False
+        pending = tuple(session.pending)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
 
     @property
     def base_url(self) -> str:
@@ -221,7 +237,7 @@ class OpenAIProxyServer:
         ):
             session = self._require_session(authorization, x_api_key)
             body = await request.json()
-            return await self._handle_chat_completion(body, session)
+            return await self._dispatch_completion(body, session)
 
         @app.post("/v1/messages")
         async def messages(
@@ -236,7 +252,9 @@ class OpenAIProxyServer:
                 openai_body = anthropic_request_to_openai(body)
             except ValueError as error:
                 raise HTTPException(422, str(error)) from error
-            payload = await self._handle_chat_completion(openai_body, session, return_payload=True)
+            payload = await self._dispatch_completion(
+                openai_body, session, return_payload=True
+            )
             sse = openai_completion_to_messages_sse(payload)
             return StreamingResponse(iter([sse]), media_type="text/event-stream")
 
@@ -257,8 +275,8 @@ class OpenAIProxyServer:
         @app.post("/rl/end_session")
         async def end_session(authorization: str | None = Header(default=None)):
             session = self._require_session(authorization)
-            session.active = False
-            return {"ok": True}
+            await self._close_session(session)
+            return {"ok": True, "requests": session.requests}
 
         @app.post("/export_trajectories")
         async def export_trajectories(
@@ -273,8 +291,14 @@ class OpenAIProxyServer:
             session = self._sessions.get(session_id)
             if not session:
                 raise HTTPException(status_code=404, detail="Session not found")
+            if session.active or session.pending:
+                raise HTTPException(
+                    409, "End the session before exporting trajectories"
+                )
 
-            tensors = _build_trajectories(session, discount)
+            tensors = [] if body.get("discard", False) else _build_trajectories(
+                session, discount
+            )
             # Serialize tensors to lists for JSON transport
             result = [
                 {
@@ -283,6 +307,8 @@ class OpenAIProxyServer:
                     "logprobs": t.logprobs.tolist(),
                     "reward": t.reward,
                     "truncated": t.truncated,
+                    "policy_model": t.policy_model,
+                    "policy_version": t.policy_version,
                     "pixel_values": (
                         t.pixel_values.tolist() if t.pixel_values is not None else None
                     ),
@@ -301,6 +327,28 @@ class OpenAIProxyServer:
     # Core: intercept, tokenize, forward, capture
     # ------------------------------------------------------------------
 
+    async def _dispatch_completion(
+        self, body: dict, session: ProxySession, return_payload: bool = False,
+    ):
+        if not session.active:
+            raise HTTPException(401, "Session has ended")
+        task = asyncio.current_task()
+        entry = {"session_id": session.session_id, "status": "pending"}
+        session.requests.append(entry)
+        session.pending.add(task)
+        try:
+            result = await self._handle_chat_completion(body, session, return_payload)
+            entry.update(status="response-ready", response_id=session._last_id)
+            return result
+        except asyncio.CancelledError:
+            entry["status"] = "cancelled"
+            raise
+        except Exception as error:
+            entry.update(status="failed", error_type=type(error).__name__)
+            raise
+        finally:
+            session.pending.discard(task)
+
     async def _handle_chat_completion(
         self,
         body: dict,
@@ -308,6 +356,12 @@ class OpenAIProxyServer:
         return_payload: bool = False,
     ) -> JSONResponse | dict:
         messages: list[dict] = body.get("messages", [])
+        binding = self.policy_binding
+        identity = (binding.model, binding.version) if binding else None
+        if session.interactions and session.policy_identity != identity:
+            raise HTTPException(409, "Policy changed inside an active session")
+        session.policy_identity = identity
+        expected_version = self.expected_policy_version
 
         # 1. Tokenize prompt
         pixel_values, image_grid_thw = None, None
@@ -344,6 +398,11 @@ class OpenAIProxyServer:
             vllm_kwargs["tool_choice"] = body.get("tool_choice", "auto")
 
         response = await self._vllm.chat.completions.create(**vllm_kwargs)
+        if binding is not None:
+            try:
+                binding.verify_response(response.model, expected_version)
+            except ValueError as error:
+                raise HTTPException(502, str(error)) from error
 
         # 4. Capture output tokens and logprobs
         choice = response.choices[0]
@@ -381,7 +440,8 @@ class OpenAIProxyServer:
             output_ids = getattr(choice, "token_ids", None)
             if backend_prompt != prompt_ids:
                 raise HTTPException(502, "Backend prompt tokenization differs from proxy")
-            if self.expected_policy_version is not None:
+            if (self.expected_policy_version is not None
+                    and self.policy_binding is None):
                 raise HTTPException(502, "Backend does not report a policy version")
             prompt_ids = backend_prompt
             if (response.usage is None
@@ -425,6 +485,8 @@ class OpenAIProxyServer:
             finish_reason=_finish_reason(choice.finish_reason),
             pixel_values=pixel_values,
             image_grid_thw=image_grid_thw,
+            policy_model=(binding.model if binding else None),
+            policy_version=(binding.version if binding else None),
         )
         session.interactions[rid] = rec
         session._last_id = rid
@@ -503,6 +565,7 @@ class OpenAIProxyClient:
     def __init__(self, proxy_base_url: str):
         self.proxy_base_url = proxy_base_url
         self.session_id: str | None = None
+        self.request_audit: list[dict] = []
         self.api_key: str | None = None
         self.trajectories: list[TrajectoryTensors] = []
         self._http: httpx.AsyncClient | None = None
@@ -534,10 +597,14 @@ class OpenAIProxyClient:
                     headers={"Authorization": f"Bearer {self.api_key}"},
                 )
                 ended.raise_for_status()
+                self.request_audit = ended.json().get("requests", [])
                 r = await self._http.post(
                     "/export_trajectories",
                     headers={"Authorization": f"Bearer {ADMIN_KEY}"},
-                    json={"session_id": self.session_id, "discount": self._discount},
+                    json={
+                        "session_id": self.session_id, "discount": self._discount,
+                        "discard": bool(args and args[0] is not None),
+                    },
                 )
                 r.raise_for_status()
                 import torch
@@ -548,6 +615,8 @@ class OpenAIProxyClient:
                         logprobs=torch.tensor(t["logprobs"], dtype=torch.float),
                         reward=t["reward"],
                         truncated=t.get("truncated", False),
+                        policy_model=t.get("policy_model"),
+                        policy_version=t.get("policy_version"),
                         pixel_values=(torch.tensor(t["pixel_values"], dtype=torch.float32)
                                       if t.get("pixel_values") is not None else None),
                         image_grid_thw=(torch.tensor(t["image_grid_thw"], dtype=torch.long)
