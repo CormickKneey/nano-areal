@@ -17,3 +17,10 @@ node_modules
 artifacts/s1/
 artifacts/s2/
 artifacts/s3/
+
+# Local Codex session prompts and logs
+.codex-*
+codex-*.log
+codex-*-last.txt
+# Keep the authoritative tracked closeout if present
+!.codex-s1-s4-last.txt
