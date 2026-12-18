@@ -23,13 +23,17 @@ from nano_areal.battlegrounds.cards import CardDatabase
 from nano_areal.battlegrounds.executor import (
     BoardGeometry,
     DryRunExecutor,
+    LocalMacExecutor,
     Point,
     VMHttpExecutor,
     action_to_commands,
     bezier_path,
+    check_accessibility_trusted,
+    detect_hearthstone_window_bounds,
 )
 from nano_areal.battlegrounds.playbook import PlaybookStore
 from nano_areal.battlegrounds.power_log import (
+    DEFAULT_POWER_LOG_DIRS,
     BattlegroundsState,
     HandCardState,
     HeroState,
@@ -37,6 +41,7 @@ from nano_areal.battlegrounds.power_log import (
     PowerLogParser,
     PowerLogTailer,
     check_log_config,
+    discover_default_power_log,
     discover_latest_power_log,
 )
 from nano_areal.battlegrounds.reward import (
@@ -60,7 +65,7 @@ from nano_areal.battlegrounds.telemetry import (
     VALID_TRAINING_ALGORITHMS,
     SupabaseTelemetryClient,
 )
-from scripts.bg_smoke_check import run_smoke_check
+from scripts.bg_smoke_check import _print_human, run_smoke_check
 from scripts.bg_vm_executor import create_server as create_vm_server
 from scripts.run_bg_online_rl import (
     build_arg_parser,
@@ -1471,5 +1476,359 @@ def test_smoke_check_readonly(tmp_path: Path):
     assert report["utm_vm"]["macos_utm_exists"] is True
     assert report["log_config"]["ready"] is True
     assert report["latest_power_log"]["found"] is False
+    assert "accessibility_trusted" in report
+    assert "hearthstone_window" in report
+    assert isinstance(report["hearthstone_window"]["found"], bool)
     # Read-only guarantee: log.config untouched
     assert fake_cfg.read_text(encoding="utf-8") == "[Power]\nFilePrinting=True\n"
+
+
+# ---------------------------------------------------------------------------
+# 9. Dynamic Hearthstone Window Detection, Accessibility & Multi-Dir Logs
+# ---------------------------------------------------------------------------
+
+
+class _MockQuartz:
+    kCGWindowListOptionOnScreenOnly = 1
+    kCGNullWindowID = 0
+    kCGEventSourceStateCombinedSessionState = 0
+    kCGAnyInputEventType = 0xFFFFFFFF
+    kCGMouseButtonLeft = 0
+    kCGHIDEventTap = 0
+    kCGEventMouseMoved = 5
+    kCGEventLeftMouseDown = 1
+    kCGEventLeftMouseUp = 2
+    kCGEventLeftMouseDragged = 6
+
+    def __init__(self, windows: list[dict[str, Any]], idle_s: float = 12.5):
+        self.windows = windows
+        self.idle_s = idle_s
+        self.posted_events: list[tuple[int, tuple[float, float]]] = []
+
+    def CGWindowListCopyWindowInfo(
+        self, options: int, window_id: int
+    ) -> list[dict[str, Any]]:
+        assert options == self.kCGWindowListOptionOnScreenOnly
+        assert window_id == self.kCGNullWindowID
+        return list(self.windows)
+
+    def CGEventSourceSecondsSinceLastEventType(
+        self, state_id: int, event_type: int
+    ) -> float:
+        return self.idle_s
+
+    def CGEventCreateMouseEvent(
+        self,
+        source: Any,
+        event_type: int,
+        point: tuple[float, float],
+        button: int,
+    ) -> tuple[int, tuple[float, float]]:
+        return (event_type, point)
+
+    def CGEventPost(self, tap: int, event: tuple[int, tuple[float, float]]) -> None:
+        self.posted_events.append(event)
+
+
+def test_detect_hearthstone_window_bounds_and_accessibility(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    noise_and_real_windows = [
+        # System menu bar / Window Server noise
+        {
+            "kCGWindowLayer": 2147483630,
+            "kCGWindowOwnerName": "Window Server",
+            "kCGWindowBounds": {"X": 0.0, "Y": 0.0, "Width": 2560.0, "Height": 1440.0},
+        },
+        # Another app at layer 0 (larger than Hearthstone, must be ignored)
+        {
+            "kCGWindowLayer": 0,
+            "kCGWindowOwnerName": "Finder",
+            "kCGWindowBounds": {"X": 0.0, "Y": 25.0, "Width": 2000.0, "Height": 1200.0},
+        },
+        # Hearthstone non-zero layer overlay (must be ignored)
+        {
+            "kCGWindowLayer": 25,
+            "kCGWindowOwnerName": "Hearthstone",
+            "kCGWindowBounds": {
+                "X": 100.0,
+                "Y": 100.0,
+                "Width": 1920.0,
+                "Height": 1080.0,
+            },
+        },
+        # Hearthstone tiny popup below 400x300 threshold (must be ignored)
+        {
+            "kCGWindowLayer": 0,
+            "kCGWindowOwnerName": "Hearthstone",
+            "kCGWindowBounds": {"X": 50.0, "Y": 50.0, "Width": 320.0, "Height": 200.0},
+        },
+        # Smaller valid Hearthstone helper window
+        {
+            "kCGWindowLayer": 0,
+            "kCGWindowOwnerName": "Hearthstone",
+            "kCGWindowBounds": {"X": 40.0, "Y": 60.0, "Width": 640.0, "Height": 480.0},
+        },
+        # Real observed Mac Mini windowed Hearthstone bounds
+        {
+            "kCGWindowLayer": 0,
+            "kCGWindowOwnerName": "Hearthstone",
+            "kCGWindowBounds": {
+                "X": 288.0,
+                "Y": 147.0,
+                "Width": 1428.0,
+                "Height": 991.0,
+            },
+        },
+    ]
+
+    geom = detect_hearthstone_window_bounds(_MockQuartz(noise_and_real_windows))
+    assert geom is not None
+    assert geom.width == 1428.0
+    assert geom.height == 963.0  # 991.0 - 28.0 titlebar
+    assert geom.offset_x == 288.0
+    assert geom.offset_y == 175.0  # 147.0 + 28.0 titlebar
+
+    # Fullscreen window at y == 0 skips titlebar subtraction
+    fullscreen_q = _MockQuartz(
+        [
+            {
+                "kCGWindowLayer": 0,
+                "kCGWindowOwnerName": "hearthstone",
+                "kCGWindowBounds": {
+                    "X": 0.0,
+                    "Y": 0.0,
+                    "Width": 1920.0,
+                    "Height": 1080.0,
+                },
+            }
+        ]
+    )
+    fs_geom = detect_hearthstone_window_bounds(fullscreen_q)
+    assert fs_geom is not None
+    assert fs_geom.width == 1920.0
+    assert fs_geom.height == 1080.0
+    assert fs_geom.offset_x == 0.0
+    assert fs_geom.offset_y == 0.0
+
+    # Localized Chinese owner name matches
+    cn_q = _MockQuartz(
+        [
+            {
+                "kCGWindowLayer": 0,
+                "kCGWindowOwnerName": "炉石传说",
+                "kCGWindowBounds": {
+                    "X": 100.0,
+                    "Y": 80.0,
+                    "Width": 1280.0,
+                    "Height": 748.0,
+                },
+            }
+        ]
+    )
+    cn_geom = detect_hearthstone_window_bounds(cn_q)
+    assert cn_geom is not None
+    assert cn_geom.width == 1280.0
+    assert cn_geom.height == 720.0
+    assert cn_geom.offset_x == 100.0
+    assert cn_geom.offset_y == 108.0
+
+    # No matching window returns None
+    assert (
+        detect_hearthstone_window_bounds(
+            _MockQuartz(
+                [
+                    {
+                        "kCGWindowLayer": 0,
+                        "kCGWindowOwnerName": "Terminal",
+                        "kCGWindowBounds": {
+                            "X": 0.0,
+                            "Y": 25.0,
+                            "Width": 1200.0,
+                            "Height": 800.0,
+                        },
+                    }
+                ]
+            )
+        )
+        is None
+    )
+
+    # Accessibility check returns None on non-macOS
+    monkeypatch.setattr("nano_areal.battlegrounds.executor.sys.platform", "linux")
+    assert check_accessibility_trusted() is None
+
+
+def test_local_mac_executor_auto_geometry_refresh_and_health(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    mock_quartz = _MockQuartz(
+        [
+            {
+                "kCGWindowLayer": 0,
+                "kCGWindowOwnerName": "Hearthstone",
+                "kCGWindowBounds": {
+                    "X": 288.0,
+                    "Y": 147.0,
+                    "Width": 1428.0,
+                    "Height": 991.0,
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr(
+        "nano_areal.battlegrounds.executor.check_accessibility_trusted", lambda: True
+    )
+
+    state = BattlegroundsState(turn=1, phase="recruiting", gold=0, tavern_tier=1)
+    end_turn = next(
+        a for a in generate_legal_actions(state) if a.action_type == "END_TURN"
+    )
+
+    async def _run():
+        # 1. Default geometry=None -> auto_detect_window=True
+        executor = LocalMacExecutor(min_jitter_ms=0, max_jitter_ms=0)
+        assert executor.auto_detect_window is True
+        monkeypatch.setattr(executor, "_import_quartz", lambda: mock_quartz)
+
+        health = await executor.health()
+        assert health["ok"] is True
+        assert health["accessibility_trusted"] is True
+        assert health["hearthstone_window"] == {
+            "width": 1428.0,
+            "height": 963.0,
+            "offset_x": 288.0,
+            "offset_y": 175.0,
+        }
+
+        res = await executor.execute_action(end_turn, state)
+        assert res.ok is True
+        expected_geom = BoardGeometry(1428.0, 963.0, 288.0, 175.0)
+        expected_pt = expected_geom.end_turn_button()
+        assert executor.geometry.to_dict() == expected_geom.to_dict()
+        assert res.commands[0].x1 == expected_pt.x
+        assert res.commands[0].y1 == expected_pt.y
+        mouse_downs = [
+            pt
+            for ev_type, pt in mock_quartz.posted_events
+            if ev_type == mock_quartz.kCGEventLeftMouseDown
+        ]
+        assert mouse_downs[-1] == (expected_pt.x, expected_pt.y)
+
+        # 2. Moving the window updates geometry dynamically on the next action
+        mock_quartz.windows = [
+            {
+                "kCGWindowLayer": 0,
+                "kCGWindowOwnerName": "Hearthstone",
+                "kCGWindowBounds": {
+                    "X": 100.0,
+                    "Y": 50.0,
+                    "Width": 1280.0,
+                    "Height": 748.0,
+                },
+            }
+        ]
+        res2 = await executor.execute_action(end_turn, state)
+        assert res2.ok is True
+        assert executor.geometry.to_dict() == {
+            "width": 1280.0,
+            "height": 720.0,
+            "offset_x": 100.0,
+            "offset_y": 78.0,
+        }
+
+        # 3. Explicit geometry -> auto_detect_window=False (geometry stays pinned)
+        fixed_geom = BoardGeometry(1600.0, 900.0, 10.0, 20.0)
+        fixed_exec = LocalMacExecutor(
+            geometry=fixed_geom, min_jitter_ms=0, max_jitter_ms=0
+        )
+        assert fixed_exec.auto_detect_window is False
+        monkeypatch.setattr(fixed_exec, "_import_quartz", lambda: mock_quartz)
+        res3 = await fixed_exec.execute_action(end_turn, state)
+        assert res3.ok is True
+        assert fixed_exec.geometry.to_dict() == fixed_geom.to_dict()
+        fixed_pt = fixed_geom.end_turn_button()
+        assert (res3.commands[0].x1, res3.commands[0].y1) == (fixed_pt.x, fixed_pt.y)
+
+    asyncio.run(_run())
+
+
+def test_discover_default_power_log_multi_dir_and_tailer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    # Verify default fallback list includes the two /Volumes/workspace paths
+    assert Path("/Volumes/workspace/Hearthstone/Logs") in DEFAULT_POWER_LOG_DIRS
+    assert Path("/Volumes/workspace/Game/Hearthstone/Logs") in DEFAULT_POWER_LOG_DIRS
+
+    dir_home = tmp_path / "home_logs"
+    dir_ws = tmp_path / "workspace_hs_logs"
+    dir_game = tmp_path / "workspace_game_hs_logs"
+    dir_missing = tmp_path / "does_not_exist"
+
+    (dir_home / "Hearthstone_2026_12_10_01_00_00").mkdir(parents=True)
+    (dir_ws / "Hearthstone_2026_12_19_06_20_00").mkdir(parents=True)
+    (dir_game / "Hearthstone_2026_12_15_12_00_00").mkdir(parents=True)
+
+    log_home = dir_home / "Hearthstone_2026_12_10_01_00_00" / "Power.log"
+    log_ws = dir_ws / "Hearthstone_2026_12_19_06_20_00" / "Power.log"
+    log_game = dir_game / "Hearthstone_2026_12_15_12_00_00" / "Power.log"
+
+    log_home.write_text("old home log\n", encoding="utf-8")
+    os.utime(log_home, (1000, 1000))
+    log_game.write_text("older game log\n", encoding="utf-8")
+    os.utime(log_game, (2000, 2000))
+    log_ws.write_text(REALISTIC_POWER_LOG, encoding="utf-8")
+    os.utime(log_ws, (3000, 3000))
+
+    # Picks newest by mtime across all existing directories
+    assert (
+        discover_default_power_log([dir_missing, dir_home, dir_ws, dir_game]) == log_ws
+    )
+
+    # Monkeypatch DEFAULT_POWER_LOG_DIRS to test Tailer & smoke check defaults
+    monkeypatch.setattr(
+        "nano_areal.battlegrounds.power_log.DEFAULT_POWER_LOG_DIRS",
+        (dir_home, dir_ws, dir_game),
+    )
+    assert discover_default_power_log() == log_ws
+    assert discover_latest_power_log(None) == log_ws
+
+    # PowerLogTailer(None) uses discover_default_power_log()
+    tailer_default = PowerLogTailer(None)
+    assert tailer_default.current_log_path() == log_ws
+    events = tailer_default.poll_once()
+    assert any(e.kind == "game_started" for e in events)
+    assert tailer_default.state.phase == "recruiting"
+
+    # Explicit watch_path continues to watch only the specified directory
+    tailer_explicit = PowerLogTailer(dir_home)
+    assert tailer_explicit.current_log_path() == log_home
+
+    # bg_smoke_check uses discover_default_power_log() when power_log_dir is None
+    monkeypatch.setattr(
+        "scripts.bg_smoke_check.check_accessibility_trusted", lambda: True
+    )
+    monkeypatch.setattr(
+        "scripts.bg_smoke_check.detect_hearthstone_window_bounds",
+        lambda: BoardGeometry(1428.0, 963.0, 288.0, 175.0),
+    )
+    report = run_smoke_check(
+        hs_path=tmp_path,
+        utm_dir=tmp_path,
+        log_config_path=tmp_path / "missing_log.config",
+        power_log_dir=None,
+    )
+    assert report["latest_power_log"]["found"] is True
+    assert report["latest_power_log"]["path"] == str(log_ws)
+    assert report["accessibility_trusted"] is True
+    assert report["hearthstone_window"] == {
+        "found": True,
+        "width": 1428.0,
+        "height": 963.0,
+        "offset_x": 288.0,
+        "offset_y": 175.0,
+    }
+    _print_human(report)
+    out = capsys.readouterr().out
+    assert "Accessibility trust" in out
+    assert "1428x963 at (288, 175)" in out

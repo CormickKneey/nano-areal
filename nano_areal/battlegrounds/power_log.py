@@ -6,15 +6,21 @@ import asyncio
 import os
 import re
 import uuid
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Literal
+from typing import Any, Literal
 
 from nano_areal.battlegrounds.cards import CardDatabase
 
 Phase = Literal["lobby", "hero_select", "recruiting", "combat", "game_over"]
 
 DEFAULT_MACOS_LOG_DIR = Path.home() / "Library" / "Logs" / "Hearthstone"
+DEFAULT_POWER_LOG_DIRS: tuple[Path, ...] = (
+    DEFAULT_MACOS_LOG_DIR,
+    Path("/Volumes/workspace/Hearthstone/Logs"),
+    Path("/Volumes/workspace/Game/Hearthstone/Logs"),
+)
 
 # Standard Hearthstone Battlegrounds initial upgrade costs per target tavern tier
 DEFAULT_UPGRADE_COSTS: dict[int, int] = {
@@ -449,22 +455,20 @@ class LogEvent:
     detail: dict[str, Any] = field(default_factory=dict)
 
 
-def discover_latest_power_log(path: Path | str | None = None) -> Path | None:
-    """Locate the latest Hearthstone Power.log file.
+def _mtime_sort_key(path: Path) -> tuple[float, str]:
+    try:
+        return (path.stat().st_mtime, str(path))
+    except OSError:
+        return (-1.0, str(path))
 
-    Supports:
-    - An explicit path to a `Power.log` file.
-    - A directory containing `Power.log` directly.
-    - A Hearthstone Logs directory (local `~/Library/Logs/Hearthstone/` or a
-      VirtioFS VM shared folder) containing timestamped `Hearthstone_*` subdirs.
-    """
-    target = Path(path).expanduser() if path is not None else DEFAULT_MACOS_LOG_DIR
+
+def _collect_power_logs(target: Path) -> list[Path]:
     if target.is_file():
-        return target
+        return [target]
     if not target.exists():
-        return None
-    direct = target / "Power.log"
+        return []
     candidates: list[Path] = []
+    direct = target / "Power.log"
     if direct.is_file():
         candidates.append(direct)
     try:
@@ -474,11 +478,57 @@ def discover_latest_power_log(path: Path | str | None = None) -> Path | None:
                 if log_file.is_file():
                     candidates.append(log_file)
     except OSError:
-        return direct if direct.is_file() else None
+        return candidates
+    return candidates
+
+
+def discover_default_power_log(
+    search_dirs: Sequence[Path | str] | None = None,
+) -> Path | None:
+    """Locate the newest Hearthstone Power.log across default macOS log directories.
+
+    Searches `~/Library/Logs/Hearthstone`, `/Volumes/workspace/Hearthstone/Logs`,
+    and `/Volumes/workspace/Game/Hearthstone/Logs` (or custom `search_dirs`),
+    picking the most recently modified `Power.log` across all existing directories.
+    """
+    dirs = (
+        [Path(d).expanduser() for d in search_dirs]
+        if search_dirs is not None
+        else [Path(d).expanduser() for d in DEFAULT_POWER_LOG_DIRS]
+    )
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for base in dirs:
+        for log_file in _collect_power_logs(base):
+            if log_file not in seen:
+                seen.add(log_file)
+                candidates.append(log_file)
     if not candidates:
         return None
     # Prefer the most recently modified Power.log (path tie-breaker).
-    candidates.sort(key=lambda p: (p.stat().st_mtime, str(p)), reverse=True)
+    candidates.sort(key=_mtime_sort_key, reverse=True)
+    return candidates[0]
+
+
+def discover_latest_power_log(path: Path | str | None = None) -> Path | None:
+    """Locate the latest Hearthstone Power.log file.
+
+    Supports:
+    - `None`: searches all default macOS log directories via
+      `discover_default_power_log()`.
+    - An explicit path to a `Power.log` file.
+    - A directory containing `Power.log` directly.
+    - A Hearthstone Logs directory (local `~/Library/Logs/Hearthstone/` or a
+      VirtioFS VM shared folder) containing timestamped `Hearthstone_*` subdirs.
+    """
+    if path is None:
+        return discover_default_power_log()
+    target = Path(path).expanduser()
+    candidates = _collect_power_logs(target)
+    if not candidates:
+        return None
+    # Prefer the most recently modified Power.log (path tie-breaker).
+    candidates.sort(key=_mtime_sort_key, reverse=True)
     return candidates[0]
 
 
@@ -1237,8 +1287,8 @@ class PowerLogTailer:
         poll_interval_s: float = 0.2,
         from_end: bool = False,
     ):
-        self.watch_path = (
-            Path(watch_path).expanduser() if watch_path else DEFAULT_MACOS_LOG_DIR
+        self.watch_path: Path | None = (
+            Path(watch_path).expanduser() if watch_path is not None else None
         )
         self.parser = parser or PowerLogParser()
         self.poll_interval_s = poll_interval_s
@@ -1252,8 +1302,13 @@ class PowerLogTailer:
     def state(self) -> BattlegroundsState:
         return self.parser.state
 
+    def _discover_log(self) -> Path | None:
+        if self.watch_path is None:
+            return discover_default_power_log()
+        return discover_latest_power_log(self.watch_path)
+
     def _switch_file_if_needed(self) -> Path | None:
-        latest = discover_latest_power_log(self.watch_path)
+        latest = self._discover_log()
         if latest is None:
             return None
         try:
@@ -1313,7 +1368,7 @@ class PowerLogTailer:
                 await asyncio.sleep(self.poll_interval_s)
 
     def current_log_path(self) -> Path | None:
-        return self._active_file or discover_latest_power_log(self.watch_path)
+        return self._active_file or self._discover_log()
 
 
 def check_log_config(config_path: Path | str | None = None) -> dict[str, Any]:
