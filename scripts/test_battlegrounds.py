@@ -54,7 +54,12 @@ from nano_areal.battlegrounds.state_prompt import (
     generate_legal_actions,
     parse_decision,
 )
-from nano_areal.battlegrounds.telemetry import TABLE_COLUMNS, SupabaseTelemetryClient
+from nano_areal.battlegrounds.telemetry import (
+    TABLE_COLUMNS,
+    VALID_AGENT_PHASES,
+    VALID_TRAINING_ALGORITHMS,
+    SupabaseTelemetryClient,
+)
 from scripts.bg_smoke_check import run_smoke_check
 from scripts.bg_vm_executor import create_server as create_vm_server
 from scripts.run_bg_online_rl import (
@@ -805,12 +810,16 @@ def test_battlegrounds_agent_dry_run_and_telemetry_contract(tmp_path: Path):
                 peak_memory_gb=1.2,
             )
 
-            # Verify exact column contract for ALL 5 Supabase tables
+            # Verify exact column contract & CHECK constraints for ALL 5 Supabase tables
             tables_seen: set[str] = set()
             for method, table, payload in pushed_requests:
                 assert method == "POST"
                 assert table in TABLE_COLUMNS
                 assert set(payload.keys()) == set(TABLE_COLUMNS[table])
+                if table == "bg_agent_status":
+                    assert payload["phase"] in VALID_AGENT_PHASES
+                if table == "bg_training_steps":
+                    assert payload["algorithm"] in VALID_TRAINING_ALGORITHMS
                 tables_seen.add(table)
             assert tables_seen == set(TABLE_COLUMNS.keys())
 
@@ -850,8 +859,129 @@ def test_telemetry_noops_remote_when_env_unset(
             executor_mode="dry-run",
         )
         assert client.remote_errors == []
-        assert len(client.read_table("bg_agent_status")) == 1
+        rows = client.read_table("bg_agent_status")
+        assert len(rows) == 1
+        assert rows[0]["phase"] in VALID_AGENT_PHASES
         await client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_telemetry_enforces_supabase_check_constraints(tmp_path: Path):
+    expected_phases = {"offline", "matching", "recruiting", "combat", "training"}
+    expected_algorithms = {"grpo", "dr_grpo", "cispo", "gspo"}
+    assert VALID_AGENT_PHASES == expected_phases
+    assert VALID_TRAINING_ALGORITHMS == expected_algorithms
+
+    pushed_requests: list[tuple[str, dict[str, Any]]] = []
+
+    def _mock_transport(request: httpx.Request) -> httpx.Response:
+        table = request.url.path.rsplit("/", 1)[-1]
+        pushed_requests.append((table, json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(201)
+
+    async def _run():
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(_mock_transport))
+        client = SupabaseTelemetryClient(
+            tmp_path / "check_constraints.sqlite3",
+            supabase_url="https://example.supabase.co",
+            service_role_key="test-key",
+            http_client=mock_http,
+        )
+        try:
+            # Explicit defensive mappings + all canonical phases + unknown fallbacks
+            phase_cases = [
+                ("offline", False, "offline"),
+                ("matching", True, "matching"),
+                ("recruiting", True, "recruiting"),
+                ("combat", True, "combat"),
+                ("training", True, "training"),
+                ("stopped", False, "offline"),
+                ("stopped", True, "offline"),
+                ("starting_inference", True, "matching"),
+                ("lobby", True, "matching"),
+                ("game_over", True, "matching"),
+                ("hero_select", True, "matching"),
+                ("unexpected_phase", False, "offline"),
+                ("unexpected_phase", True, "matching"),
+            ]
+            for raw_phase, is_live, expected_phase in phase_cases:
+                row = await client.upsert_agent_status(
+                    phase=raw_phase,
+                    is_live=is_live,
+                    policy_version="v0",
+                    training_step=0,
+                    uptime_seconds=5.0,
+                    executor_mode="dry-run",
+                )
+                assert row["phase"] == expected_phase
+                assert row["phase"] in expected_phases
+
+            # Defensive algorithm mapping (drgrpo -> dr_grpo) + all canonical names
+            algo_cases = [
+                (1, "grpo", "grpo"),
+                (2, "dr_grpo", "dr_grpo"),
+                (3, "drgrpo", "dr_grpo"),
+                (4, "cispo", "cispo"),
+                (5, "gspo", "gspo"),
+            ]
+            for step_num, raw_algo, expected_algo in algo_cases:
+                step_row = await client.insert_training_step(
+                    step=step_num,
+                    policy_version=f"v{step_num}",
+                    parent_version=f"v{step_num - 1}",
+                    algorithm=raw_algo,
+                    matches_included=2,
+                    turns_included=6,
+                    policy_loss=0.1,
+                    kl_divergence=0.002,
+                    avg_reward=0.25,
+                    avg_advantage=0.0,
+                    avg_placement=3.5,
+                    duration_seconds=1.0,
+                    peak_memory_gb=1.1,
+                )
+                assert step_row["algorithm"] == expected_algo
+                assert step_row["algorithm"] in expected_algorithms
+
+            with pytest.raises(ValueError, match="Unsupported telemetry algorithm"):
+                await client.insert_training_step(
+                    step=99,
+                    policy_version="v99",
+                    parent_version="v5",
+                    algorithm="ppo",
+                    matches_included=1,
+                    turns_included=2,
+                    policy_loss=0.1,
+                    kl_divergence=0.001,
+                    avg_reward=0.0,
+                    avg_advantage=0.0,
+                    avg_placement=4.0,
+                    duration_seconds=1.0,
+                    peak_memory_gb=1.0,
+                )
+
+            # Verify every remote HTTP payload satisfied Supabase CHECK constraints
+            status_payloads = [
+                p for tbl, p in pushed_requests if tbl == "bg_agent_status"
+            ]
+            step_payloads = [
+                p for tbl, p in pushed_requests if tbl == "bg_training_steps"
+            ]
+            assert len(status_payloads) == len(phase_cases)
+            assert len(step_payloads) == len(algo_cases)
+            assert all(p["phase"] in expected_phases for p in status_payloads)
+            assert all(p["algorithm"] in expected_algorithms for p in step_payloads)
+
+            # Verify local SQLite rows also match
+            sqlite_steps = client.read_table("bg_training_steps")
+            assert {r["algorithm"] for r in sqlite_steps} == expected_algorithms
+            sqlite_status = client.read_table("bg_agent_status")
+            assert len(sqlite_status) == 1
+            assert sqlite_status[0]["phase"] in expected_phases
+        finally:
+            await client.aclose()
+            await mock_http.aclose()
 
     asyncio.run(_run())
 
@@ -895,7 +1025,20 @@ def test_online_rl_runner_dry_run_cycle(tmp_path: Path):
         step = summary["training_steps"][0]
         assert step["policy_version"] == "v1"
         assert step["parent_version"] == "v0"
+        assert step["algorithm"] == "dr_grpo"
         assert step["matches_included"] == 2
+
+        # Verify persisted shutdown status uses 'offline' (never 'stopped')
+        telemetry = SupabaseTelemetryClient(
+            tmp_path / "bg_run" / "battlegrounds.sqlite3"
+        )
+        status_rows = telemetry.read_table("bg_agent_status")
+        assert len(status_rows) == 1
+        assert status_rows[0]["phase"] == "offline"
+        assert status_rows[0]["is_live"] == 0
+        step_rows = telemetry.read_table("bg_training_steps")
+        assert len(step_rows) == 1
+        assert step_rows[0]["algorithm"] == "dr_grpo"
     finally:
         srv.shutdown()
         srv.server_close()

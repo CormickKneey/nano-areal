@@ -107,6 +107,61 @@ TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# Supabase CHECK constraint allow-lists (20261218093000_add_bg_rl_dashboard.sql)
+VALID_AGENT_PHASES: frozenset[str] = frozenset(
+    {"offline", "matching", "recruiting", "combat", "training"}
+)
+VALID_TRAINING_ALGORITHMS: frozenset[str] = frozenset(
+    {"grpo", "dr_grpo", "cispo", "gspo"}
+)
+
+_AGENT_PHASE_ALIASES: dict[str, str] = {
+    "stopped": "offline",
+    "stop": "offline",
+    "shutdown": "offline",
+    "idle": "offline",
+    "lobby": "matching",
+    "starting_inference": "matching",
+    "starting": "matching",
+    "game_over": "matching",
+    "hero_select": "matching",
+}
+
+_TRAINING_ALGORITHM_ALIASES: dict[str, str] = {
+    "grpo": "grpo",
+    "dr_grpo": "dr_grpo",
+    "drgrpo": "dr_grpo",
+    "dr-grpo": "dr_grpo",
+    "cispo": "cispo",
+    "gspo": "gspo",
+}
+
+
+def normalize_agent_phase(phase: str, *, is_live: bool = False) -> str:
+    """Normalize agent status phase to Supabase bg_agent_status CHECK values."""
+    key = str(phase).strip().lower()
+    if key in VALID_AGENT_PHASES:
+        return key
+    if key in _AGENT_PHASE_ALIASES:
+        return _AGENT_PHASE_ALIASES[key]
+    fallback = "matching" if is_live else "offline"
+    logger.warning(
+        "Unknown bg_agent_status phase %r; falling back to %r", phase, fallback
+    )
+    return fallback
+
+
+def normalize_telemetry_algorithm(algorithm: str) -> str:
+    """Normalize RL algorithm to match Supabase bg_training_steps CHECK constraint."""
+    key = str(algorithm).strip().lower()
+    normalized = _TRAINING_ALGORITHM_ALIASES.get(key)
+    if normalized is None:
+        raise ValueError(
+            f"Unsupported telemetry algorithm {algorithm!r}; "
+            f"expected one of {sorted(VALID_TRAINING_ALGORITHMS)}"
+        )
+    return normalized
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -163,7 +218,11 @@ class SupabaseTelemetryClient:
                 """
                 CREATE TABLE IF NOT EXISTS bg_agent_status (
                     id TEXT PRIMARY KEY,
-                    phase TEXT NOT NULL,
+                    phase TEXT NOT NULL CHECK (
+                        phase IN (
+                            'offline', 'matching', 'recruiting', 'combat', 'training'
+                        )
+                    ),
                     is_live INTEGER NOT NULL,
                     stream_youtube_id TEXT,
                     mmr INTEGER,
@@ -220,7 +279,9 @@ class SupabaseTelemetryClient:
                     step INTEGER PRIMARY KEY,
                     policy_version TEXT NOT NULL,
                     parent_version TEXT,
-                    algorithm TEXT NOT NULL,
+                    algorithm TEXT NOT NULL CHECK (
+                        algorithm IN ('grpo', 'dr_grpo', 'cispo', 'gspo')
+                    ),
                     matches_included INTEGER NOT NULL,
                     turns_included INTEGER NOT NULL,
                     policy_loss REAL,
@@ -346,9 +407,10 @@ class SupabaseTelemetryClient:
         updated_at: str | None = None,
     ) -> dict[str, Any]:
         stats = self.recent_match_stats(20)
+        normalized_phase = normalize_agent_phase(phase, is_live=bool(is_live))
         payload = {
             "id": "primary",
-            "phase": phase,
+            "phase": normalized_phase,
             "is_live": bool(is_live),
             "stream_youtube_id": stream_youtube_id,
             "mmr": mmr,
@@ -557,11 +619,12 @@ class SupabaseTelemetryClient:
         peak_memory_gb: float,
         created_at: str | None = None,
     ) -> dict[str, Any]:
+        normalized_algorithm = normalize_telemetry_algorithm(algorithm)
         payload = {
             "step": int(step),
             "policy_version": str(policy_version),
             "parent_version": parent_version,
-            "algorithm": algorithm,
+            "algorithm": normalized_algorithm,
             "matches_included": int(matches_included),
             "turns_included": int(turns_included),
             "policy_loss": round(float(policy_loss), 6),

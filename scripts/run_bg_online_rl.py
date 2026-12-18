@@ -39,7 +39,10 @@ from nano_areal.battlegrounds.executor import create_executor
 from nano_areal.battlegrounds.playbook import PlaybookStore
 from nano_areal.battlegrounds.power_log import PowerLogTailer
 from nano_areal.battlegrounds.reward import build_turn_group_ids
-from nano_areal.battlegrounds.telemetry import SupabaseTelemetryClient
+from nano_areal.battlegrounds.telemetry import (
+    SupabaseTelemetryClient,
+    normalize_telemetry_algorithm,
+)
 from nano_areal.engine.proxy import OpenAIProxyServer, OpenAIProxyWorkflow
 
 ALGORITHM_MAP: dict[str, str] = {
@@ -398,7 +401,7 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
             cycle += 1
             version_label = f"v{policy_version}"
             await telemetry.upsert_agent_status(
-                phase="starting_inference",
+                phase="matching",
                 is_live=True,
                 stream_youtube_id=args.stream_youtube_id,
                 policy_version=version_label,
@@ -615,7 +618,9 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 step=training_step,
                 policy_version=new_label,
                 parent_version=parent_label,
-                algorithm=normalize_algorithm(args.algorithm),
+                algorithm=normalize_telemetry_algorithm(
+                    normalize_algorithm(args.algorithm)
+                ),
                 matches_included=len(cycle_placements) or args.update_every_matches,
                 turns_included=cycle_turns,
                 policy_loss=train_stats["policy_loss"],
@@ -633,7 +638,7 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
             )
 
         await telemetry.upsert_agent_status(
-            phase="stopped",
+            phase="offline",
             is_live=False,
             stream_youtube_id=args.stream_youtube_id,
             policy_version=f"v{policy_version}",

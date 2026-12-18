@@ -2,11 +2,15 @@
 # Hardware-accelerated 720p@24fps YouTube Live RTMP streamer for macOS (VideoToolbox).
 #
 # Usage:
+#   # Verify your avfoundation screen capture device index first:
+#   #   ffmpeg -f avfoundation -list_devices true -i ""
+#   # Note: On Macs with Continuity / Studio cameras, screen capture devices are
+#   # often `[3] Capture screen 0` / `[4] Capture screen 1` rather than index 1.
 #   export YOUTUBE_STREAM_KEY="xxxx-xxxx-xxxx-xxxx-xxxx"
-#   ./scripts/bg_stream_youtube.sh
+#   VIDEO_DEVICE="3" ./scripts/bg_stream_youtube.sh
 #
 # Optional overrides:
-#   VIDEO_DEVICE="1"         # avfoundation screen capture device index (check via: ffmpeg -f avfoundation -list_devices true -i "")
+#   VIDEO_DEVICE="1"         # avfoundation screen capture index (verify via: ffmpeg -f avfoundation -list_devices true -i ""; often 3/4 on Macs with Continuity/Studio cameras)
 #   AUDIO_DEVICE="none"      # audio input index or "none" (generates silent AAC track required by YouTube)
 #   FPS="24"
 #   VIDEO_BITRATE="2500k"
