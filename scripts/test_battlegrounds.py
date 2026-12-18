@@ -1264,6 +1264,134 @@ def test_telemetry_postgres_strict_type_coercions_and_error_detail(
     asyncio.run(_run())
 
 
+def test_agent_upserts_bg_matches_before_bg_turns_fk(tmp_path: Path):
+    srv, thread, base_url = _start_mock_openai()
+    events: list[tuple[str, dict[str, Any]]] = []
+    seen_matches: set[str] = set()
+
+    def _fk_enforcing_transport(request: httpx.Request) -> httpx.Response:
+        table = request.url.path.rsplit("/", 1)[-1]
+        body = json.loads(request.content.decode("utf-8"))
+        if table == "bg_matches":
+            seen_matches.add(body["id"])
+        elif table == "bg_turns" and body["match_id"] not in seen_matches:
+            return httpx.Response(
+                409,
+                text=(
+                    '{"code":"23503","message":"insert on table \\"bg_turns\\" '
+                    'violates foreign key constraint \\"bg_turns_match_id_fkey\\""}'
+                ),
+            )
+        events.append((table, body))
+        return httpx.Response(201)
+
+    async def _run():
+        mock_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(_fk_enforcing_transport)
+        )
+        telemetry = SupabaseTelemetryClient(
+            tmp_path / "fk_order.sqlite3",
+            supabase_url="https://example.supabase.co",
+            service_role_key="test-key",
+            http_client=mock_http,
+        )
+        try:
+            # 1. Dry-run interactive simulator path
+            agent_sim = BattlegroundsAgent(
+                executor=DryRunExecutor(),
+                telemetry=telemetry,
+                policy_version="v0",
+            )
+            await agent_sim.run(
+                {"mode": "dry-run", "seed": 11, "max_turns": 2},
+                base_url=base_url,
+                api_key="test-key",
+            )
+            assert agent_sim.last_match_summary is not None
+            sim_match_id = agent_sim.last_match_summary.match_id
+
+            # 2. Dry-run Power.log replay path
+            agent_replay = BattlegroundsAgent(
+                executor=DryRunExecutor(),
+                telemetry=telemetry,
+                policy_version="v0",
+            )
+            await agent_replay.run(
+                {
+                    "mode": "dry-run",
+                    "match_id": "bg-replay-fk-test",
+                    "power_log_lines": (
+                        REALISTIC_POWER_LOG + REALISTIC_POWER_LOG_PHASE2
+                    ).splitlines(),
+                },
+                base_url=base_url,
+                api_key="test-key",
+            )
+
+            # 3. Live tailer path
+            log_dir = tmp_path / "live_logs" / "Hearthstone_2026_12_18_21_00_00"
+            log_dir.mkdir(parents=True)
+            power_log = log_dir / "Power.log"
+            power_log.write_text(REALISTIC_POWER_LOG, encoding="utf-8")
+            tailer = PowerLogTailer(tmp_path / "live_logs", poll_interval_s=0.01)
+
+            class _LiveExecutor(DryRunExecutor):
+                async def execute_action(self, action: Any, state: Any) -> Any:
+                    res = await super().execute_action(action, state)
+                    # Advance game to game_over after the first action
+                    if len(self.history) == 1:
+                        with power_log.open("a", encoding="utf-8") as fh:
+                            fh.write(REALISTIC_POWER_LOG_PHASE2)
+                    return res
+
+            agent_live = BattlegroundsAgent(
+                executor=_LiveExecutor(),
+                tailer=tailer,
+                telemetry=telemetry,
+                policy_version="v0",
+                action_settle_s=0.01,
+            )
+            await agent_live.run(
+                {"mode": "live"},
+                base_url=base_url,
+                api_key="test-key",
+            )
+            assert agent_live.last_match_summary is not None
+            live_match_id = agent_live.last_match_summary.match_id
+
+            # Zero FK violations across all 3 paths
+            assert telemetry.remote_errors == []
+
+            # For every match_id, first bg_matches upsert must precede first bg_turns
+            # insert, and a final bg_matches upsert must populate ended_at.
+            for mid in (sim_match_id, "bg-replay-fk-test", live_match_id):
+                match_indices = [
+                    i
+                    for i, (tbl, body) in enumerate(events)
+                    if tbl == "bg_matches" and body["id"] == mid
+                ]
+                turn_indices = [
+                    i
+                    for i, (tbl, body) in enumerate(events)
+                    if tbl == "bg_turns" and body["match_id"] == mid
+                ]
+                assert len(match_indices) >= 2, f"Expected start+end upsert for {mid}"
+                assert len(turn_indices) >= 1, f"Expected turns for {mid}"
+                assert match_indices[0] < turn_indices[0]
+                assert events[match_indices[0]][1]["ended_at"] is None
+                assert events[match_indices[-1]][1]["ended_at"] is not None
+        finally:
+            await telemetry.aclose()
+            await mock_http.aclose()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
+
+
 # ---------------------------------------------------------------------------
 # 8. Online RL Runner Dry-Run Cycle & Step 0 Smoke Check Tests
 # ---------------------------------------------------------------------------
