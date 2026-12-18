@@ -14,6 +14,17 @@ from fastapi import FastAPI, Header, HTTPException
 from nano_areal.engine.multimodal import has_images, prepare_single_image
 
 
+def to_mx_array(value, mx):
+    """Convert an MLX array, PyTorch tensor, or array-like to `mx.array`."""
+    if isinstance(value, mx.array):
+        return value
+    if hasattr(value, "detach"):
+        return mx.array(value.detach().cpu().numpy())
+    import numpy as np
+
+    return mx.array(np.asarray(value))
+
+
 def prepare_completion_inputs(processor, messages: list[dict], tools=None):
     """Prepare prompt token IDs and optional single-image tensors for MLX."""
     if has_images(messages):
@@ -159,12 +170,8 @@ def create_app(model_path: Path, adapter_path: Path, max_context: int = 2048):
             "logits_processors": [lambda tokens, logits: logits.astype(mx.float32)],
         }
         if pixel_values is not None and image_grid_thw is not None:
-            gen_kwargs["pixel_values"] = mx.array(
-                pixel_values.detach().cpu().numpy()
-            )
-            gen_kwargs["image_grid_thw"] = mx.array(
-                image_grid_thw.detach().cpu().numpy()
-            )
+            gen_kwargs["pixel_values"] = to_mx_array(pixel_values, mx)
+            gen_kwargs["image_grid_thw"] = to_mx_array(image_grid_thw, mx)
             gen_kwargs["mask"] = mx.ones((1, len(prompt_ids)), dtype=mx.int32)
         result = collect_tokens(
             stream_generate(

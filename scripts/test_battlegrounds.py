@@ -2149,12 +2149,33 @@ def test_bg_executor_app_bundle_and_daemon_frame_interrupt(tmp_path: Path):
 def test_multimodal_messages_duplex_hud_and_drgrpo_runner(tmp_path: Path):
     from types import SimpleNamespace
 
+    import numpy as np
+
     from nano_areal.battlegrounds.duplex import (
         build_hybrid_multimodal_prompt,
         build_visual_ui_prompt,
     )
-    from nano_areal.engine.mlx_server import prepare_completion_inputs
+    from nano_areal.engine.mlx_server import (
+        prepare_completion_inputs,
+        to_mx_array,
+    )
     from nano_areal.engine.multimodal import has_images, prepare_single_image
+
+    # 0. Verify to_mx_array handles mx.array, torch.Tensor, and ndarray/list
+
+    class _FakeMXArray:
+        def __init__(self, data: Any):
+            self.data = np.asarray(data)
+
+    fake_mx = SimpleNamespace(array=_FakeMXArray)
+    already_mx = _FakeMXArray([[1, 2]])
+    assert to_mx_array(already_mx, fake_mx) is already_mx
+    from_torch = to_mx_array(torch.tensor([[3.0, 4.0]]), fake_mx)
+    assert isinstance(from_torch, _FakeMXArray)
+    assert from_torch.data.tolist() == [[3.0, 4.0]]
+    from_list = to_mx_array([[1, 22, 40]], fake_mx)
+    assert isinstance(from_list, _FakeMXArray)
+    assert from_list.data.tolist() == [[1, 22, 40]]
 
     # 1. Multimodal prompt builders satisfy prepare_single_image & mlx_server helper
     jpeg = _solid_jpeg((110, 140, 190))
