@@ -1,4 +1,4 @@
-"""Loopback-only, text-only MLX fallback; not a production vllm-metal server."""
+"""Loopback-only MLX fallback supporting text and single-image Qwen3-VL prompts."""
 
 from __future__ import annotations
 
@@ -10,6 +10,51 @@ import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException
+
+from nano_areal.engine.multimodal import has_images, prepare_single_image
+
+
+def to_mx_array(value, mx):
+    """Convert an MLX array, PyTorch tensor, or array-like to `mx.array`."""
+    if isinstance(value, mx.array):
+        return value
+    if hasattr(value, "detach"):
+        return mx.array(value.detach().cpu().numpy())
+    import numpy as np
+
+    return mx.array(np.asarray(value))
+
+
+def prepare_completion_inputs(processor, messages: list[dict], tools=None):
+    """Prepare prompt token IDs and optional single-image tensors for MLX."""
+    if has_images(messages):
+        return prepare_single_image(processor, messages, tools=tools)
+
+    normalized: list[dict] = []
+    for item in messages:
+        content = item.get("content", "")
+        if isinstance(content, str):
+            normalized.append(item)
+        elif isinstance(content, list):
+            parts = []
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    parts.append(str(block.get("text", "")))
+                else:
+                    raise ValueError("Unsupported non-text content block without image")
+            normalized.append({**item, "content": "\n".join(parts)})
+        else:
+            raise ValueError("Message content must be a string or content block list")
+
+    tokenizer = getattr(processor, "tokenizer", processor)
+    prompt_ids = tokenizer.apply_chat_template(
+        normalized,
+        tools=tools,
+        tokenize=True,
+        add_generation_prompt=True,
+        return_dict=False,
+    )
+    return prompt_ids, None, None
 
 
 def collect_tokens(chunks) -> dict:
@@ -63,7 +108,7 @@ def create_app(model_path: Path, adapter_path: Path, max_context: int = 2048):
             )
     mx.eval(model.parameters())
     model.eval()
-    app = FastAPI(title="nano-areal MLX fallback (text only)")
+    app = FastAPI(title="nano-areal MLX fallback (text + single-image VLM)")
     version = 0
     admin_key = os.environ["NANO_MLX_ADMIN_KEY"]
 
@@ -101,17 +146,14 @@ def create_app(model_path: Path, adapter_path: Path, max_context: int = 2048):
     @app.post("/v1/chat/completions")
     async def completion(body: dict):
         messages = body.get("messages", [])
-        if any(not isinstance(item.get("content", ""), str) for item in messages):
-            raise HTTPException(400, "Fallback supports text-only messages")
         if body.get("stream"):
             raise HTTPException(400, "Streaming is provided by the Messages proxy")
-        prompt_ids = tokenizer.apply_chat_template(
-            messages,
-            tools=body.get("tools"),
-            tokenize=True,
-            add_generation_prompt=True,
-            return_dict=False,
-        )
+        try:
+            prompt_ids, pixel_values, image_grid_thw = prepare_completion_inputs(
+                processor, messages, body.get("tools")
+            )
+        except (ValueError, OSError, KeyError) as error:
+            raise HTTPException(400, str(error)) from error
         max_tokens = int(body.get("max_tokens", 32))
         if body.get("temperature", 1.0) != 1.0 or body.get("top_p", 1.0) != 1.0:
             raise HTTPException(
@@ -119,17 +161,24 @@ def create_app(model_path: Path, adapter_path: Path, max_context: int = 2048):
             )
         if max_tokens < 1 or len(prompt_ids) + max_tokens > max_context:
             raise HTTPException(400, "Request exceeds the fallback context budget")
+        gen_kwargs = {
+            "input_ids": mx.array([prompt_ids]),
+            "max_tokens": max_tokens,
+            "temperature": body.get("temperature", 1.0),
+            "top_p": 1.0,
+            "top_k": 0,
+            "logits_processors": [lambda tokens, logits: logits.astype(mx.float32)],
+        }
+        if pixel_values is not None and image_grid_thw is not None:
+            gen_kwargs["pixel_values"] = to_mx_array(pixel_values, mx)
+            gen_kwargs["image_grid_thw"] = to_mx_array(image_grid_thw, mx)
+            gen_kwargs["mask"] = mx.ones((1, len(prompt_ids)), dtype=mx.int32)
         result = collect_tokens(
             stream_generate(
                 model,
                 processor,
                 "",
-                input_ids=mx.array([prompt_ids]),
-                max_tokens=max_tokens,
-                temperature=body.get("temperature", 1.0),
-                top_p=1.0,
-                top_k=0,
-                logits_processors=[lambda tokens, logits: logits.astype(mx.float32)],
+                **gen_kwargs,
             )
         )
         if result["prompt_tokens"] != len(prompt_ids):

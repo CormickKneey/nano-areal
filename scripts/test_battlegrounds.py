@@ -1832,3 +1832,600 @@ def test_discover_default_power_log_multi_dir_and_tailer(
     out = capsys.readouterr().out
     assert "Accessibility trust" in out
     assert "1428x963 at (288, 175)" in out
+
+
+# ---------------------------------------------------------------------------
+# 10. Open-Skydive Phase 1 + Phase 2: Full-Duplex, BGExecutor.app & Multimodal
+# ---------------------------------------------------------------------------
+
+
+def _solid_jpeg(
+    rgb: tuple[int, int, int], width: int = 640, height: int = 360
+) -> bytes:
+    import io
+
+    from PIL import Image
+
+    img = Image.new("RGB", (width, height), rgb)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+def _assert_valid_duplex_overlay(duplex: dict[str, Any]) -> None:
+    assert isinstance(duplex["enabled"], bool)
+    assert duplex["capture_hz"] > 0
+    assert isinstance(duplex["vision_latency_ms"], int)
+    assert duplex["vision_latency_ms"] >= 0
+    assert duplex["frame_diff"] >= 0.0
+    assert isinstance(duplex["interrupts"], int)
+    assert duplex["interrupts"] >= 0
+    assert isinstance(duplex["multimodal_train"], bool)
+    assert duplex["visual_mode"] in ("hybrid", "visual", "text")
+    overlay = duplex.get("overlay")
+    assert isinstance(overlay, dict)
+    assert overlay["kind"] in ("click", "drag")
+    for key in ("x1", "y1", "x2", "y2"):
+        val = overlay[key]
+        assert isinstance(val, (int, float))
+        assert 0.0 <= float(val) <= 1.0, f"{key}={val} out of [0, 1]"
+    box = overlay["box"]
+    assert isinstance(box, list) and len(box) == 4
+    for v in box:
+        assert isinstance(v, (int, float))
+        assert 0.0 <= float(v) <= 1.0, f"box coord {v} out of [0, 1]"
+    assert isinstance(overlay["label"], str)
+    assert isinstance(overlay["interrupted"], bool)
+    assert isinstance(overlay["timestamp"], str) and len(overlay["timestamp"]) > 0
+
+
+def test_frame_diff_gate_and_rolling_buffer():
+    from nano_areal.battlegrounds.duplex import FrameDiffGate, RollingFrameBuffer
+    from nano_areal.battlegrounds.executor import CapturedFrame
+
+    gate = FrameDiffGate(
+        threshold=0.025,
+        scene_cut_threshold=0.12,
+        max_idle_interval_s=4.0,
+    )
+    f_dark = _solid_jpeg((30, 30, 30))
+    f_slight = _solid_jpeg((45, 45, 45))  # ~15/255 = 0.059 (>= 0.025, < 0.12)
+    f_bright = _solid_jpeg((230, 230, 230))  # ~185/255 = 0.725 (>= 0.12 -> scene_cut)
+
+    # Initial frame is always accepted, not a scene cut
+    r0 = gate.evaluate(f_dark, timestamp=10.0)
+    assert r0.accepted is True
+    assert r0.scene_cut is False
+    assert r0.reason == "initial"
+
+    # Identical frame within idle window is skipped
+    r1 = gate.evaluate(f_dark, timestamp=10.5)
+    assert r1.accepted is False
+    assert r1.scene_cut is False
+    assert r1.reason == "static"
+    assert r1.diff < 0.005
+
+    # Moderate visual motion accepted without scene-cut interrupt
+    r2 = gate.evaluate(f_slight, timestamp=11.0)
+    assert r2.accepted is True
+    assert r2.scene_cut is False
+    assert r2.reason == "motion"
+    assert 0.025 <= r2.diff < 0.12
+
+    # Sudden major scene transition triggers scene_cut interrupt!
+    r3 = gate.evaluate(f_bright, timestamp=11.4)
+    assert r3.accepted is True
+    assert r3.scene_cut is True
+    assert r3.reason == "scene_cut"
+    assert r3.diff >= 0.12
+
+    # Static frame after max_idle_interval_s is force-accepted
+    r4 = gate.evaluate(f_bright, timestamp=16.0)
+    assert r4.accepted is True
+    assert r4.scene_cut is False
+    assert r4.reason == "max_idle"
+
+    # RollingFrameBuffer caps at max_frames=2
+    buf = RollingFrameBuffer(max_frames=2)
+    for i, data in enumerate((f_dark, f_slight, f_bright)):
+        buf.push(
+            CapturedFrame(jpeg_bytes=data, width=640, height=360, timestamp=float(i)),
+            diff=0.05 * (i + 1),
+            scene_cut=(i == 2),
+        )
+    assert len(buf) == 2
+    assert [f.seq for f in buf.frames()] == [2, 3]
+    latest = buf.latest()
+    assert latest is not None and latest.seq == 3 and latest.scene_cut is True
+
+
+def test_visual_ui_grounding_parser_and_overlay():
+    from nano_areal.battlegrounds.duplex import parse_ui_action, ui_action_to_overlay
+
+    click = parse_ui_action(
+        "<think>Click Play button.</think>\n<ui_action>CLICK 0.50 0.72</ui_action>"
+    )
+    assert click.valid is True
+    assert click.kind == "click"
+    assert click.x1 == pytest.approx(0.50)
+    assert click.y1 == pytest.approx(0.72)
+    assert "Play button" in click.think_text
+    c_overlay = ui_action_to_overlay(click)
+    assert c_overlay is not None
+    assert c_overlay["kind"] == "click"
+    assert 0.0 <= c_overlay["x1"] <= 1.0 and 0.0 <= c_overlay["y1"] <= 1.0
+
+    drag = parse_ui_action(
+        "<think>Drag card onto board.</think>"
+        "<ui_action>DRAG 0.4 0.3 0.5 0.8</ui_action>"
+    )
+    assert drag.valid is True
+    assert drag.kind == "drag"
+    assert (drag.x1, drag.y1, drag.x2, drag.y2) == (0.4, 0.3, 0.5, 0.8)
+    d_overlay = ui_action_to_overlay(drag)
+    assert d_overlay is not None
+    assert d_overlay["kind"] == "drag"
+    assert all(0.0 <= v <= 1.0 for v in d_overlay["box"])
+
+    wait = parse_ui_action(
+        "<think>Wait for animation.</think><ui_action>WAIT</ui_action>"
+    )
+    assert wait.valid is True
+    assert wait.kind == "wait"
+    assert ui_action_to_overlay(wait) is None
+
+    # Comma-separated coords work cleanly
+    comma = parse_ui_action("<ui_action>CLICK 0.25, 0.75</ui_action>")
+    assert comma.valid is True and comma.x1 == 0.25 and comma.y1 == 0.75
+
+    # Reject out-of-range, missing tag, unknown verb, and wrong arg counts
+    assert parse_ui_action("<ui_action>CLICK 1.25 0.5</ui_action>").valid is False
+    assert (
+        parse_ui_action("<ui_action>DRAG -0.1 0.2 0.3 0.4</ui_action>").valid is False
+    )
+    assert parse_ui_action("<ui_action>CLICK 0.5</ui_action>").valid is False
+    assert parse_ui_action("<ui_action>SCROLL 0.5 0.5</ui_action>").valid is False
+    assert parse_ui_action("no action tag at all").valid is False
+
+
+def test_duplex_stream_controller_decoupled_perception_and_barge_in():
+    from nano_areal.battlegrounds.duplex import DuplexStreamController, FrameDiffGate
+
+    f_a = _solid_jpeg((20, 20, 20))
+    f_b = _solid_jpeg((240, 240, 240))  # huge jump -> scene cut
+    frames = [f_a, f_a, f_b, f_b, f_b]
+
+    def _provider(_w: int, _h: int, _q: int, step: int) -> bytes:
+        return frames[min(step, len(frames) - 1)]
+
+    async def _run():
+        executor = DryRunExecutor(
+            simulated_action_delay_s=0.4,
+            frame_provider=_provider,
+        )
+        decision_events: list[int] = []
+
+        async def _on_decision(buffered: Any) -> None:
+            if buffered is not None:
+                decision_events.append(buffered.seq)
+
+        controller = DuplexStreamController(
+            executor,
+            capture_hz=40.0,
+            diff_gate=FrameDiffGate(threshold=0.025, scene_cut_threshold=0.12),
+            on_decision=_on_decision,
+        )
+        async with controller:
+            # First frame captured
+            await asyncio.sleep(0.03)
+            # Launch a long-running drag; the perception loop hits f_b scene cut and
+            # fires Barge-In interrupt while drag is in-flight!
+            async with controller.action_guard():
+                res = await executor.drag(300.0, 260.0, 640.0, 620.0)
+            assert res.ok is True
+            assert res.interrupted is True
+            assert executor.interrupt_count >= 1
+            assert controller.interrupt_count >= 1
+            assert any(ev.reason == "scene_cut" for ev in controller.interrupt_events)
+            assert controller.frames_captured >= 3
+            assert len(decision_events) >= 1
+
+    asyncio.run(_run())
+
+
+def test_bg_executor_app_bundle_and_daemon_frame_interrupt(tmp_path: Path):
+    import base64
+    import io
+    import plistlib
+    import shutil
+
+    from PIL import Image
+
+    from scripts.build_bg_executor_app import DEFAULT_BUNDLE_ID, build_bg_executor_app
+
+    # 1. Build standalone BGExecutor.app bundle in tmp_path
+    app_out = tmp_path / "BGExecutor.app"
+    built = build_bg_executor_app(
+        app_out,
+        python_path=Path("/Volumes/workspace/github/nano-areal/.venv/bin/python"),
+        codesign=False,
+    )
+    assert built["ok"] is True
+    plist_path = app_out / "Contents" / "Info.plist"
+    exe_path = app_out / "Contents" / "MacOS" / "BGExecutor"
+    assert plist_path.is_file()
+    assert exe_path.is_file()
+    assert os.access(exe_path, os.X_OK)
+    if shutil.which("clang"):
+        assert built["is_macho"] is True
+
+    plist = plistlib.loads(plist_path.read_bytes())
+    assert plist["CFBundleIdentifier"] == DEFAULT_BUNDLE_ID
+    assert plist["LSUIElement"] is True
+    assert "NSScreenCaptureUsageDescription" in plist
+    assert "NSAppleEventsUsageDescription" in plist
+
+    # Also verify shell-stub fallback builds cleanly
+    shell_app = tmp_path / "BGExecutorShell.app"
+    built_shell = build_bg_executor_app(shell_app, use_shell_stub=True, codesign=False)
+    assert built_shell["is_macho"] is False
+    assert (shell_app / "Contents" / "MacOS" / "BGExecutor").read_text(
+        encoding="utf-8"
+    ).startswith("#!/bin/sh")
+
+    # 2. Test bg_vm_executor.py /health, /frame, /drag & /interrupt over loopback
+    token = "skydive-secret"
+    server = create_vm_server(
+        "127.0.0.1", 0, token=token, mock=True, mock_step_delay_s=0.03
+    )
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    async def _run():
+        good = VMHttpExecutor(base_url=f"http://127.0.0.1:{port}", token=token)
+        bad = VMHttpExecutor(base_url=f"http://127.0.0.1:{port}", token="wrong")
+        try:
+            health = await good.health()
+            assert health["ok"] is True
+            assert health["backend"] == "mock"
+            assert "accessibility_trusted" in health
+            assert "screen_recording_ready" in health
+            assert "hearthstone_window" in health
+            assert "active_action_id" in health
+
+            # /frame returns 640x360 JPEG + bounds + latency
+            frame = await good.capture_frame(width=640, height=360, quality=70)
+            assert frame is not None
+            assert frame.width == 640 and frame.height == 360
+            assert frame.data_url.startswith("data:image/jpeg;base64,")
+            with Image.open(io.BytesIO(frame.jpeg_bytes)) as img:
+                assert img.size == (640, 360)
+
+            # Raw /frame auth check
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{port}", trust_env=False
+            ) as raw_http:
+                unauth = await raw_http.get("/frame")
+                assert unauth.status_code == 401
+                authed = await raw_http.get(
+                    "/frame?width=320&height=180&quality=65",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                assert authed.status_code == 200
+                body = authed.json()
+                assert body["width"] == 320 and body["height"] == 180
+                assert len(base64.b64decode(body["image_b64"])) > 100
+
+            # Start slow drag and abort mid-flight via POST /interrupt
+            drag_task = asyncio.create_task(
+                good.drag(400.0, 265.0, 640.0, 620.0, duration_ms=400)
+            )
+            await asyncio.sleep(0.06)
+            intr = await good.interrupt()
+            assert intr["ok"] is True
+            assert intr["was_active"] is True
+            drag_res = await drag_task
+            assert drag_res.ok is True
+            assert drag_res.interrupted is True
+            overlay = drag_res.detail["normalized_overlay"]
+            assert overlay["kind"] == "drag"
+            assert overlay["interrupted"] is True
+            for key in ("x1", "y1", "x2", "y2"):
+                assert 0.0 <= overlay[key] <= 1.0
+            assert all(0.0 <= v <= 1.0 for v in overlay["box"])
+        finally:
+            await good.aclose()
+            await bad.aclose()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_multimodal_messages_duplex_hud_and_drgrpo_runner(tmp_path: Path):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from nano_areal.battlegrounds.duplex import (
+        build_hybrid_multimodal_prompt,
+        build_visual_ui_prompt,
+    )
+    from nano_areal.engine.mlx_server import (
+        prepare_completion_inputs,
+        to_mx_array,
+    )
+    from nano_areal.engine.multimodal import has_images, prepare_single_image
+
+    # 0. Verify to_mx_array handles mx.array, torch.Tensor, and ndarray/list
+
+    class _FakeMXArray:
+        def __init__(self, data: Any):
+            self.data = np.asarray(data)
+
+    fake_mx = SimpleNamespace(array=_FakeMXArray)
+    already_mx = _FakeMXArray([[1, 2]])
+    assert to_mx_array(already_mx, fake_mx) is already_mx
+    from_torch = to_mx_array(torch.tensor([[3.0, 4.0]]), fake_mx)
+    assert isinstance(from_torch, _FakeMXArray)
+    assert from_torch.data.tolist() == [[3.0, 4.0]]
+    from_list = to_mx_array([[1, 22, 40]], fake_mx)
+    assert isinstance(from_list, _FakeMXArray)
+    assert from_list.data.tolist() == [[1, 22, 40]]
+
+    # 1. Multimodal prompt builders satisfy prepare_single_image & mlx_server helper
+    jpeg = _solid_jpeg((110, 140, 190))
+    import base64
+
+    data_url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+    hybrid_msgs = build_hybrid_multimodal_prompt(
+        [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "T1 | Gold=3\nActions:\n[0] END_TURN"},
+        ],
+        data_url,
+    )
+    assert has_images(hybrid_msgs) is True
+    visual_msgs = build_visual_ui_prompt(data_url, phase="lobby")
+    assert has_images(visual_msgs) is True
+
+    fake_proc = SimpleNamespace(
+        apply_chat_template=lambda *args, **kwargs: {
+            "input_ids": torch.tensor([[1, 151655, 2]]),
+            "pixel_values": torch.ones((4, 24), dtype=torch.float32),
+            "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+        },
+        tokenizer=SimpleNamespace(
+            apply_chat_template=lambda *args, **kwargs: [1, 2, 3],
+        ),
+    )
+    ids1, px1, grid1 = prepare_single_image(fake_proc, hybrid_msgs)
+    ids2, px2, grid2 = prepare_completion_inputs(fake_proc, hybrid_msgs)
+    assert ids1 == ids2 == [1, 151655, 2]
+    assert tuple(px1.shape) == tuple(px2.shape) == (4, 24)
+    assert grid1.tolist() == grid2.tolist() == [[1, 2, 2]]
+
+    # Text-only messages also pass cleanly through prepare_completion_inputs
+    txt_ids, txt_px, txt_grid = prepare_completion_inputs(
+        fake_proc, [{"role": "user", "content": "hi"}]
+    )
+    assert txt_ids == [1, 2, 3] and txt_px is None and txt_grid is None
+
+    # 2. Multimodal-aware mock OpenAI server for --duplex --multimodal-train dry-run
+    received_image_requests: list[str] = []
+
+    class _MultimodalMockHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            user_content = body["messages"][-1]["content"]
+            if isinstance(user_content, list):
+                text_parts = []
+                for block in user_content:
+                    if block.get("type") == "image_url":
+                        received_image_requests.append(block["image_url"]["url"])
+                    elif block.get("type") == "text":
+                        text_parts.append(block["text"])
+                user_text = "\n".join(text_parts)
+            else:
+                user_text = str(user_content)
+
+            if "Current UI phase:" in user_text:
+                content = (
+                    "<think>Click Play button.</think>\n"
+                    "<ui_action>CLICK 0.50 0.72</ui_action>"
+                )
+            else:
+                chosen_id = 0
+                for line in user_text.splitlines():
+                    if line.startswith("[") and "] BUY " in line:
+                        chosen_id = int(line.split("]")[0][1:])
+                        break
+                else:
+                    for line in user_text.splitlines():
+                        if line.startswith("[") and "] END_TURN" in line:
+                            chosen_id = int(line.split("]")[0][1:])
+                            break
+                content = (
+                    f"<think>Hybrid visual+log decision {chosen_id}.</think>\n"
+                    f"<action>{chosen_id}</action>"
+                )
+
+            payload = {
+                "id": f"chatcmpl-mm-{uuid.uuid4().hex[:10]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.get("model", "default"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                        "logprobs": {
+                            "content": [
+                                {
+                                    "token": "0",
+                                    "logprob": -0.1,
+                                    "bytes": None,
+                                    "top_logprobs": [],
+                                }
+                            ]
+                        },
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 250,
+                    "completion_tokens": 16,
+                    "total_tokens": 266,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    mm_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MultimodalMockHandler)
+    mm_port = mm_srv.server_address[1]
+    mm_thread = threading.Thread(target=mm_srv.serve_forever, daemon=True)
+    mm_thread.start()
+
+    try:
+        parser = build_arg_parser()
+        args = parser.parse_args(
+            [
+                "--mode",
+                "dry-run",
+                "--duplex",
+                "--multimodal-train",
+                "--algorithm",
+                "dr_grpo",
+                "--update-every-matches",
+                "1",
+                "--max-cycles",
+                "1",
+                "--output",
+                str(tmp_path / "mm_run"),
+                "--dry-run-mock-url",
+                f"http://127.0.0.1:{mm_port}/v1",
+                "--dry-run-turns",
+                "2",
+            ]
+        )
+        summary = asyncio.run(run_online_rl(args))
+        assert summary["duplex"] is True
+        assert summary["multimodal_train"] is True
+        assert summary["text_only_load"] is False
+        assert summary["cycles_completed"] == 1
+        assert len(received_image_requests) >= 2
+        assert all(
+            url.startswith("data:image/jpeg;base64,") for url in received_image_requests
+        )
+
+        # Verify zero-migration duplex + overlay HUD schema in SQLite bg_turns
+        telemetry = SupabaseTelemetryClient(
+            tmp_path / "mm_run" / "battlegrounds.sqlite3"
+        )
+        turns = telemetry.read_table("bg_turns")
+        assert len(turns) >= 2
+        for row in turns:
+            snap = json.loads(row["board_snapshot"])
+            assert "duplex" in snap
+            _assert_valid_duplex_overlay(snap["duplex"])
+            assert snap["duplex"]["multimodal_train"] is True
+            assert snap["duplex"]["visual_mode"] == "hybrid"
+
+        # Verify Visual UI Grounding step executes pixel-mapped click + HUD overlay
+        from openai import AsyncOpenAI
+
+        from nano_areal.battlegrounds.duplex import DuplexStreamController
+
+        async def _run_visual_ui():
+            exec_dry = DryRunExecutor(
+                geometry=BoardGeometry(1000.0, 500.0, 100.0, 50.0)
+            )
+            ctrl = DuplexStreamController(exec_dry, capture_hz=10.0)
+            client = AsyncOpenAI(
+                base_url=f"http://127.0.0.1:{mm_port}/v1",
+                api_key="test-key",
+                max_retries=0,
+            )
+            try:
+                res = await ctrl.step_visual_ui_grounding(
+                    client, "default", phase="lobby", context_hint="click play"
+                )
+                assert res["ok"] is True
+                assert res["visual_mode"] == "visual"
+                assert res["parsed"].valid is True
+                assert res["parsed"].kind == "click"
+                assert len(exec_dry.history) == 1
+                cmd = exec_dry.history[0]
+                assert cmd.kind == "click"
+                assert cmd.x1 == pytest.approx(600.0)  # 100 + 0.50 * 1000
+                assert cmd.y1 == pytest.approx(410.0)  # 50 + 0.72 * 500
+                duplex_meta = ctrl.telemetry_dict(
+                    multimodal_train=True, visual_mode="visual"
+                )
+                _assert_valid_duplex_overlay(duplex_meta)
+                assert duplex_meta["visual_mode"] == "visual"
+            finally:
+                await client.close()
+
+        asyncio.run(_run_visual_ui())
+
+        # Verify bg_agent_status.current_board carries duplex + overlay on steps
+        status_boards: list[dict[str, Any]] = []
+
+        def _capture_status_transport(request: httpx.Request) -> httpx.Response:
+            table = request.url.path.rsplit("/", 1)[-1]
+            if table == "bg_agent_status":
+                body = json.loads(request.content.decode("utf-8"))
+                status_boards.append(body.get("current_board") or {})
+            return httpx.Response(201)
+
+        async def _run_status_check():
+            mock_http = httpx.AsyncClient(
+                transport=httpx.MockTransport(_capture_status_transport)
+            )
+            tel = SupabaseTelemetryClient(
+                tmp_path / "status_duplex.sqlite3",
+                supabase_url="https://example.supabase.co",
+                service_role_key="test-key",
+                http_client=mock_http,
+            )
+            agent = BattlegroundsAgent(
+                executor=DryRunExecutor(),
+                telemetry=tel,
+                duplex_enabled=True,
+                multimodal_train=True,
+                capture_hz=2.5,
+            )
+            try:
+                await agent.run(
+                    {"mode": "dry-run", "seed": 5, "max_turns": 1},
+                    base_url=f"http://127.0.0.1:{mm_port}/v1",
+                    api_key="test-key",
+                )
+            finally:
+                await tel.aclose()
+                await mock_http.aclose()
+
+        asyncio.run(_run_status_check())
+        assert len(status_boards) >= 1
+        assert any("duplex" in b for b in status_boards)
+        for board in status_boards:
+            if "duplex" in board and board["duplex"].get("overlay") is not None:
+                _assert_valid_duplex_overlay(board["duplex"])
+    finally:
+        mm_srv.shutdown()
+        mm_srv.server_close()
+        mm_thread.join(timeout=5)
+

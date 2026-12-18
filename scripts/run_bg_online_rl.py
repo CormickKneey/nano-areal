@@ -35,6 +35,7 @@ import torch
 from nano_areal.archon.losses import compute_policy_loss, group_advantages
 from nano_areal.archon.trainer import Trajectory
 from nano_areal.battlegrounds.agent import BattlegroundsAgent
+from nano_areal.battlegrounds.duplex import build_duplex_telemetry
 from nano_areal.battlegrounds.executor import create_executor
 from nano_areal.battlegrounds.playbook import PlaybookStore
 from nano_areal.battlegrounds.power_log import PowerLogTailer
@@ -121,9 +122,19 @@ def run_bounded_lora_update(
     from nano_areal.archon.qwen3vl_lora import NativeQwen3VLLoRATrainer
 
     loss_name = normalize_algorithm(algorithm)
+    multimodal_count = sum(1 for item in trajectories if item.pixel_values is not None)
+    effective_text_only = False if multimodal_count > 0 else bool(text_only_load)
     t0 = time.monotonic()
-    trainer = NativeQwen3VLLoRATrainer(train_model, lr=lr, text_only=text_only_load)
+    trainer = NativeQwen3VLLoRATrainer(
+        train_model, lr=lr, text_only=effective_text_only
+    )
     try:
+        if any(
+            parameter.requires_grad
+            for name, parameter in trainer.model.named_parameters()
+            if "visual" in name
+        ):
+            raise ValueError("ViT must remain frozen during multimodal LoRA training")
         if (
             parent_peft_dir is not None
             and (parent_peft_dir / "adapter_model.safetensors").is_file()
@@ -205,6 +216,8 @@ def run_bounded_lora_update(
             "adapter_path": str(active_mlx),
             "peft_dir": str(peft_dir),
             "adv_stats": adv_stats,
+            "multimodal_trajectories": multimodal_count,
+            "text_only_load": effective_text_only,
         }
     finally:
         del trainer
@@ -382,6 +395,32 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
     )
     tailer = PowerLogTailer(args.power_log) if args.mode != "dry-run" else None
 
+    duplex_enabled = bool(getattr(args, "duplex", False))
+    multimodal_train = bool(getattr(args, "multimodal_train", False))
+    effective_text_only_load = (
+        False if multimodal_train else bool(getattr(args, "text_only_load", True))
+    )
+    attach_frames = bool(
+        multimodal_train or (duplex_enabled and not effective_text_only_load)
+    )
+    capture_hz = float(getattr(args, "capture_hz", 2.5))
+    frame_diff_threshold = float(getattr(args, "frame_diff_threshold", 0.025))
+    scene_cut_threshold = float(getattr(args, "scene_cut_threshold", 0.12))
+    max_idle_interval_s = float(getattr(args, "max_idle_interval_s", 4.0))
+    visual_ui_grounding = bool(getattr(args, "visual_ui_grounding", True))
+
+    def _base_status_board() -> dict[str, Any]:
+        if not duplex_enabled:
+            return {}
+        return {
+            "duplex": build_duplex_telemetry(
+                enabled=True,
+                capture_hz=capture_hz,
+                multimodal_train=multimodal_train,
+                visual_mode="hybrid" if attach_frames else "text",
+            )
+        }
+
     policy_version = 0
     training_step = 0
     parent_peft_dir: Path | None = None
@@ -389,6 +428,9 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "mode": args.mode,
         "algorithm": normalize_algorithm(args.algorithm),
+        "duplex": duplex_enabled,
+        "multimodal_train": multimodal_train,
+        "text_only_load": effective_text_only_load,
         "cycles_completed": 0,
         "matches_completed": 0,
         "training_steps": [],
@@ -408,6 +450,7 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 training_step=training_step,
                 uptime_seconds=time.monotonic() - start_mono,
                 executor_mode=args.mode,
+                current_board=_base_status_board(),
             )
 
             collected_trajectories: list[Trajectory] = []
@@ -428,6 +471,14 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                     max_prompt_tokens=args.max_prompt_tokens,
                     max_output_tokens=args.max_output_tokens,
                     start_monotonic=start_mono,
+                    duplex_enabled=duplex_enabled,
+                    multimodal_train=multimodal_train,
+                    attach_frames=attach_frames,
+                    capture_hz=capture_hz,
+                    frame_diff_threshold=frame_diff_threshold,
+                    scene_cut_threshold=scene_cut_threshold,
+                    max_idle_interval_s=max_idle_interval_s,
+                    visual_ui_grounding=visual_ui_grounding,
                 )
                 for m_idx in range(args.update_every_matches):
                     if stop_event.is_set():
@@ -466,7 +517,7 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                                 )
                             )
             else:
-                from transformers import AutoTokenizer
+                from transformers import AutoProcessor, AutoTokenizer
 
                 admin_key = secrets.token_hex(24)
                 mlx_proc = None
@@ -496,14 +547,22 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                             resp.raise_for_status()
                         mlx_expected_version = 1
 
-                    tokenizer = AutoTokenizer.from_pretrained(
-                        str(args.infer_model), local_files_only=True
-                    )
+                    processor = None
+                    if duplex_enabled or multimodal_train or attach_frames:
+                        processor = AutoProcessor.from_pretrained(
+                            str(args.infer_model), local_files_only=True
+                        )
+                        tokenizer = processor.tokenizer
+                    else:
+                        tokenizer = AutoTokenizer.from_pretrained(
+                            str(args.infer_model), local_files_only=True
+                        )
                     proxy = OpenAIProxyServer(
                         f"{origin}/v1",
                         tokenizer,
                         port=args.proxy_port,
                         model_name=args.model_name,
+                        processor=processor,
                     )
                     proxy.expected_policy_version = mlx_expected_version
                     await proxy.start()
@@ -521,6 +580,14 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                         max_output_tokens=args.max_output_tokens,
                         tokenizer=tokenizer,
                         start_monotonic=start_mono,
+                        duplex_enabled=duplex_enabled,
+                        multimodal_train=multimodal_train,
+                        attach_frames=attach_frames,
+                        capture_hz=capture_hz,
+                        frame_diff_threshold=frame_diff_threshold,
+                        scene_cut_threshold=scene_cut_threshold,
+                        max_idle_interval_s=max_idle_interval_s,
+                        visual_ui_grounding=visual_ui_grounding,
                     )
                     workflow = OpenAIProxyWorkflow(agent, proxy, turn_discount=0.0)
 
@@ -579,6 +646,7 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 training_step=training_step,
                 uptime_seconds=time.monotonic() - start_mono,
                 executor_mode=args.mode,
+                current_board=_base_status_board(),
             )
 
             next_version = policy_version + 1
@@ -597,7 +665,7 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                     lr=args.lr,
                     kl_coef=args.kl_coef,
                     clip_eps=args.clip_eps,
-                    text_only_load=args.text_only_load,
+                    text_only_load=effective_text_only_load,
                     output_dir=output_dir,
                     next_version=next_version,
                     parent_peft_dir=parent_peft_dir,
@@ -687,6 +755,51 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Leave frozen visual weights on meta to save ~830MB on M4 32GB",
+    )
+    parser.add_argument(
+        "--duplex",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable Open-Skydive full-duplex video-stream perception & barge-in",
+    )
+    parser.add_argument(
+        "--multimodal-train",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Enable multimodal keyframe Dr.GRPO training (sets text_only_load=False "
+            "and attaches 640x360 keyframes per step)"
+        ),
+    )
+    parser.add_argument(
+        "--capture-hz",
+        type=float,
+        default=2.5,
+        help="Full-duplex frame capture frequency in Hz",
+    )
+    parser.add_argument(
+        "--frame-diff-threshold",
+        type=float,
+        default=0.025,
+        help="L1 MAD threshold to accept a changed frame",
+    )
+    parser.add_argument(
+        "--scene-cut-threshold",
+        type=float,
+        default=0.12,
+        help="L1 MAD threshold triggering a Barge-In interrupt",
+    )
+    parser.add_argument(
+        "--max-idle-interval-s",
+        type=float,
+        default=4.0,
+        help="Force-accept a keyframe after this many seconds of static video",
+    )
+    parser.add_argument(
+        "--visual-ui-grounding",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable visual UI grounding in lobby/hero_select/tutorial when --duplex",
     )
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--kl-coef", type=float, default=0.01)

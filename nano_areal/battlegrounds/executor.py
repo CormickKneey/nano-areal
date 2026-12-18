@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import ctypes
+import io
 import math
 import os
 import random
 import sys
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 import httpx
@@ -51,6 +55,151 @@ class ExecutionResult:
     commands: list[ExecutorCommand] = field(default_factory=list)
     detail: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    interrupted: bool = False
+
+
+@dataclass(frozen=True)
+class CapturedFrame:
+    """One captured Hearthstone client frame resized for VLM perception."""
+
+    jpeg_bytes: bytes
+    width: int
+    height: int
+    timestamp: float
+    latency_ms: float = 0.0
+    window_bounds: dict[str, float] | None = None
+
+    @property
+    def data_url(self) -> str:
+        encoded = base64.b64encode(self.jpeg_bytes).decode("ascii")
+        return f"data:image/jpeg;base64,{encoded}"
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def clamp01(value: float) -> float:
+    """Clamp a normalized coordinate strictly into [0.0, 1.0]."""
+    if not math.isfinite(value):
+        return 0.0
+    return max(0.0, min(1.0, float(value)))
+
+
+def _build_normalized_box(
+    x: float, y: float, *, kind: str
+) -> list[float]:
+    bw = 0.10 if kind == "drag" else 0.08
+    bh = 0.18 if kind == "drag" else 0.10
+    bx = clamp01(x - bw / 2.0)
+    by = clamp01(y - bh / 2.0)
+    bw = clamp01(min(bw, 1.0 - bx))
+    bh = clamp01(min(bh, 1.0 - by))
+    return [round(bx, 4), round(by, 4), round(bw, 4), round(bh, 4)]
+
+
+def normalize_overlay_coords(
+    kind: Literal["click", "drag"],
+    x1: float,
+    y1: float,
+    x2: float | None,
+    y2: float | None,
+    geometry: BoardGeometry,
+    *,
+    label: str = "",
+    interrupted: bool = False,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Convert pixel coordinates to normalized [0.0, 1.0] HUD overlay metadata."""
+    w = max(1.0, float(geometry.width))
+    h = max(1.0, float(geometry.height))
+    nx1 = round(clamp01((float(x1) - geometry.offset_x) / w), 4)
+    ny1 = round(clamp01((float(y1) - geometry.offset_y) / h), 4)
+    if x2 is None or y2 is None:
+        nx2, ny2 = nx1, ny1
+    else:
+        nx2 = round(clamp01((float(x2) - geometry.offset_x) / w), 4)
+        ny2 = round(clamp01((float(y2) - geometry.offset_y) / h), 4)
+    return {
+        "kind": kind,
+        "x1": nx1,
+        "y1": ny1,
+        "x2": nx2,
+        "y2": ny2,
+        "box": _build_normalized_box(nx1, ny1, kind=kind),
+        "label": label,
+        "interrupted": bool(interrupted),
+        "timestamp": timestamp or _utc_now(),
+    }
+
+
+def normalize_overlay(
+    cmd: ExecutorCommand,
+    geometry: BoardGeometry,
+    *,
+    label: str = "",
+    interrupted: bool = False,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Convert an ExecutorCommand into normalized [0.0, 1.0] HUD overlay metadata."""
+    return normalize_overlay_coords(
+        cmd.kind,
+        cmd.x1,
+        cmd.y1,
+        cmd.x2,
+        cmd.y2,
+        geometry,
+        label=label or cmd.description,
+        interrupted=interrupted,
+        timestamp=timestamp,
+    )
+
+
+def normalized_to_pixel(
+    nx: float, ny: float, geometry: BoardGeometry
+) -> Point:
+    """Map normalized [0.0, 1.0] viewport coordinates to screen pixels."""
+    cx = clamp01(nx)
+    cy = clamp01(ny)
+    return Point(
+        round(geometry.offset_x + cx * geometry.width, 2),
+        round(geometry.offset_y + cy * geometry.height, 2),
+    )
+
+
+def make_synthetic_jpeg_frame(
+    width: int = 640,
+    height: int = 360,
+    quality: int = 70,
+    step: int = 0,
+) -> bytes:
+    """Create a valid, deterministic, changing RGB JPEG frame for dry-run/mock tests."""
+    from PIL import Image, ImageDraw
+
+    w = max(16, int(width))
+    h = max(16, int(height))
+    bg_r = (32 + (step * 29)) % 180 + 20
+    bg_g = (48 + (step * 43)) % 180 + 20
+    bg_b = (72 + (step * 61)) % 180 + 20
+    img = Image.new("RGB", (w, h), (bg_r, bg_g, bg_b))
+    draw = ImageDraw.Draw(img)
+    # Moving tavern-card-like rectangles so consecutive frames have clear visual diff
+    card_w = max(8, w // 8)
+    card_h = max(8, h // 4)
+    offset = (step * max(12, w // 12)) % max(1, w - card_w)
+    draw.rectangle(
+        [offset, h // 4, offset + card_w, h // 4 + card_h],
+        fill=(240 - bg_r % 120, 190, 70),
+        outline=(255, 255, 255),
+        width=2,
+    )
+    draw.rectangle(
+        [w // 3, (h * 2) // 3, (w * 2) // 3, min(h - 2, (h * 2) // 3 + h // 5)],
+        fill=(70, (120 + step * 37) % 240, 210),
+    )
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=max(10, min(95, int(quality))))
+    return buf.getvalue()
 
 
 class BoardGeometry:
@@ -173,21 +322,11 @@ class BoardGeometry:
         }
 
 
-def detect_hearthstone_window_bounds(
+def detect_hearthstone_window_info(
     quartz_module: Any = None,
     titlebar_height: float = 28.0,
-) -> BoardGeometry | None:
-    """Detect the on-screen Hearthstone window and return its BoardGeometry.
-
-    Queries `CGWindowListCopyWindowInfo` with `kCGWindowListOptionOnScreenOnly`
-    and `kCGNullWindowID` for the largest layer-0 window whose
-    `kCGWindowOwnerName` contains `"hearthstone"` (case-insensitive) or
-    `"炉石"` with width >= 400 and height >= 300.
-
-    Subtracts `titlebar_height` (default 28.0px) from height and shifts
-    `offset_y` down by `titlebar_height` when `y > 0` (windowed mode); skips
-    titlebar subtraction when `y <= 0` (fullscreen).
-    """
+) -> dict[str, Any] | None:
+    """Detect the on-screen Hearthstone window and return geometry + window_id."""
     quartz = quartz_module
     if quartz is None:
         try:
@@ -206,7 +345,7 @@ def detect_hearthstone_window_bounds(
         return None
 
     best_area = -1.0
-    best_rect: tuple[float, float, float, float] | None = None
+    best_match: tuple[float, float, float, float, int | None, str] | None = None
 
     for win in windows:
         if not hasattr(win, "get"):
@@ -238,22 +377,77 @@ def detect_hearthstone_window_bounds(
         if w < 400.0 or h < 300.0:
             continue
 
+        raw_wid = win.get("kCGWindowNumber")
+        window_id: int | None = None
+        if raw_wid is not None and not isinstance(raw_wid, bool):
+            try:
+                window_id = int(raw_wid)
+            except (TypeError, ValueError):
+                window_id = None
+
         area = w * h
         if area > best_area:
             best_area = area
-            best_rect = (x, y, w, h)
+            best_match = (x, y, w, h, window_id, owner)
 
-    if best_rect is None:
+    if best_match is None:
         return None
 
-    x, y, w, h = best_rect
+    x, y, w, h, window_id, owner = best_match
     tb = max(0.0, float(titlebar_height)) if y > 0.0 else 0.0
-    return BoardGeometry(
+    geometry = BoardGeometry(
         width=w,
         height=max(300.0, h - tb),
         offset_x=x,
         offset_y=y + tb,
     )
+    return {
+        "geometry": geometry,
+        "window_id": window_id,
+        "owner_name": owner,
+        "raw_bounds": {"x": x, "y": y, "width": w, "height": h},
+        "titlebar_height": tb,
+    }
+
+
+def detect_hearthstone_window_bounds(
+    quartz_module: Any = None,
+    titlebar_height: float = 28.0,
+) -> BoardGeometry | None:
+    """Detect the on-screen Hearthstone window and return its BoardGeometry.
+
+    Queries `CGWindowListCopyWindowInfo` with `kCGWindowListOptionOnScreenOnly`
+    and `kCGNullWindowID` for the largest layer-0 window whose
+    `kCGWindowOwnerName` contains `"hearthstone"` (case-insensitive) or
+    `"炉石"` with width >= 400 and height >= 300.
+
+    Subtracts `titlebar_height` (default 28.0px) from height and shifts
+    `offset_y` down by `titlebar_height` when `y > 0` (windowed mode); skips
+    titlebar subtraction when `y <= 0` (fullscreen).
+    """
+    info = detect_hearthstone_window_info(
+        quartz_module=quartz_module,
+        titlebar_height=titlebar_height,
+    )
+    if info is None:
+        return None
+    return info["geometry"]
+
+
+def check_screen_recording_ready() -> bool | None:
+    """Return macOS Screen Recording preflight status, or None off macOS."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        cg = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+        )
+        fn = cg.CGPreflightScreenCaptureAccess
+        fn.restype = ctypes.c_bool
+        fn.argtypes = []
+        return bool(fn())
+    except Exception:
+        return None
 
 
 def check_accessibility_trusted() -> bool | None:
@@ -421,13 +615,23 @@ class BaseExecutor(ABC):
                     commands=commands,
                     detail=last_result.detail,
                     error=last_result.error,
+                    interrupted=last_result.interrupted,
                 )
+        detail = dict(last_result.detail) if last_result else {}
+        if commands and "normalized_overlay" not in detail:
+            detail["normalized_overlay"] = normalize_overlay(
+                commands[-1],
+                self.geometry,
+                label=action.label,
+                interrupted=bool(last_result.interrupted if last_result else False),
+            )
         return ExecutionResult(
             ok=True,
             mode=self.mode,
             latency_ms=(time.monotonic() - t0) * 1000.0,
             commands=commands,
-            detail=(last_result.detail if last_result else {}),
+            detail=detail,
+            interrupted=bool(last_result.interrupted if last_result else False),
         )
 
     @abstractmethod
@@ -449,6 +653,36 @@ class BaseExecutor(ABC):
 
     @abstractmethod
     async def health(self) -> dict[str, Any]: ...
+
+    async def interrupt(self) -> dict[str, Any]:
+        """Abort any in-flight pointer action (Barge-In)."""
+        return {"ok": True, "interrupted": False}
+
+    async def capture_frame(
+        self,
+        width: int = 640,
+        height: int = 360,
+        quality: int = 70,
+    ) -> CapturedFrame | None:
+        """Capture and resize a Hearthstone viewport frame to JPEG."""
+        t0 = time.monotonic()
+        raw = await self.screenshot()
+        if not raw:
+            return None
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as img:
+            rgb = img.convert("RGB").resize((width, height))
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=max(10, min(95, int(quality))))
+        return CapturedFrame(
+            jpeg_bytes=buf.getvalue(),
+            width=width,
+            height=height,
+            timestamp=time.time(),
+            latency_ms=(time.monotonic() - t0) * 1000.0,
+            window_bounds=self.geometry.to_dict(),
+        )
 
     async def aclose(self) -> None:
         return None
@@ -492,12 +726,14 @@ class VMHttpExecutor(BaseExecutor):
                 headers=self._headers(),
             )
             resp.raise_for_status()
+            data = resp.json()
             return ExecutionResult(
-                ok=True,
+                ok=bool(data.get("ok", True)),
                 mode=self.mode,
                 latency_ms=(time.monotonic() - t0) * 1000.0,
                 commands=[ExecutorCommand("click", x, y)],
-                detail=resp.json(),
+                detail=data,
+                interrupted=bool(data.get("interrupted", False)),
             )
         except Exception as exc:
             return ExecutionResult(
@@ -531,12 +767,14 @@ class VMHttpExecutor(BaseExecutor):
                 headers=self._headers(),
             )
             resp.raise_for_status()
+            data = resp.json()
             return ExecutionResult(
-                ok=True,
+                ok=bool(data.get("ok", True)),
                 mode=self.mode,
                 latency_ms=(time.monotonic() - t0) * 1000.0,
                 commands=[ExecutorCommand("drag", x1, y1, x2, y2, duration_ms)],
-                detail=resp.json(),
+                detail=data,
+                interrupted=bool(data.get("interrupted", False)),
             )
         except Exception as exc:
             return ExecutionResult(
@@ -551,6 +789,52 @@ class VMHttpExecutor(BaseExecutor):
         resp = await self._client.get("/screenshot", headers=self._headers())
         resp.raise_for_status()
         return resp.content
+
+    async def capture_frame(
+        self,
+        width: int = 640,
+        height: int = 360,
+        quality: int = 70,
+    ) -> CapturedFrame | None:
+        t0 = time.monotonic()
+        resp = await self._client.get(
+            "/frame",
+            params={"width": width, "height": height, "quality": quality},
+            headers=self._headers(),
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        b64 = data.get("image_b64")
+        if not b64:
+            return None
+        jpeg_bytes = base64.b64decode(b64)
+        bounds = data.get("window_bounds")
+        if isinstance(bounds, dict) and all(
+            k in bounds for k in ("width", "height", "offset_x", "offset_y")
+        ):
+            self.geometry = BoardGeometry(
+                width=float(bounds["width"]),
+                height=float(bounds["height"]),
+                offset_x=float(bounds["offset_x"]),
+                offset_y=float(bounds["offset_y"]),
+            )
+        return CapturedFrame(
+            jpeg_bytes=jpeg_bytes,
+            width=int(data.get("width", width)),
+            height=int(data.get("height", height)),
+            timestamp=time.time(),
+            latency_ms=float(data.get("latency_ms", (time.monotonic() - t0) * 1000.0)),
+            window_bounds=bounds if isinstance(bounds, dict) else None,
+        )
+
+    async def interrupt(self) -> dict[str, Any]:
+        resp = await self._client.post(
+            "/interrupt",
+            json={},
+            headers=self._headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
 
     async def health(self) -> dict[str, Any]:
         resp = await self._client.get("/health", headers=self._headers())
@@ -587,6 +871,8 @@ class LocalMacExecutor(BaseExecutor):
         self.idle_guard_seconds = idle_guard_seconds
         self._rng = rng or random.Random()
         self._last_pos = Point(640.0, 360.0)
+        self._cancel_event = asyncio.Event()
+        self._action_active = False
 
     def refresh_window_geometry(self, quartz: Any = None) -> BoardGeometry | None:
         """Refresh `self.geometry` from live Hearthstone window bounds if detected."""
@@ -639,16 +925,61 @@ class LocalMacExecutor(BaseExecutor):
         )
         quartz.CGEventPost(quartz.kCGHIDEventTap, ev)
 
+    async def interrupt(self) -> dict[str, Any]:
+        was_active = self._action_active
+        self._cancel_event.set()
+        return {"ok": True, "interrupted": was_active, "was_active": was_active}
+
+    async def _sleep_interruptible(self, seconds: float) -> bool:
+        """Sleep up to `seconds`; returns True if interrupted by cancel_event."""
+        if self._cancel_event.is_set():
+            return True
+        try:
+            await asyncio.wait_for(self._cancel_event.wait(), timeout=max(0.0, seconds))
+            return True
+        except asyncio.TimeoutError:
+            return self._cancel_event.is_set()
+
     async def click(self, x: float, y: float) -> ExecutionResult:
         t0 = time.monotonic()
+        self._cancel_event.clear()
+        self._action_active = True
+        cmd = ExecutorCommand("click", x, y)
         try:
             quartz = self._import_quartz()
             await self._wait_for_idle_guard(quartz)
             target = Point(x, y)
             path = bezier_path(self._last_pos, target, steps=12, rng=self._rng)
             for pt in path:
+                if self._cancel_event.is_set():
+                    return ExecutionResult(
+                        ok=True,
+                        mode=self.mode,
+                        latency_ms=(time.monotonic() - t0) * 1000.0,
+                        commands=[cmd],
+                        detail={
+                            "interrupted": True,
+                            "normalized_overlay": normalize_overlay(
+                                cmd, self.geometry, interrupted=True
+                            ),
+                        },
+                        interrupted=True,
+                    )
                 self._post_mouse(quartz, quartz.kCGEventMouseMoved, pt)
-                await asyncio.sleep(0.008)
+                if await self._sleep_interruptible(0.008):
+                    return ExecutionResult(
+                        ok=True,
+                        mode=self.mode,
+                        latency_ms=(time.monotonic() - t0) * 1000.0,
+                        commands=[cmd],
+                        detail={
+                            "interrupted": True,
+                            "normalized_overlay": normalize_overlay(
+                                cmd, self.geometry, interrupted=True
+                            ),
+                        },
+                        interrupted=True,
+                    )
             self._post_mouse(quartz, quartz.kCGEventLeftMouseDown, target)
             await asyncio.sleep(self._rng.uniform(0.03, 0.07))
             self._post_mouse(quartz, quartz.kCGEventLeftMouseUp, target)
@@ -658,16 +989,25 @@ class LocalMacExecutor(BaseExecutor):
                 ok=True,
                 mode=self.mode,
                 latency_ms=(time.monotonic() - t0) * 1000.0,
-                commands=[ExecutorCommand("click", x, y)],
+                commands=[cmd],
+                detail={
+                    "interrupted": False,
+                    "normalized_overlay": normalize_overlay(
+                        cmd, self.geometry, interrupted=False
+                    ),
+                },
+                interrupted=False,
             )
         except Exception as exc:
             return ExecutionResult(
                 ok=False,
                 mode=self.mode,
                 latency_ms=(time.monotonic() - t0) * 1000.0,
-                commands=[ExecutorCommand("click", x, y)],
+                commands=[cmd],
                 error=f"{type(exc).__name__}: {exc}",
             )
+        finally:
+            self._action_active = False
 
     async def drag(
         self,
@@ -679,6 +1019,11 @@ class LocalMacExecutor(BaseExecutor):
         duration_ms: int = 240,
     ) -> ExecutionResult:
         t0 = time.monotonic()
+        self._cancel_event.clear()
+        self._action_active = True
+        cmd = ExecutorCommand("drag", x1, y1, x2, y2, duration_ms)
+        mouse_down = False
+        current_pt = self._last_pos
         try:
             quartz = self._import_quartz()
             await self._wait_for_idle_guard(quartz)
@@ -686,32 +1031,112 @@ class LocalMacExecutor(BaseExecutor):
             end = Point(x2, y2)
             # Move to start, mouse down, follow Bezier curve while dragging, mouse up
             for pt in bezier_path(self._last_pos, start, steps=10, rng=self._rng):
+                if self._cancel_event.is_set():
+                    return ExecutionResult(
+                        ok=True,
+                        mode=self.mode,
+                        latency_ms=(time.monotonic() - t0) * 1000.0,
+                        commands=[cmd],
+                        detail={
+                            "interrupted": True,
+                            "normalized_overlay": normalize_overlay(
+                                cmd, self.geometry, interrupted=True
+                            ),
+                        },
+                        interrupted=True,
+                    )
                 self._post_mouse(quartz, quartz.kCGEventMouseMoved, pt)
-                await asyncio.sleep(0.006)
+                current_pt = pt
+                if await self._sleep_interruptible(0.006):
+                    return ExecutionResult(
+                        ok=True,
+                        mode=self.mode,
+                        latency_ms=(time.monotonic() - t0) * 1000.0,
+                        commands=[cmd],
+                        detail={
+                            "interrupted": True,
+                            "normalized_overlay": normalize_overlay(
+                                cmd, self.geometry, interrupted=True
+                            ),
+                        },
+                        interrupted=True,
+                    )
             self._post_mouse(quartz, quartz.kCGEventLeftMouseDown, start)
+            mouse_down = True
+            current_pt = start
             await asyncio.sleep(0.03)
             steps = 18
             step_delay = max(0.004, (duration_ms / 1000.0) / steps)
             for pt in bezier_path(start, end, steps=steps, rng=self._rng):
+                if self._cancel_event.is_set():
+                    self._post_mouse(quartz, quartz.kCGEventLeftMouseUp, current_pt)
+                    mouse_down = False
+                    self._last_pos = current_pt
+                    return ExecutionResult(
+                        ok=True,
+                        mode=self.mode,
+                        latency_ms=(time.monotonic() - t0) * 1000.0,
+                        commands=[cmd],
+                        detail={
+                            "interrupted": True,
+                            "normalized_overlay": normalize_overlay(
+                                cmd, self.geometry, interrupted=True
+                            ),
+                        },
+                        interrupted=True,
+                    )
                 self._post_mouse(quartz, quartz.kCGEventLeftMouseDragged, pt)
-                await asyncio.sleep(step_delay)
+                current_pt = pt
+                if await self._sleep_interruptible(step_delay):
+                    self._post_mouse(quartz, quartz.kCGEventLeftMouseUp, current_pt)
+                    mouse_down = False
+                    self._last_pos = current_pt
+                    return ExecutionResult(
+                        ok=True,
+                        mode=self.mode,
+                        latency_ms=(time.monotonic() - t0) * 1000.0,
+                        commands=[cmd],
+                        detail={
+                            "interrupted": True,
+                            "normalized_overlay": normalize_overlay(
+                                cmd, self.geometry, interrupted=True
+                            ),
+                        },
+                        interrupted=True,
+                    )
             self._post_mouse(quartz, quartz.kCGEventLeftMouseUp, end)
+            mouse_down = False
             self._last_pos = end
             await self._jitter_sleep()
             return ExecutionResult(
                 ok=True,
                 mode=self.mode,
                 latency_ms=(time.monotonic() - t0) * 1000.0,
-                commands=[ExecutorCommand("drag", x1, y1, x2, y2, duration_ms)],
+                commands=[cmd],
+                detail={
+                    "interrupted": False,
+                    "normalized_overlay": normalize_overlay(
+                        cmd, self.geometry, interrupted=False
+                    ),
+                },
+                interrupted=False,
             )
         except Exception as exc:
+            if mouse_down:
+                try:
+                    quartz = self._import_quartz()
+                    self._post_mouse(quartz, quartz.kCGEventLeftMouseUp, current_pt)
+                except Exception:
+                    pass
             return ExecutionResult(
                 ok=False,
                 mode=self.mode,
                 latency_ms=(time.monotonic() - t0) * 1000.0,
-                commands=[ExecutorCommand("drag", x1, y1, x2, y2, duration_ms)],
+                commands=[cmd],
                 error=f"{type(exc).__name__}: {exc}",
             )
+        finally:
+            self._action_active = False
 
     async def screenshot(self) -> bytes | None:
         proc = await asyncio.create_subprocess_exec(
@@ -725,6 +1150,61 @@ class LocalMacExecutor(BaseExecutor):
         )
         stdout, _ = await proc.communicate()
         return stdout if proc.returncode == 0 else None
+
+    async def capture_frame(
+        self,
+        width: int = 640,
+        height: int = 360,
+        quality: int = 70,
+    ) -> CapturedFrame | None:
+        t0 = time.monotonic()
+        info = None
+        try:
+            quartz = self._import_quartz()
+            info = detect_hearthstone_window_info(quartz)
+        except Exception:
+            info = None
+        if info is not None:
+            self.geometry = info["geometry"]
+
+        raw_img_bytes: bytes | None = None
+        wid = info.get("window_id") if info else None
+        if wid is not None:
+            proc = await asyncio.create_subprocess_exec(
+                "screencapture",
+                "-x",
+                "-o",
+                "-l",
+                str(wid),
+                "-t",
+                "jpg",
+                "-",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await proc.communicate()
+            if proc.returncode == 0 and stdout:
+                raw_img_bytes = stdout
+
+        if raw_img_bytes is None:
+            raw_img_bytes = await self.screenshot()
+        if not raw_img_bytes:
+            return None
+
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw_img_bytes)) as img:
+            rgb = img.convert("RGB").resize((width, height))
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=max(10, min(95, int(quality))))
+        return CapturedFrame(
+            jpeg_bytes=buf.getvalue(),
+            width=width,
+            height=height,
+            timestamp=time.time(),
+            latency_ms=(time.monotonic() - t0) * 1000.0,
+            window_bounds=self.geometry.to_dict(),
+        )
 
     async def health(self) -> dict[str, Any]:
         accessibility_trusted = check_accessibility_trusted()
@@ -756,20 +1236,68 @@ class DryRunExecutor(BaseExecutor):
 
     mode = "dry-run"
 
-    def __init__(self, *, geometry: BoardGeometry | None = None):
+    def __init__(
+        self,
+        *,
+        geometry: BoardGeometry | None = None,
+        simulated_action_delay_s: float = 0.0,
+        frame_provider: Callable[[int, int, int, int], bytes] | None = None,
+    ):
         super().__init__(geometry=geometry)
         self.history: list[ExecutorCommand] = []
+        self.simulated_action_delay_s = max(0.0, float(simulated_action_delay_s))
+        self._frame_provider = frame_provider
+        self._frame_counter = 0
+        self._cancel_event = asyncio.Event()
+        self.interrupt_count = 0
+        self._action_active = False
+
+    async def interrupt(self) -> dict[str, Any]:
+        was_active = self._action_active
+        self._cancel_event.set()
+        self.interrupt_count += 1
+        return {
+            "ok": True,
+            "interrupted": True,
+            "was_active": was_active,
+            "interrupt_count": self.interrupt_count,
+        }
+
+    async def _run_simulated_delay(self) -> bool:
+        if self.simulated_action_delay_s <= 0.0:
+            return self._cancel_event.is_set()
+        try:
+            await asyncio.wait_for(
+                self._cancel_event.wait(), timeout=self.simulated_action_delay_s
+            )
+            return True
+        except asyncio.TimeoutError:
+            return self._cancel_event.is_set()
 
     async def click(self, x: float, y: float) -> ExecutionResult:
+        t0 = time.monotonic()
+        self._cancel_event.clear()
+        self._action_active = True
         cmd = ExecutorCommand("click", x, y)
-        self.history.append(cmd)
-        return ExecutionResult(
-            ok=True,
-            mode=self.mode,
-            latency_ms=0.1,
-            commands=[cmd],
-            detail={"simulated": True},
-        )
+        try:
+            self.history.append(cmd)
+            interrupted = await self._run_simulated_delay()
+            return ExecutionResult(
+                ok=True,
+                mode=self.mode,
+                latency_ms=max(0.1, (time.monotonic() - t0) * 1000.0),
+                commands=[cmd],
+                detail={
+                    "simulated": True,
+                    "interrupted": interrupted,
+                    "normalized_overlay": normalize_overlay(
+                        cmd, self.geometry, interrupted=interrupted
+                    ),
+                },
+                interrupted=interrupted,
+            )
+        finally:
+            self._action_active = False
 
     async def drag(
         self,
@@ -780,15 +1308,29 @@ class DryRunExecutor(BaseExecutor):
         *,
         duration_ms: int = 240,
     ) -> ExecutionResult:
+        t0 = time.monotonic()
+        self._cancel_event.clear()
+        self._action_active = True
         cmd = ExecutorCommand("drag", x1, y1, x2, y2, duration_ms)
-        self.history.append(cmd)
-        return ExecutionResult(
-            ok=True,
-            mode=self.mode,
-            latency_ms=0.1,
-            commands=[cmd],
-            detail={"simulated": True},
-        )
+        try:
+            self.history.append(cmd)
+            interrupted = await self._run_simulated_delay()
+            return ExecutionResult(
+                ok=True,
+                mode=self.mode,
+                latency_ms=max(0.1, (time.monotonic() - t0) * 1000.0),
+                commands=[cmd],
+                detail={
+                    "simulated": True,
+                    "interrupted": interrupted,
+                    "normalized_overlay": normalize_overlay(
+                        cmd, self.geometry, interrupted=interrupted
+                    ),
+                },
+                interrupted=interrupted,
+            )
+        finally:
+            self._action_active = False
 
     async def screenshot(self) -> bytes | None:
         # Minimal valid 1x1 transparent PNG
@@ -798,12 +1340,37 @@ class DryRunExecutor(BaseExecutor):
             b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
         )
 
+    async def capture_frame(
+        self,
+        width: int = 640,
+        height: int = 360,
+        quality: int = 70,
+    ) -> CapturedFrame | None:
+        t0 = time.monotonic()
+        step = self._frame_counter
+        self._frame_counter += 1
+        if self._frame_provider is not None:
+            jpeg_bytes = self._frame_provider(width, height, quality, step)
+        else:
+            jpeg_bytes = make_synthetic_jpeg_frame(
+                width=width, height=height, quality=quality, step=step
+            )
+        return CapturedFrame(
+            jpeg_bytes=jpeg_bytes,
+            width=width,
+            height=height,
+            timestamp=time.time(),
+            latency_ms=max(0.1, (time.monotonic() - t0) * 1000.0),
+            window_bounds=self.geometry.to_dict(),
+        )
+
     async def health(self) -> dict[str, Any]:
         return {
             "ok": True,
             "mode": self.mode,
             "backend": "dry-run",
             "executed_commands": len(self.history),
+            "interrupt_count": self.interrupt_count,
         }
 
 
