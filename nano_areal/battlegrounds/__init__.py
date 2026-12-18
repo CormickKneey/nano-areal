@@ -53,11 +53,20 @@ from nano_areal.battlegrounds.state_prompt import (
     generate_legal_actions,
     parse_decision,
 )
-from nano_areal.battlegrounds.telemetry import TABLE_COLUMNS, SupabaseTelemetryClient
+from nano_areal.battlegrounds.telemetry import (
+    TABLE_COLUMNS,
+    VALID_AGENT_PHASES,
+    VALID_TRAINING_ALGORITHMS,
+    SupabaseTelemetryClient,
+    normalize_agent_phase,
+    normalize_telemetry_algorithm,
+)
 
 __all__ = [
     "PLACEMENT_REWARDS",
     "TABLE_COLUMNS",
+    "VALID_AGENT_PHASES",
+    "VALID_TRAINING_ALGORITHMS",
     "BaseExecutor",
     "BattlegroundsAgent",
     "BattlegroundsState",
@@ -100,6 +109,8 @@ __all__ = [
     "format_state_text",
     "generate_legal_actions",
     "infer_archetype_tag",
+    "normalize_agent_phase",
+    "normalize_telemetry_algorithm",
     "parse_decision",
     "placement_reward",
     "turn_bucket",

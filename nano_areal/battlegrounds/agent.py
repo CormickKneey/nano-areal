@@ -566,8 +566,11 @@ class BattlegroundsAgent(AgentBase):
                     turn_combat_deltas[outcome.turn] = delta
 
             if self.telemetry is not None:
+                status_phase = (
+                    "matching" if sim.state.phase == "game_over" else sim.state.phase
+                )
                 await self.telemetry.upsert_agent_status(
-                    phase=sim.state.phase,
+                    phase=status_phase,
                     is_live=True,
                     stream_youtube_id=self.stream_youtube_id,
                     policy_version=self.policy_version,
@@ -745,7 +748,7 @@ class BattlegroundsAgent(AgentBase):
 
         if self.telemetry is not None:
             await self.telemetry.upsert_agent_status(
-                phase="lobby",
+                phase="matching",
                 is_live=True,
                 stream_youtube_id=self.stream_youtube_id,
                 mmr=final_state.mmr_after,
