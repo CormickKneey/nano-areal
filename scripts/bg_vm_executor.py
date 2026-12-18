@@ -1,33 +1,67 @@
 #!/usr/bin/env python3
-"""Lightweight zero-heavy-dependency VM-side HTTP executor for macOS UTM VM.
+"""Standalone permission-isolated macOS/VM HTTP executor daemon (`BGExecutor.app`).
 
-Run inside `macOS.utm` so host macOS mouse & keyboard stay 100% untouched:
+Serves on `127.0.0.1:8765` (configurable) so macOS TCC Accessibility & Screen
+Recording permissions can be granted solely to `BGExecutor.app` (or inside a
+UTM VM) without granting Accessibility to Orca or other host processes:
     BG_VM_EXECUTOR_TOKEN=<secret> python3 scripts/bg_vm_executor.py --port 8765
 
-Uses macOS Quartz CGEvent when available (and not in `--mock` mode); falls back
-cleanly to a mock backend when `--mock` is passed for unit tests.
+Endpoints:
+  - GET  /health
+  - GET  /frame?width=640&height=360&quality=70
+  - GET  /screenshot
+  - POST /click
+  - POST /drag
+  - POST /interrupt
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hmac
+import io
 import json
 import math
 import os
 import random
 import subprocess
+import sys
+import threading
 import time
+import uuid
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
-# Minimal valid 1x1 transparent PNG for --mock screenshot responses
+# Ensure repo root is importable when launched directly from BGExecutor.app
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from nano_areal.battlegrounds.executor import (  # noqa: E402
+    BoardGeometry,
+    check_accessibility_trusted,
+    check_screen_recording_ready,
+    detect_hearthstone_window_bounds,
+    detect_hearthstone_window_info,
+    make_synthetic_jpeg_frame,
+    normalize_overlay_coords,
+)
+
+# Minimal valid 1x1 transparent PNG for --mock /screenshot responses
 MOCK_PNG_BYTES = (
     b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
     b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
     b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
 )
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _bezier_points(
@@ -50,14 +84,44 @@ def _bezier_points(
     return pts
 
 
-class PointerBackend:
-    """Executes click, drag, and screenshot either via Quartz or in-memory mock."""
+def _cgimage_to_pil(quartz: Any, cg_image: Any) -> Any | None:
+    """Convert a Quartz CGImageRef to a PIL RGB Image."""
+    from PIL import Image
 
-    def __init__(self, *, mock: bool = False):
+    width = int(quartz.CGImageGetWidth(cg_image))
+    height = int(quartz.CGImageGetHeight(cg_image))
+    if width <= 0 or height <= 0:
+        return None
+    bytes_per_row = int(quartz.CGImageGetBytesPerRow(cg_image))
+    provider = quartz.CGImageGetDataProvider(cg_image)
+    raw = quartz.CGDataProviderCopyData(provider)
+    buf = bytes(raw)
+    img = Image.frombuffer(
+        "RGBA",
+        (width, height),
+        buf,
+        "raw",
+        "BGRA",
+        bytes_per_row,
+        1,
+    )
+    return img.convert("RGB")
+
+
+class PointerBackend:
+    """Interruptible click/drag + Hearthstone window frame capture backend."""
+
+    def __init__(self, *, mock: bool = False, mock_step_delay_s: float = 0.0):
         self.mock = mock
+        self.mock_step_delay_s = max(0.0, float(mock_step_delay_s))
         self._quartz: Any = None
         self.recorded_events: list[dict[str, Any]] = []
         self._last_xy = (640.0, 360.0)
+        self._frame_seq = 0
+        self._cancel_event = threading.Event()
+        self._state_lock = threading.Lock()
+        self._active_action_id: str | None = None
+        self._geometry = BoardGeometry()
         if not mock:
             try:
                 import Quartz  # type: ignore
@@ -70,31 +134,193 @@ class PointerBackend:
     def backend_name(self) -> str:
         return "mock" if self.mock or self._quartz is None else "quartz"
 
+    @property
+    def active_action_id(self) -> str | None:
+        with self._state_lock:
+            return self._active_action_id
+
+    def _begin_action(self) -> str:
+        action_id = f"act-{uuid.uuid4().hex[:10]}"
+        with self._state_lock:
+            self._cancel_event.clear()
+            self._active_action_id = action_id
+        return action_id
+
+    def _end_action(self, action_id: str) -> None:
+        with self._state_lock:
+            if self._active_action_id == action_id:
+                self._active_action_id = None
+
+    def interrupt(self) -> dict[str, Any]:
+        """Immediately trigger the cancel event to abort any in-flight click/drag."""
+        with self._state_lock:
+            active_id = self._active_action_id
+            self._cancel_event.set()
+        return {
+            "ok": True,
+            "interrupted_action_id": active_id,
+            "was_active": active_id is not None,
+        }
+
+    def _detect_window_info(self) -> dict[str, Any] | None:
+        if self.backend_name == "mock":
+            return {
+                "geometry": self._geometry,
+                "window_id": None,
+                "owner_name": "Hearthstone (mock)",
+                "raw_bounds": {
+                    "x": self._geometry.offset_x,
+                    "y": self._geometry.offset_y,
+                    "width": self._geometry.width,
+                    "height": self._geometry.height,
+                },
+                "titlebar_height": 0.0,
+            }
+        info = detect_hearthstone_window_info(self._quartz)
+        if info is not None:
+            self._geometry = info["geometry"]
+            return info
+        bounds = detect_hearthstone_window_bounds(self._quartz)
+        if bounds is not None:
+            self._geometry = bounds
+            return {
+                "geometry": bounds,
+                "window_id": None,
+                "owner_name": "Hearthstone",
+                "raw_bounds": bounds.to_dict(),
+                "titlebar_height": 0.0,
+            }
+        return None
+
+    def health_info(self) -> dict[str, Any]:
+        win_info = self._detect_window_info()
+        hs_window: dict[str, Any] | None = None
+        if win_info is not None:
+            hs_window = dict(win_info["geometry"].to_dict())
+            if win_info.get("window_id") is not None:
+                hs_window["window_id"] = win_info["window_id"]
+        if self.backend_name == "mock":
+            accessibility_trusted: bool | None = True
+            screen_recording_ready: bool | None = True
+        else:
+            accessibility_trusted = check_accessibility_trusted()
+            screen_recording_ready = check_screen_recording_ready()
+        return {
+            "ok": True,
+            "backend": self.backend_name,
+            "events_count": len(self.recorded_events),
+            "accessibility_trusted": accessibility_trusted,
+            "screen_recording_ready": bool(screen_recording_ready),
+            "hearthstone_window": hs_window,
+            "active_action_id": self.active_action_id,
+        }
+
     def _post(self, event_type: Any, x: float, y: float) -> None:
         ev = self._quartz.CGEventCreateMouseEvent(
             None, event_type, (float(x), float(y)), self._quartz.kCGMouseButtonLeft
         )
         self._quartz.CGEventPost(self._quartz.kCGHIDEventTap, ev)
 
-    def click(self, x: float, y: float) -> dict[str, Any]:
+    def _wait_step(self, seconds: float) -> bool:
+        """Sleep up to `seconds`; returns True immediately if cancel event fires."""
+        if self._cancel_event.is_set():
+            return True
+        if seconds <= 0.0:
+            return self._cancel_event.is_set()
+        return self._cancel_event.wait(timeout=seconds)
+
+    def click(
+        self,
+        x: float,
+        y: float,
+        *,
+        label: str = "",
+        step_delay_ms: float | None = None,
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        action_id = self._begin_action()
+        self._detect_window_info()
+        interrupted = False
         event = {"action": "click", "x": float(x), "y": float(y), "ts": time.time()}
         self.recorded_events.append(event)
-        if self.backend_name == "quartz":
-            for px, py in _bezier_points(
-                self._last_xy[0], self._last_xy[1], x, y, steps=10
-            ):
-                self._post(self._quartz.kCGEventMouseMoved, px, py)
-                time.sleep(0.006)
-            self._post(self._quartz.kCGEventLeftMouseDown, x, y)
-            time.sleep(random.uniform(0.03, 0.06))
-            self._post(self._quartz.kCGEventLeftMouseUp, x, y)
-            time.sleep(random.uniform(0.08, 0.18))
-        self._last_xy = (float(x), float(y))
-        return {"ok": True, "backend": self.backend_name, "x": float(x), "y": float(y)}
+        try:
+            pts = _bezier_points(self._last_xy[0], self._last_xy[1], x, y, steps=10)
+            if self.backend_name == "quartz":
+                delay = (
+                    0.006
+                    if step_delay_ms is None
+                    else max(0.0, step_delay_ms / 1000.0)
+                )
+                for px, py in pts:
+                    if self._cancel_event.is_set():
+                        interrupted = True
+                        break
+                    self._post(self._quartz.kCGEventMouseMoved, px, py)
+                    if self._wait_step(delay):
+                        interrupted = True
+                        break
+                if not interrupted:
+                    self._post(self._quartz.kCGEventLeftMouseDown, x, y)
+                    if self._wait_step(random.uniform(0.03, 0.06)):
+                        interrupted = True
+                    self._post(self._quartz.kCGEventLeftMouseUp, x, y)
+                    if not interrupted:
+                        self._wait_step(random.uniform(0.08, 0.18))
+                        if self._cancel_event.is_set():
+                            interrupted = True
+            else:
+                delay = (
+                    self.mock_step_delay_s
+                    if step_delay_ms is None
+                    else max(0.0, step_delay_ms / 1000.0)
+                )
+                for _ in pts:
+                    if self._wait_step(delay):
+                        interrupted = True
+                        break
+            if not interrupted:
+                self._last_xy = (float(x), float(y))
+            event["interrupted"] = interrupted
+            overlay = normalize_overlay_coords(
+                "click",
+                float(x),
+                float(y),
+                float(x),
+                float(y),
+                self._geometry,
+                label=label,
+                interrupted=interrupted,
+            )
+            return {
+                "ok": True,
+                "interrupted": interrupted,
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                "action_id": action_id,
+                "backend": self.backend_name,
+                "x": float(x),
+                "y": float(y),
+                "normalized_overlay": overlay,
+            }
+        finally:
+            self._end_action(action_id)
 
     def drag(
-        self, x1: float, y1: float, x2: float, y2: float, duration_ms: int = 240
+        self,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        duration_ms: int = 240,
+        *,
+        label: str = "",
+        step_delay_ms: float | None = None,
     ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        action_id = self._begin_action()
+        self._detect_window_info()
+        interrupted = False
+        mouse_down = False
+        current_xy = self._last_xy
         event = {
             "action": "drag",
             "x1": float(x1),
@@ -105,28 +331,100 @@ class PointerBackend:
             "ts": time.time(),
         }
         self.recorded_events.append(event)
-        if self.backend_name == "quartz":
-            for px, py in _bezier_points(
-                self._last_xy[0], self._last_xy[1], x1, y1, steps=8
-            ):
-                self._post(self._quartz.kCGEventMouseMoved, px, py)
-                time.sleep(0.005)
-            self._post(self._quartz.kCGEventLeftMouseDown, x1, y1)
-            time.sleep(0.03)
+        try:
             steps = 16
-            step_sleep = max(0.004, (duration_ms / 1000.0) / steps)
-            for px, py in _bezier_points(x1, y1, x2, y2, steps=steps):
-                self._post(self._quartz.kCGEventLeftMouseDragged, px, py)
-                time.sleep(step_sleep)
-            self._post(self._quartz.kCGEventLeftMouseUp, x2, y2)
-            time.sleep(random.uniform(0.08, 0.18))
-        self._last_xy = (float(x2), float(y2))
-        return {
-            "ok": True,
-            "backend": self.backend_name,
-            "from": [float(x1), float(y1)],
-            "to": [float(x2), float(y2)],
-        }
+            move_pts = _bezier_points(
+                self._last_xy[0], self._last_xy[1], x1, y1, steps=8
+            )
+            drag_pts = _bezier_points(x1, y1, x2, y2, steps=steps)
+            if self.backend_name == "quartz":
+                move_sleep = (
+                    0.005
+                    if step_delay_ms is None
+                    else max(0.0, step_delay_ms / 1000.0)
+                )
+                for px, py in move_pts:
+                    if self._cancel_event.is_set():
+                        interrupted = True
+                        break
+                    self._post(self._quartz.kCGEventMouseMoved, px, py)
+                    current_xy = (px, py)
+                    if self._wait_step(move_sleep):
+                        interrupted = True
+                        break
+                if not interrupted:
+                    self._post(self._quartz.kCGEventLeftMouseDown, x1, y1)
+                    mouse_down = True
+                    current_xy = (float(x1), float(y1))
+                    if self._wait_step(0.03):
+                        interrupted = True
+                step_sleep = (
+                    max(0.004, (duration_ms / 1000.0) / steps)
+                    if step_delay_ms is None
+                    else max(0.0, step_delay_ms / 1000.0)
+                )
+                if not interrupted:
+                    for px, py in drag_pts:
+                        if self._cancel_event.is_set():
+                            interrupted = True
+                            break
+                        self._post(self._quartz.kCGEventLeftMouseDragged, px, py)
+                        current_xy = (px, py)
+                        if self._wait_step(step_sleep):
+                            interrupted = True
+                            break
+                if mouse_down:
+                    up_x, up_y = current_xy if interrupted else (float(x2), float(y2))
+                    self._post(self._quartz.kCGEventLeftMouseUp, up_x, up_y)
+                    mouse_down = False
+                if not interrupted:
+                    self._wait_step(random.uniform(0.08, 0.18))
+                    if self._cancel_event.is_set():
+                        interrupted = True
+            else:
+                step_sleep = (
+                    self.mock_step_delay_s
+                    if step_delay_ms is None
+                    else max(0.0, step_delay_ms / 1000.0)
+                )
+                for px, py in drag_pts:
+                    current_xy = (px, py)
+                    if self._wait_step(step_sleep):
+                        interrupted = True
+                        break
+            self._last_xy = current_xy if interrupted else (float(x2), float(y2))
+            event["interrupted"] = interrupted
+            overlay = normalize_overlay_coords(
+                "drag",
+                float(x1),
+                float(y1),
+                float(x2),
+                float(y2),
+                self._geometry,
+                label=label,
+                interrupted=interrupted,
+            )
+            return {
+                "ok": True,
+                "interrupted": interrupted,
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                "action_id": action_id,
+                "backend": self.backend_name,
+                "from": [float(x1), float(y1)],
+                "to": [float(x2), float(y2)],
+                "normalized_overlay": overlay,
+            }
+        finally:
+            if mouse_down and self.backend_name == "quartz":
+                try:
+                    self._post(
+                        self._quartz.kCGEventLeftMouseUp,
+                        current_xy[0],
+                        current_xy[1],
+                    )
+                except Exception:
+                    pass
+            self._end_action(action_id)
 
     def screenshot(self) -> bytes:
         if self.backend_name == "mock":
@@ -141,6 +439,102 @@ class PointerBackend:
                 f"screencapture failed: {proc.stderr.decode(errors='replace')}"
             )
         return proc.stdout
+
+    def capture_frame(
+        self,
+        width: int = 640,
+        height: int = 360,
+        quality: int = 70,
+    ) -> dict[str, Any]:
+        """Capture Hearthstone window resized to `width x height` JPEG."""
+        t0 = time.monotonic()
+        w = max(64, min(1920, int(width)))
+        h = max(64, min(1080, int(height)))
+        q = max(10, min(95, int(quality)))
+        win_info = self._detect_window_info()
+        geom = win_info["geometry"] if win_info is not None else self._geometry
+
+        if self.backend_name == "mock":
+            step = self._frame_seq
+            self._frame_seq += 1
+            jpeg = make_synthetic_jpeg_frame(width=w, height=h, quality=q, step=step)
+        else:
+            jpeg = self._capture_live_jpeg(win_info, width=w, height=h, quality=q)
+
+        b64 = base64.b64encode(jpeg).decode("ascii")
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        return {
+            "ok": True,
+            "mime_type": "image/jpeg",
+            "width": w,
+            "height": h,
+            "quality": q,
+            "image_b64": b64,
+            "data_url": f"data:image/jpeg;base64,{b64}",
+            "window_bounds": geom.to_dict(),
+            "latency_ms": latency_ms,
+            "timestamp": _utc_now(),
+        }
+
+    def _capture_live_jpeg(
+        self,
+        win_info: dict[str, Any] | None,
+        *,
+        width: int,
+        height: int,
+        quality: int,
+    ) -> bytes:
+        from PIL import Image
+
+        pil_img = None
+        wid = win_info.get("window_id") if win_info else None
+        titlebar = float(win_info.get("titlebar_height", 0.0)) if win_info else 0.0
+
+        # 1. Preferred: fast Quartz CGWindowListCreateImage for the Hearthstone window
+        if wid is not None and self._quartz is not None and hasattr(
+            self._quartz, "CGWindowListCreateImage"
+        ):
+            try:
+                cg_img = self._quartz.CGWindowListCreateImage(
+                    self._quartz.CGRectNull,
+                    self._quartz.kCGWindowListOptionIncludingWindow,
+                    int(wid),
+                    getattr(self._quartz, "kCGWindowImageBoundsIgnoreFraming", 1),
+                )
+                if cg_img is not None:
+                    pil_img = _cgimage_to_pil(self._quartz, cg_img)
+            except Exception:
+                pil_img = None
+
+        # 2. Fallback: `screencapture -x -o -l <window_id>`
+        if pil_img is None and wid is not None:
+            proc = subprocess.run(
+                ["screencapture", "-x", "-o", "-l", str(wid), "-t", "jpg", "-"],
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                pil_img = Image.open(io.BytesIO(proc.stdout)).convert("RGB")
+
+        # 3. Last resort: full display capture
+        if pil_img is None:
+            raw_png = self.screenshot()
+            pil_img = Image.open(io.BytesIO(raw_png)).convert("RGB")
+            titlebar = 0.0
+
+        # Trim macOS titlebar from windowed capture when applicable
+        if titlebar > 0 and win_info is not None:
+            raw_h = float(win_info.get("raw_bounds", {}).get("height", 0.0))
+            if raw_h > titlebar and pil_img.height > 40:
+                scale = pil_img.height / raw_h
+                crop_top = int(round(titlebar * scale))
+                if 0 < crop_top < pil_img.height - 20:
+                    pil_img = pil_img.crop((0, crop_top, pil_img.width, pil_img.height))
+
+        resized = pil_img.resize((width, height))
+        buf = io.BytesIO()
+        resized.save(buf, format="JPEG", quality=quality)
+        return buf.getvalue()
 
 
 class VMExecutorHTTPServer(ThreadingHTTPServer):
@@ -185,8 +579,10 @@ class _VMExecutorHandler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _read_json(self) -> dict[str, Any] | None:
+    def _read_json(self, *, allow_empty: bool = False) -> dict[str, Any] | None:
         length = int(self.headers.get("Content-Length", "0"))
+        if length == 0 and allow_empty:
+            return {}
         if length <= 0 or length > 1_000_000:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
             return None
@@ -204,17 +600,35 @@ class _VMExecutorHandler(BaseHTTPRequestHandler):
         return parsed
 
     def do_GET(self) -> None:  # noqa: N802
-        if self.path == "/health":
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "backend": self.server.backend.backend_name,
-                    "events_count": len(self.server.backend.recorded_events),
-                },
-            )
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path == "/health":
+            self._send_json(HTTPStatus.OK, self.server.backend.health_info())
             return
-        if self.path == "/screenshot":
+        if path == "/frame":
+            if not self._check_auth():
+                return
+            qs = parse_qs(parsed.query)
+            try:
+                width = int(qs.get("width", ["640"])[0])
+                height = int(qs.get("height", ["360"])[0])
+                quality = int(qs.get("quality", ["70"])[0])
+            except ValueError:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "width, height, and quality must be integers"},
+                )
+                return
+            try:
+                frame = self.server.backend.capture_frame(
+                    width=width, height=height, quality=quality
+                )
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, frame)
+            return
+        if path == "/screenshot":
             if not self._check_auth():
                 return
             try:
@@ -233,29 +647,52 @@ class _VMExecutorHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         if not self._check_auth():
             return
+        path = urlparse(self.path).path
+        if path == "/interrupt":
+            _ = self._read_json(allow_empty=True)
+            result = self.server.backend.interrupt()
+            self._send_json(HTTPStatus.OK, result)
+            return
         body = self._read_json()
         if body is None:
             return
-        if self.path == "/click":
+        if path == "/click":
             if "x" not in body or "y" not in body:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "x and y required"})
                 return
-            result = self.server.backend.click(float(body["x"]), float(body["y"]))
+            step_delay = (
+                float(body["step_delay_ms"])
+                if body.get("step_delay_ms") is not None
+                else None
+            )
+            result = self.server.backend.click(
+                float(body["x"]),
+                float(body["y"]),
+                label=str(body.get("label", "")),
+                step_delay_ms=step_delay,
+            )
             self._send_json(HTTPStatus.OK, result)
             return
-        if self.path == "/drag":
+        if path == "/drag":
             required = ("x1", "y1", "x2", "y2")
             if not all(k in body for k in required):
                 self._send_json(
                     HTTPStatus.BAD_REQUEST, {"error": "x1, y1, x2, y2 required"}
                 )
                 return
+            step_delay = (
+                float(body["step_delay_ms"])
+                if body.get("step_delay_ms") is not None
+                else None
+            )
             result = self.server.backend.drag(
                 float(body["x1"]),
                 float(body["y1"]),
                 float(body["x2"]),
                 float(body["y2"]),
                 duration_ms=int(body.get("duration_ms", 240)),
+                label=str(body.get("label", "")),
+                step_delay_ms=step_delay,
             )
             self._send_json(HTTPStatus.OK, result)
             return
@@ -268,9 +705,10 @@ def create_server(
     *,
     token: str = "",
     mock: bool = False,
+    mock_step_delay_s: float = 0.0,
 ) -> VMExecutorHTTPServer:
     """Create a configured VMExecutorHTTPServer (use port=0 for ephemeral port)."""
-    backend = PointerBackend(mock=mock)
+    backend = PointerBackend(mock=mock, mock_step_delay_s=mock_step_delay_s)
     return VMExecutorHTTPServer((host, port), token=token, backend=backend)
 
 

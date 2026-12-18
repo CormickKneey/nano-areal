@@ -16,7 +16,18 @@ from typing import Any
 from openai import AsyncOpenAI
 
 from nano_areal.agent.base import AgentBase
-from nano_areal.battlegrounds.executor import BaseExecutor, DryRunExecutor
+from nano_areal.battlegrounds.duplex import (
+    DuplexStreamController,
+    FrameDiffGate,
+    RollingFrameBuffer,
+    build_hybrid_multimodal_prompt,
+)
+from nano_areal.battlegrounds.executor import (
+    BaseExecutor,
+    DryRunExecutor,
+    action_to_commands,
+    normalize_overlay,
+)
 from nano_areal.battlegrounds.playbook import PlaybookStore
 from nano_areal.battlegrounds.power_log import (
     DEFAULT_UPGRADE_COSTS,
@@ -330,6 +341,15 @@ class BattlegroundsAgent(AgentBase):
         gamma: float = 0.95,
         tokenizer: Any | None = None,
         start_monotonic: float | None = None,
+        duplex_enabled: bool = False,
+        multimodal_train: bool = False,
+        attach_frames: bool | None = None,
+        capture_hz: float = 2.5,
+        frame_diff_threshold: float = 0.025,
+        scene_cut_threshold: float = 0.12,
+        max_idle_interval_s: float = 4.0,
+        visual_ui_grounding: bool = True,
+        duplex_controller: DuplexStreamController | None = None,
     ):
         self.executor = executor or DryRunExecutor()
         self.tailer = tailer
@@ -347,7 +367,59 @@ class BattlegroundsAgent(AgentBase):
         self.gamma = gamma
         self.tokenizer = tokenizer
         self._start_monotonic = start_monotonic or time.monotonic()
+        self.duplex_enabled = bool(duplex_enabled or duplex_controller is not None)
+        self.multimodal_train = bool(multimodal_train)
+        self.attach_frames = (
+            bool(self.duplex_enabled and self.multimodal_train)
+            if attach_frames is None
+            else bool(attach_frames)
+        )
+        self.capture_hz = float(capture_hz)
+        self.frame_diff_threshold = float(frame_diff_threshold)
+        self.scene_cut_threshold = float(scene_cut_threshold)
+        self.max_idle_interval_s = float(max_idle_interval_s)
+        self.visual_ui_grounding = bool(visual_ui_grounding)
+        self.duplex_controller = duplex_controller
+        self._active_controller: DuplexStreamController | None = duplex_controller
         self.last_match_summary: MatchSummary | None = None
+
+    def _get_or_create_controller(self) -> DuplexStreamController | None:
+        if not self.duplex_enabled:
+            return None
+        if self._active_controller is None:
+            self._active_controller = DuplexStreamController(
+                self.executor,
+                tailer=self.tailer,
+                capture_hz=self.capture_hz,
+                diff_gate=FrameDiffGate(
+                    threshold=self.frame_diff_threshold,
+                    scene_cut_threshold=self.scene_cut_threshold,
+                    max_idle_interval_s=self.max_idle_interval_s,
+                ),
+                frame_buffer=RollingFrameBuffer(max_frames=2),
+            )
+        return self._active_controller
+
+    def _attach_duplex_snapshot(
+        self,
+        snapshot: dict[str, Any],
+        *,
+        controller: DuplexStreamController | None,
+        visual_mode: str = "hybrid",
+        overlay: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if controller is None:
+            return snapshot
+        enriched = dict(snapshot)
+        mode: Any = (
+            visual_mode if visual_mode in ("hybrid", "visual", "text") else "hybrid"
+        )
+        enriched["duplex"] = controller.telemetry_dict(
+            multimodal_train=self.multimodal_train,
+            visual_mode=mode,
+            overlay=overlay,
+        )
+        return enriched
 
     async def run(self, data: Any, **extra_kwargs) -> dict[str, float]:
         """Run one full BG match (or dry-run replay) and return `{id: reward}`."""
@@ -391,13 +463,27 @@ class BattlegroundsAgent(AgentBase):
         if not legal_actions:
             raise RuntimeError(f"No legal actions in phase={state.phase!r}")
 
-        messages = build_prompt(
+        messages: list[dict[str, Any]] = build_prompt(
             state,
             legal_actions,
             active_rule_texts,
             max_prompt_tokens=self.max_prompt_tokens,
             tokenizer=self.tokenizer,
         )
+        controller = self._active_controller if self.duplex_enabled else None
+        visual_mode = (
+            "hybrid" if (controller is not None or self.attach_frames) else "text"
+        )
+        if self.attach_frames:
+            frame = None
+            if controller is not None:
+                buffered = await controller.ensure_latest_frame()
+                if buffered is not None:
+                    frame = buffered.frame
+            else:
+                frame = await self.executor.capture_frame(width=640, height=360)
+            if frame is not None:
+                messages = build_hybrid_multimodal_prompt(messages, frame.data_url)
 
         t0 = time.monotonic()
         response = await client.chat.completions.create(
@@ -434,7 +520,38 @@ class BattlegroundsAgent(AgentBase):
             chosen = end_turn
             invalid = True
 
-        await self.executor.execute_action(chosen, state)
+        if controller is not None:
+            async with controller.action_guard():
+                exec_res = await self.executor.execute_action(chosen, state)
+        else:
+            exec_res = await self.executor.execute_action(chosen, state)
+
+        overlay: dict[str, Any] | None = None
+        if controller is not None:
+            raw_overlay = exec_res.detail.get("normalized_overlay")
+            if isinstance(raw_overlay, dict):
+                overlay = dict(raw_overlay)
+                overlay["label"] = chosen.label
+                overlay["interrupted"] = bool(
+                    exec_res.interrupted or overlay.get("interrupted", False)
+                )
+            else:
+                cmds = action_to_commands(chosen, state, self.executor.geometry)
+                if cmds:
+                    overlay = normalize_overlay(
+                        cmds[-1],
+                        self.executor.geometry,
+                        label=chosen.label,
+                        interrupted=bool(exec_res.interrupted),
+                    )
+            controller.last_overlay = overlay
+
+        board_snapshot = self._attach_duplex_snapshot(
+            state.snapshot(),
+            controller=controller,
+            visual_mode=visual_mode,
+            overlay=overlay,
+        )
 
         unspent_gold = state.gold if chosen.action_type == "END_TURN" else 0
         outcome = StepOutcome(
@@ -452,7 +569,7 @@ class BattlegroundsAgent(AgentBase):
             "turn": state.turn,
             "step_idx": step_idx,
             "phase": state.phase,
-            "board_snapshot": state.snapshot(),
+            "board_snapshot": board_snapshot,
             "legal_actions": [a.to_dict() for a in legal_actions],
             "think_text": parsed.think_text,
             "chosen_action_id": chosen.action_id,
@@ -490,135 +607,151 @@ class BattlegroundsAgent(AgentBase):
         active_rules = self.playbook.get_active_rules() if self.playbook else []
         active_rule_texts = [r.rule_text for r in active_rules]
         active_rule_ids = [r.id for r in active_rules]
+        controller = self._get_or_create_controller()
+        started_controller = False
+        if controller is not None and not controller.running:
+            await controller.start()
+            started_controller = True
 
-        # Option A: replay a Power.log fixture and decide on recruiting snapshots
-        if "power_log_lines" in config or "power_log_path" in config:
-            lines = config.get("power_log_lines")
-            if lines is None:
-                lines = (
-                    Path(config["power_log_path"])
-                    .read_text(encoding="utf-8")
-                    .splitlines()
+        try:
+            # Option A: replay a Power.log fixture and decide on recruiting snapshots
+            if "power_log_lines" in config or "power_log_path" in config:
+                lines = config.get("power_log_lines")
+                if lines is None:
+                    lines = (
+                        Path(config["power_log_path"])
+                        .read_text(encoding="utf-8")
+                        .splitlines()
+                    )
+                parser = PowerLogParser()
+                steps: list[StepOutcome] = []
+                turn_records: list[dict[str, Any]] = []
+                turn_combat_deltas: dict[int, int] = {}
+                match_id = str(
+                    config.get("match_id") or f"bg-replay-{uuid.uuid4().hex[:10]}"
                 )
-            parser = PowerLogParser()
-            steps: list[StepOutcome] = []
-            turn_records: list[dict[str, Any]] = []
-            turn_combat_deltas: dict[int, int] = {}
-            match_id = str(
-                config.get("match_id") or f"bg-replay-{uuid.uuid4().hex[:10]}"
-            )
+                await self._upsert_match_start(
+                    match_id=match_id,
+                    started_at=started_at,
+                    state=parser.state,
+                )
+                decided_turns: set[int] = set()
+                step_idx = 0
+
+                for line in lines:
+                    events = parser.feed_line(line)
+                    snap = parser.state
+                    for ev in events:
+                        if ev.kind == "combat_ended":
+                            turn_combat_deltas[ev.turn] = int(
+                                ev.detail.get("combat_hp_delta", 0)
+                            )
+                    if (
+                        snap.phase == "recruiting"
+                        and snap.turn > 0
+                        and snap.turn not in decided_turns
+                        and (snap.shop or snap.hand or snap.board)
+                    ):
+                        decided_turns.add(snap.turn)
+                        outcome, _, record = await self._decide_and_act(
+                            client, snap, match_id, step_idx, active_rule_texts
+                        )
+                        steps.append(outcome)
+                        turn_records.append(record)
+                        step_idx += 1
+
+                final_state = parser.state
+                return await self._finalize_match(
+                    match_id=match_id,
+                    started_at=started_at,
+                    final_state=final_state,
+                    steps=steps,
+                    turn_records=turn_records,
+                    turn_combat_deltas=turn_combat_deltas,
+                    active_rule_ids=active_rule_ids,
+                )
+
+            # Option B: interactive synthetic Battlegrounds match simulator
+            seed = int(config.get("seed", 42))
+            max_turns = int(config.get("max_turns", 3))
+            sim = DryRunMatchSimulator(seed=seed, max_turns=max_turns)
+            match_id = str(config.get("match_id") or sim.state.game_id)
             await self._upsert_match_start(
                 match_id=match_id,
                 started_at=started_at,
-                state=parser.state,
+                state=sim.state,
             )
-            decided_turns: set[int] = set()
+
+            steps = []
+            turn_records = []
+            turn_combat_deltas = {}
             step_idx = 0
+            steps_in_turn = 0
+            current_turn = sim.state.turn
 
-            for line in lines:
-                events = parser.feed_line(line)
-                snap = parser.state
-                for ev in events:
-                    if ev.kind == "combat_ended":
-                        turn_combat_deltas[ev.turn] = int(
-                            ev.detail.get("combat_hp_delta", 0)
-                        )
+            while sim.state.phase != "game_over" and step_idx < self.max_total_steps:
+                if sim.state.turn != current_turn:
+                    current_turn = sim.state.turn
+                    steps_in_turn = 0
+
+                outcome, chosen, record = await self._decide_and_act(
+                    client, sim.state, match_id, step_idx, active_rule_texts
+                )
+                steps.append(outcome)
+                turn_records.append(record)
+                step_idx += 1
+                steps_in_turn += 1
+
                 if (
-                    snap.phase == "recruiting"
-                    and snap.turn > 0
-                    and snap.turn not in decided_turns
-                    and (snap.shop or snap.hand or snap.board)
+                    steps_in_turn >= self.max_steps_per_turn
+                    and chosen.action_type != "END_TURN"
                 ):
-                    decided_turns.add(snap.turn)
-                    outcome, _, record = await self._decide_and_act(
-                        client, snap, match_id, step_idx, active_rule_texts
+                    # Guard against infinite loops if model never chooses END_TURN
+                    end_action = LegalAction(
+                        0, "END_TURN", "END_TURN (forced step cap)", {}
                     )
-                    steps.append(outcome)
-                    turn_records.append(record)
-                    step_idx += 1
+                    delta = sim.apply(end_action)
+                    turn_combat_deltas[outcome.turn] = delta
+                else:
+                    delta = sim.apply(chosen)
+                    if chosen.action_type == "END_TURN":
+                        turn_combat_deltas[outcome.turn] = delta
 
-            final_state = parser.state
+                if self.telemetry is not None:
+                    status_phase = (
+                        "matching"
+                        if sim.state.phase == "game_over"
+                        else sim.state.phase
+                    )
+                    current_board = self._attach_duplex_snapshot(
+                        sim.state.snapshot(),
+                        controller=controller,
+                        visual_mode="hybrid",
+                    )
+                    await self.telemetry.upsert_agent_status(
+                        phase=status_phase,
+                        is_live=True,
+                        stream_youtube_id=self.stream_youtube_id,
+                        policy_version=self.policy_version,
+                        training_step=self.training_step,
+                        uptime_seconds=time.monotonic() - self._start_monotonic,
+                        executor_mode=self.executor.mode,
+                        current_match_id=match_id,
+                        current_board=current_board,
+                    )
+
             return await self._finalize_match(
                 match_id=match_id,
                 started_at=started_at,
-                final_state=final_state,
+                final_state=sim.state,
                 steps=steps,
                 turn_records=turn_records,
                 turn_combat_deltas=turn_combat_deltas,
                 active_rule_ids=active_rule_ids,
             )
-
-        # Option B: interactive synthetic Battlegrounds match simulator
-        seed = int(config.get("seed", 42))
-        max_turns = int(config.get("max_turns", 3))
-        sim = DryRunMatchSimulator(seed=seed, max_turns=max_turns)
-        match_id = str(config.get("match_id") or sim.state.game_id)
-        await self._upsert_match_start(
-            match_id=match_id,
-            started_at=started_at,
-            state=sim.state,
-        )
-
-        steps = []
-        turn_records = []
-        turn_combat_deltas = {}
-        step_idx = 0
-        steps_in_turn = 0
-        current_turn = sim.state.turn
-
-        while sim.state.phase != "game_over" and step_idx < self.max_total_steps:
-            if sim.state.turn != current_turn:
-                current_turn = sim.state.turn
-                steps_in_turn = 0
-
-            outcome, chosen, record = await self._decide_and_act(
-                client, sim.state, match_id, step_idx, active_rule_texts
-            )
-            steps.append(outcome)
-            turn_records.append(record)
-            step_idx += 1
-            steps_in_turn += 1
-
-            if (
-                steps_in_turn >= self.max_steps_per_turn
-                and chosen.action_type != "END_TURN"
-            ):
-                # Guard against infinite loops if model never chooses END_TURN
-                end_action = LegalAction(
-                    0, "END_TURN", "END_TURN (forced step cap)", {}
-                )
-                delta = sim.apply(end_action)
-                turn_combat_deltas[outcome.turn] = delta
-            else:
-                delta = sim.apply(chosen)
-                if chosen.action_type == "END_TURN":
-                    turn_combat_deltas[outcome.turn] = delta
-
-            if self.telemetry is not None:
-                status_phase = (
-                    "matching" if sim.state.phase == "game_over" else sim.state.phase
-                )
-                await self.telemetry.upsert_agent_status(
-                    phase=status_phase,
-                    is_live=True,
-                    stream_youtube_id=self.stream_youtube_id,
-                    policy_version=self.policy_version,
-                    training_step=self.training_step,
-                    uptime_seconds=time.monotonic() - self._start_monotonic,
-                    executor_mode=self.executor.mode,
-                    current_match_id=match_id,
-                    current_board=sim.state.snapshot(),
-                )
-
-        return await self._finalize_match(
-            match_id=match_id,
-            started_at=started_at,
-            final_state=sim.state,
-            steps=steps,
-            turn_records=turn_records,
-            turn_combat_deltas=turn_combat_deltas,
-            active_rule_ids=active_rule_ids,
-        )
+        finally:
+            if started_controller and controller is not None:
+                await controller.stop()
 
     async def _run_live(
         self, client: AsyncOpenAI, config: dict[str, Any]
@@ -649,36 +782,23 @@ class BattlegroundsAgent(AgentBase):
                 state=self.tailer.state,
             )
             registered_match_ids.add(match_id)
-        while step_idx < self.max_total_steps:
-            if stop_event is not None and stop_event.is_set():
-                break
-            events = self.tailer.poll_once()
-            state = self.tailer.state
-            for ev in events:
-                if ev.kind == "game_started":
-                    match_id = state.game_id
-                    if match_id not in registered_match_ids:
-                        await self._upsert_match_start(
-                            match_id=match_id,
-                            started_at=started_at,
-                            state=state,
-                        )
-                        registered_match_ids.add(match_id)
-                elif ev.kind == "combat_ended":
-                    turn_combat_deltas[ev.turn] = int(
-                        ev.detail.get("combat_hp_delta", 0)
-                    )
 
-            if state.phase == "game_over":
-                break
+        controller = self._get_or_create_controller()
+        started_controller = False
+        if controller is not None and not controller.running:
+            await controller.start()
+            started_controller = True
+        last_ui_frame_seq = 0
 
-            if state.phase in ("recruiting", "hero_select") or state.discover_options:
-                if state.turn != last_turn:
-                    last_turn = state.turn
-                    steps_in_turn = 0
-                if steps_in_turn < self.max_steps_per_turn:
-                    legal = generate_legal_actions(state)
-                    if legal:
+        try:
+            while step_idx < self.max_total_steps:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                events = self.tailer.poll_once()
+                state = self.tailer.state
+                for ev in events:
+                    if ev.kind == "game_started":
+                        match_id = state.game_id
                         if match_id not in registered_match_ids:
                             await self._upsert_match_start(
                                 match_id=match_id,
@@ -686,14 +806,84 @@ class BattlegroundsAgent(AgentBase):
                                 state=state,
                             )
                             registered_match_ids.add(match_id)
-                        outcome, chosen, record = await self._decide_and_act(
-                            client, state, match_id, step_idx, active_rule_texts
+                    elif ev.kind == "combat_ended":
+                        turn_combat_deltas[ev.turn] = int(
+                            ev.detail.get("combat_hp_delta", 0)
                         )
-                        steps.append(outcome)
-                        turn_records.append(record)
-                        step_idx += 1
-                        steps_in_turn += 1
+
+                if state.phase == "game_over":
+                    break
+
+                if (
+                    state.phase in ("recruiting", "hero_select")
+                    or state.discover_options
+                ):
+                    if state.turn != last_turn:
+                        last_turn = state.turn
+                        steps_in_turn = 0
+                    if steps_in_turn < self.max_steps_per_turn:
+                        legal = generate_legal_actions(state)
+                        if legal:
+                            if match_id not in registered_match_ids:
+                                await self._upsert_match_start(
+                                    match_id=match_id,
+                                    started_at=started_at,
+                                    state=state,
+                                )
+                                registered_match_ids.add(match_id)
+                            outcome, chosen, record = await self._decide_and_act(
+                                client, state, match_id, step_idx, active_rule_texts
+                            )
+                            steps.append(outcome)
+                            turn_records.append(record)
+                            step_idx += 1
+                            steps_in_turn += 1
+                            if self.telemetry is not None:
+                                current_board = self._attach_duplex_snapshot(
+                                    state.snapshot(),
+                                    controller=controller,
+                                    visual_mode="hybrid",
+                                )
+                                await self.telemetry.upsert_agent_status(
+                                    phase=state.phase,
+                                    is_live=True,
+                                    stream_youtube_id=self.stream_youtube_id,
+                                    policy_version=self.policy_version,
+                                    training_step=self.training_step,
+                                    uptime_seconds=time.monotonic()
+                                    - self._start_monotonic,
+                                    executor_mode=self.executor.mode,
+                                    current_match_id=match_id,
+                                    current_board=current_board,
+                                )
+                            await asyncio.sleep(self.action_settle_s)
+                            continue
+
+                # Visual UI Grounding mode: lobby / hero_select / tutorial / modal popup
+                if (
+                    controller is not None
+                    and self.visual_ui_grounding
+                    and state.phase in ("lobby", "hero_select")
+                ):
+                    latest = controller.frame_buffer.latest()
+                    if latest is not None and latest.seq > last_ui_frame_seq:
+                        last_ui_frame_seq = latest.seq
+                        ui_res = await controller.step_visual_ui_grounding(
+                            client,
+                            self.model_name,
+                            max_tokens=min(self.max_output_tokens, 120),
+                            phase=state.phase,
+                        )
                         if self.telemetry is not None:
+                            current_board = self._attach_duplex_snapshot(
+                                state.snapshot(),
+                                controller=controller,
+                                visual_mode="visual",
+                                overlay=ui_res.get("overlay"),
+                            )
+                            active_mid = (
+                                match_id if match_id in registered_match_ids else None
+                            )
                             await self.telemetry.upsert_agent_status(
                                 phase=state.phase,
                                 is_live=True,
@@ -702,22 +892,26 @@ class BattlegroundsAgent(AgentBase):
                                 training_step=self.training_step,
                                 uptime_seconds=time.monotonic() - self._start_monotonic,
                                 executor_mode=self.executor.mode,
-                                current_match_id=match_id,
-                                current_board=state.snapshot(),
+                                current_match_id=active_mid,
+                                current_board=current_board,
                             )
                         await asyncio.sleep(self.action_settle_s)
                         continue
-            await asyncio.sleep(self.tailer.poll_interval_s)
 
-        return await self._finalize_match(
-            match_id=match_id,
-            started_at=started_at,
-            final_state=self.tailer.state,
-            steps=steps,
-            turn_records=turn_records,
-            turn_combat_deltas=turn_combat_deltas,
-            active_rule_ids=active_rule_ids,
-        )
+                await asyncio.sleep(self.tailer.poll_interval_s)
+
+            return await self._finalize_match(
+                match_id=match_id,
+                started_at=started_at,
+                final_state=self.tailer.state,
+                steps=steps,
+                turn_records=turn_records,
+                turn_combat_deltas=turn_combat_deltas,
+                active_rule_ids=active_rule_ids,
+            )
+        finally:
+            if started_controller and controller is not None:
+                await controller.stop()
 
     async def _finalize_match(
         self,
@@ -798,6 +992,12 @@ class BattlegroundsAgent(AgentBase):
                     await self.telemetry.upsert_playbook_rule(rule.to_supabase_row())
 
         if self.telemetry is not None:
+            controller = self._active_controller if self.duplex_enabled else None
+            final_board = self._attach_duplex_snapshot(
+                final_state.snapshot(),
+                controller=controller,
+                visual_mode="hybrid",
+            )
             await self.telemetry.upsert_agent_status(
                 phase="matching",
                 is_live=True,
@@ -808,7 +1008,7 @@ class BattlegroundsAgent(AgentBase):
                 uptime_seconds=time.monotonic() - self._start_monotonic,
                 executor_mode=self.executor.mode,
                 current_match_id=None,
-                current_board=final_state.snapshot(),
+                current_board=final_board,
             )
 
         self.last_match_summary = MatchSummary(
