@@ -1,0 +1,775 @@
+"""BattlegroundsAgent(AgentBase) integrating with nano-areal's OpenAI Proxy."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import random
+import time
+import uuid
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from openai import AsyncOpenAI
+
+from nano_areal.agent.base import AgentBase
+from nano_areal.battlegrounds.executor import BaseExecutor, DryRunExecutor
+from nano_areal.battlegrounds.playbook import PlaybookStore
+from nano_areal.battlegrounds.power_log import (
+    DEFAULT_UPGRADE_COSTS,
+    BattlegroundsState,
+    HandCardState,
+    HeroState,
+    MinionState,
+    PowerLogParser,
+    PowerLogTailer,
+)
+from nano_areal.battlegrounds.reward import (
+    StepOutcome,
+    compute_step_rewards,
+    placement_reward,
+)
+from nano_areal.battlegrounds.state_prompt import (
+    LegalAction,
+    build_prompt,
+    generate_legal_actions,
+    parse_decision,
+)
+from nano_areal.battlegrounds.telemetry import SupabaseTelemetryClient
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def infer_archetype_tag(state: BattlegroundsState) -> str:
+    """Derive a concise board archetype tag from the final board tribes."""
+    tribes = [
+        m.minion_type for m in state.board if m.minion_type and m.minion_type != "All"
+    ]
+    if not tribes:
+        return "Menagerie" if len(state.board) >= 3 else "Tempo"
+    counts = Counter(tribes)
+    top_tribe, top_count = counts.most_common(1)[0]
+    if top_count >= 3 or (len(tribes) >= 2 and top_count / len(tribes) >= 0.5):
+        return top_tribe
+    if len(counts) >= 3:
+        return "Menagerie"
+    return top_tribe
+
+
+@dataclass
+class MatchSummary:
+    """Metadata captured from the most recent Battlegrounds episode."""
+
+    match_id: str
+    started_at: str
+    ended_at: str
+    hero_name: str
+    hero_card_id: str
+    placement: int | None
+    turns_played: int
+    total_reward: float
+    policy_version: str
+    archetype_tag: str
+    response_ids: list[str] = field(default_factory=list)
+    step_turns: list[int] = field(default_factory=list)
+    step_rewards: dict[str, float] = field(default_factory=dict)
+
+
+class DryRunMatchSimulator:
+    """Deterministic lightweight BG simulator for offline dry-run RL episodes."""
+
+    _SHOP_POOL: tuple[tuple[str, str, int, int, str, int], ...] = (
+        ("CFM_315", "Alleycat", 1, 1, "Beast", 1),
+        ("BGS_115", "Sellemental", 2, 2, "Elemental", 1),
+        ("BGS_028", "Deck Swabbie", 2, 2, "Pirate", 1),
+        ("BG20_100", "Sun-Bacon Relaxer", 1, 2, "Quilboar", 1),
+        ("BG21_000", "Swampstriker", 1, 4, "Murloc", 1),
+        ("BGS_019", "Red Whelp", 1, 2, "Dragon", 1),
+        ("BGS_071", "Deflect-o-Bot", 3, 2, "Mech", 3),
+        ("BG24_001", "Risen Rider", 2, 1, "Undead", 1),
+    )
+
+    def __init__(self, seed: int = 42, max_turns: int = 3):
+        self.rng = random.Random(seed)
+        self.max_turns = max(1, max_turns)
+        self._next_eid = 100
+        self.state = BattlegroundsState(
+            game_id=f"bg-dry-{uuid.uuid4().hex[:10]}",
+            turn=1,
+            phase="recruiting",
+            hero=HeroState(
+                entity_id=64,
+                card_id="TB_BaconShop_HERO_22",
+                name="The Lich King",
+                health=30,
+                max_health=30,
+                armor=8,
+                hero_power_id=65,
+                hero_power_card_id="TB_BaconShop_HP_022",
+                hero_power_name="Reborn Rites",
+                hero_power_cost=0,
+                hero_power_exhausted=False,
+                hero_power_passive=False,
+            ),
+            gold=3,
+            max_gold=3,
+            tavern_tier=1,
+            upgrade_cost=5,
+            refresh_cost=1,
+        )
+        self._roll_shop()
+
+    def _alloc_id(self) -> int:
+        self._next_eid += 1
+        return self._next_eid
+
+    def _roll_shop(self) -> None:
+        count = min(6, 2 + self.state.tavern_tier)
+        offers: list[MinionState] = []
+        for pos in range(1, count + 1):
+            cid, name, atk, hp, tribe, tier = self.rng.choice(self._SHOP_POOL)
+            scale = max(1, self.state.tavern_tier)
+            offers.append(
+                MinionState(
+                    entity_id=self._alloc_id(),
+                    card_id=cid,
+                    name=name,
+                    position=pos,
+                    atk=atk + scale - 1,
+                    health=hp + scale - 1,
+                    max_health=hp + scale - 1,
+                    cost=3,
+                    tech_level=tier,
+                    minion_type=tribe,
+                )
+            )
+        self.state.shop = offers
+        self.state.shop_frozen = False
+
+    def apply(self, action: LegalAction) -> int:
+        """Apply a LegalAction; return combat_hp_delta if END_TURN ran combat."""
+        s = self.state
+        p = action.params
+
+        if action.action_type == "BUY":
+            idx = int(p["shop_index"])
+            if (
+                0 <= idx < len(s.shop)
+                and s.gold >= s.shop[idx].cost
+                and len(s.hand) < 10
+            ):
+                bought = s.shop.pop(idx)
+                s.gold -= bought.cost
+                s.hand.append(
+                    HandCardState(
+                        entity_id=bought.entity_id,
+                        card_id=bought.card_id,
+                        name=bought.name,
+                        position=len(s.hand) + 1,
+                        card_type=bought.card_type,
+                        cost=0,
+                        atk=bought.atk,
+                        health=bought.health,
+                        minion_type=bought.minion_type,
+                        keywords=list(bought.keywords),
+                    )
+                )
+            return 0
+
+        if action.action_type == "PLAY":
+            idx = int(p["hand_index"])
+            if 0 <= idx < len(s.hand) and len(s.board) < 7:
+                card = s.hand.pop(idx)
+                pos = int(p.get("board_pos", len(s.board) + 1))
+                insert_at = max(0, min(len(s.board), pos - 1))
+                s.board.insert(
+                    insert_at,
+                    MinionState(
+                        entity_id=card.entity_id,
+                        card_id=card.card_id,
+                        name=card.name,
+                        position=insert_at + 1,
+                        atk=card.atk,
+                        health=card.health,
+                        max_health=card.health,
+                        minion_type=card.minion_type,
+                        keywords=list(card.keywords),
+                    ),
+                )
+                for i, m in enumerate(s.board, start=1):
+                    m.position = i
+            return 0
+
+        if action.action_type == "SELL":
+            idx = int(p["board_index"])
+            if 0 <= idx < len(s.board):
+                s.board.pop(idx)
+                s.gold = min(10, s.gold + 1)
+                for i, m in enumerate(s.board, start=1):
+                    m.position = i
+            return 0
+
+        if action.action_type == "REORDER":
+            i, j = int(p["from_index"]), int(p["to_index"])
+            if 0 <= i < len(s.board) and 0 <= j < len(s.board):
+                s.board[i], s.board[j] = s.board[j], s.board[i]
+                for idx_m, m in enumerate(s.board, start=1):
+                    m.position = idx_m
+            return 0
+
+        if action.action_type == "UPGRADE":
+            if s.tavern_tier < 6 and s.gold >= s.upgrade_cost:
+                s.gold -= s.upgrade_cost
+                s.tavern_tier += 1
+                s.upgrade_cost = DEFAULT_UPGRADE_COSTS.get(s.tavern_tier, 0)
+            return 0
+
+        if action.action_type == "REFRESH":
+            if s.gold >= s.refresh_cost:
+                s.gold -= s.refresh_cost
+                self._roll_shop()
+            return 0
+
+        if action.action_type == "FREEZE":
+            s.shop_frozen = not s.shop_frozen
+            for offer in s.shop:
+                offer.frozen = s.shop_frozen
+            return 0
+
+        if action.action_type == "HERO_POWER":
+            if (
+                s.hero
+                and not s.hero.hero_power_exhausted
+                and s.gold >= s.hero.hero_power_cost
+            ):
+                s.gold -= s.hero.hero_power_cost
+                s.hero.hero_power_exhausted = True
+                if s.board:
+                    if "Reborn" not in s.board[0].keywords:
+                        s.board[0].keywords.append("Reborn")
+            return 0
+
+        if action.action_type == "END_TURN":
+            return self._resolve_combat_and_advance()
+
+        return 0
+
+    def _resolve_combat_and_advance(self) -> int:
+        s = self.state
+        board_power = sum(m.atk + m.health for m in s.board) + s.tavern_tier * 2
+        opp_power = self.rng.randint(2, 5 + s.turn * 3)
+        delta = max(-15, min(15, board_power - opp_power))
+        s.last_combat_hp_delta = delta
+        if delta < 0 and s.hero is not None:
+            dmg = -delta
+            absorb = min(s.hero.armor, dmg)
+            s.hero.armor -= absorb
+            rem = dmg - absorb
+            s.hero.damage += rem
+            s.hero.health = max(0, s.hero.max_health - s.hero.damage)
+
+        hero_dead = s.hero is not None and s.hero.health <= 0
+        if hero_dead or s.turn >= self.max_turns:
+            s.phase = "game_over"
+            # Score placement deterministically from board strength + remaining HP
+            hp_score = s.hero.effective_hp if s.hero else 0
+            strength = board_power + hp_score // 4
+            if hero_dead:
+                s.placement = 8
+            elif strength >= 22:
+                s.placement = 1
+            elif strength >= 18:
+                s.placement = 2
+            elif strength >= 15:
+                s.placement = 3
+            elif strength >= 12:
+                s.placement = 4
+            elif strength >= 9:
+                s.placement = 5
+            elif strength >= 6:
+                s.placement = 6
+            else:
+                s.placement = 7
+            return delta
+
+        s.turn += 1
+        s.max_gold = min(10, 2 + s.turn)
+        s.gold = s.max_gold
+        s.upgrade_cost = max(0, s.upgrade_cost - 1)
+        if s.hero is not None:
+            s.hero.hero_power_exhausted = False
+        if not s.shop_frozen:
+            self._roll_shop()
+        return delta
+
+
+class BattlegroundsAgent(AgentBase):
+    """nano-areal AgentBase driving one full Hearthstone Battlegrounds match."""
+
+    def __init__(
+        self,
+        *,
+        executor: BaseExecutor | None = None,
+        tailer: PowerLogTailer | None = None,
+        telemetry: SupabaseTelemetryClient | None = None,
+        playbook: PlaybookStore | None = None,
+        model_name: str = "default",
+        policy_version: str = "v0",
+        training_step: int = 0,
+        stream_youtube_id: str | None = None,
+        max_prompt_tokens: int = 1200,
+        max_output_tokens: int = 150,
+        max_steps_per_turn: int = 12,
+        max_total_steps: int = 120,
+        action_settle_s: float = 0.6,
+        gamma: float = 0.95,
+        tokenizer: Any | None = None,
+        start_monotonic: float | None = None,
+    ):
+        self.executor = executor or DryRunExecutor()
+        self.tailer = tailer
+        self.telemetry = telemetry
+        self.playbook = playbook
+        self.model_name = model_name
+        self.policy_version = policy_version
+        self.training_step = training_step
+        self.stream_youtube_id = stream_youtube_id
+        self.max_prompt_tokens = max_prompt_tokens
+        self.max_output_tokens = max_output_tokens
+        self.max_steps_per_turn = max_steps_per_turn
+        self.max_total_steps = max_total_steps
+        self.action_settle_s = action_settle_s
+        self.gamma = gamma
+        self.tokenizer = tokenizer
+        self._start_monotonic = start_monotonic or time.monotonic()
+        self.last_match_summary: MatchSummary | None = None
+
+    async def run(self, data: Any, **extra_kwargs) -> dict[str, float]:
+        """Run one full BG match (or dry-run replay) and return `{id: reward}`."""
+        base_url = extra_kwargs["base_url"]
+        api_key = extra_kwargs["api_key"]
+        http_client = extra_kwargs.get("http_client")
+
+        client_kwargs: dict[str, Any] = {
+            "base_url": base_url,
+            "api_key": api_key,
+            "max_retries": 0,
+        }
+        if http_client is not None:
+            client_kwargs["http_client"] = http_client
+
+        client = AsyncOpenAI(**client_kwargs)
+        config = data if isinstance(data, dict) else {}
+        mode = config.get("mode", self.executor.mode)
+
+        try:
+            if (
+                mode == "dry-run"
+                or "power_log_lines" in config
+                or "power_log_path" in config
+            ):
+                return await self._run_dry_run(client, config)
+            return await self._run_live(client, config)
+        finally:
+            if http_client is None:
+                await client.close()
+
+    async def _decide_and_act(
+        self,
+        client: AsyncOpenAI,
+        state: BattlegroundsState,
+        match_id: str,
+        step_idx: int,
+        active_rule_texts: list[str],
+    ) -> tuple[StepOutcome, LegalAction, dict[str, Any]]:
+        legal_actions = generate_legal_actions(state)
+        if not legal_actions:
+            raise RuntimeError(f"No legal actions in phase={state.phase!r}")
+
+        messages = build_prompt(
+            state,
+            legal_actions,
+            active_rule_texts,
+            max_prompt_tokens=self.max_prompt_tokens,
+            tokenizer=self.tokenizer,
+        )
+
+        t0 = time.monotonic()
+        response = await client.chat.completions.create(
+            model=self.model_name,
+            messages=messages,  # type: ignore[arg-type]
+            max_tokens=self.max_output_tokens,
+            temperature=1.0,
+            top_p=1.0,
+        )
+        latency_ms = (time.monotonic() - t0) * 1000.0
+
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        finish_reason = getattr(choice, "finish_reason", None)
+        truncated = finish_reason in ("length", "max_tokens")
+        parsed = parse_decision(content, legal_actions)
+
+        action_probs: dict[str, float] = {}
+        if choice.logprobs and choice.logprobs.content:
+            # Capture top token probabilities around the chosen action token
+            for tok in choice.logprobs.content[-4:]:
+                if tok.token.strip().lstrip("-").isdigit():
+                    action_probs[tok.token.strip()] = round(math.exp(tok.logprob), 6)
+
+        if parsed.valid and parsed.action is not None:
+            chosen = parsed.action
+            invalid = False
+        else:
+            # Safe fallback: END_TURN if available, otherwise first legal action
+            end_turn = next(
+                (a for a in legal_actions if a.action_type == "END_TURN"),
+                legal_actions[0],
+            )
+            chosen = end_turn
+            invalid = True
+
+        await self.executor.execute_action(chosen, state)
+
+        unspent_gold = state.gold if chosen.action_type == "END_TURN" else 0
+        outcome = StepOutcome(
+            response_id=response.id,
+            turn=state.turn,
+            step_idx=step_idx,
+            action_type=chosen.action_type,
+            unspent_gold_at_end_turn=unspent_gold,
+            combat_hp_delta=0,
+            invalid_action=invalid,
+            truncated=truncated,
+        )
+        turn_record = {
+            "match_id": match_id,
+            "turn": state.turn,
+            "step_idx": step_idx,
+            "phase": state.phase,
+            "board_snapshot": state.snapshot(),
+            "legal_actions": [a.to_dict() for a in legal_actions],
+            "think_text": parsed.think_text,
+            "chosen_action_id": chosen.action_id,
+            "chosen_action_label": chosen.label,
+            "action_probs": action_probs,
+            "combat_hp_delta": 0,
+            "latency_ms": latency_ms,
+            "policy_version": self.policy_version,
+        }
+        return outcome, chosen, turn_record
+
+    async def _run_dry_run(
+        self, client: AsyncOpenAI, config: dict[str, Any]
+    ) -> dict[str, float]:
+        started_at = _utc_now()
+        active_rules = self.playbook.get_active_rules() if self.playbook else []
+        active_rule_texts = [r.rule_text for r in active_rules]
+        active_rule_ids = [r.id for r in active_rules]
+
+        # Option A: replay a Power.log fixture and decide on recruiting snapshots
+        if "power_log_lines" in config or "power_log_path" in config:
+            lines = config.get("power_log_lines")
+            if lines is None:
+                lines = (
+                    Path(config["power_log_path"])
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                )
+            parser = PowerLogParser()
+            steps: list[StepOutcome] = []
+            turn_records: list[dict[str, Any]] = []
+            turn_combat_deltas: dict[int, int] = {}
+            match_id = str(
+                config.get("match_id") or f"bg-replay-{uuid.uuid4().hex[:10]}"
+            )
+            decided_turns: set[int] = set()
+            step_idx = 0
+
+            for line in lines:
+                events = parser.feed_line(line)
+                snap = parser.state
+                for ev in events:
+                    if ev.kind == "combat_ended":
+                        turn_combat_deltas[ev.turn] = int(
+                            ev.detail.get("combat_hp_delta", 0)
+                        )
+                if (
+                    snap.phase == "recruiting"
+                    and snap.turn > 0
+                    and snap.turn not in decided_turns
+                    and (snap.shop or snap.hand or snap.board)
+                ):
+                    decided_turns.add(snap.turn)
+                    outcome, _, record = await self._decide_and_act(
+                        client, snap, match_id, step_idx, active_rule_texts
+                    )
+                    steps.append(outcome)
+                    turn_records.append(record)
+                    step_idx += 1
+
+            final_state = parser.state
+            return await self._finalize_match(
+                match_id=match_id,
+                started_at=started_at,
+                final_state=final_state,
+                steps=steps,
+                turn_records=turn_records,
+                turn_combat_deltas=turn_combat_deltas,
+                active_rule_ids=active_rule_ids,
+            )
+
+        # Option B: interactive synthetic Battlegrounds match simulator
+        seed = int(config.get("seed", 42))
+        max_turns = int(config.get("max_turns", 3))
+        sim = DryRunMatchSimulator(seed=seed, max_turns=max_turns)
+        match_id = str(config.get("match_id") or sim.state.game_id)
+
+        steps = []
+        turn_records = []
+        turn_combat_deltas = {}
+        step_idx = 0
+        steps_in_turn = 0
+        current_turn = sim.state.turn
+
+        while sim.state.phase != "game_over" and step_idx < self.max_total_steps:
+            if sim.state.turn != current_turn:
+                current_turn = sim.state.turn
+                steps_in_turn = 0
+
+            outcome, chosen, record = await self._decide_and_act(
+                client, sim.state, match_id, step_idx, active_rule_texts
+            )
+            steps.append(outcome)
+            turn_records.append(record)
+            step_idx += 1
+            steps_in_turn += 1
+
+            if (
+                steps_in_turn >= self.max_steps_per_turn
+                and chosen.action_type != "END_TURN"
+            ):
+                # Guard against infinite loops if model never chooses END_TURN
+                end_action = LegalAction(
+                    0, "END_TURN", "END_TURN (forced step cap)", {}
+                )
+                delta = sim.apply(end_action)
+                turn_combat_deltas[outcome.turn] = delta
+            else:
+                delta = sim.apply(chosen)
+                if chosen.action_type == "END_TURN":
+                    turn_combat_deltas[outcome.turn] = delta
+
+            if self.telemetry is not None:
+                await self.telemetry.upsert_agent_status(
+                    phase=sim.state.phase,
+                    is_live=True,
+                    stream_youtube_id=self.stream_youtube_id,
+                    policy_version=self.policy_version,
+                    training_step=self.training_step,
+                    uptime_seconds=time.monotonic() - self._start_monotonic,
+                    executor_mode=self.executor.mode,
+                    current_match_id=match_id,
+                    current_board=sim.state.snapshot(),
+                )
+
+        return await self._finalize_match(
+            match_id=match_id,
+            started_at=started_at,
+            final_state=sim.state,
+            steps=steps,
+            turn_records=turn_records,
+            turn_combat_deltas=turn_combat_deltas,
+            active_rule_ids=active_rule_ids,
+        )
+
+    async def _run_live(
+        self, client: AsyncOpenAI, config: dict[str, Any]
+    ) -> dict[str, float]:
+        if self.tailer is None:
+            raise RuntimeError("Live mode requires a PowerLogTailer")
+
+        started_at = _utc_now()
+        active_rules = self.playbook.get_active_rules() if self.playbook else []
+        active_rule_texts = [r.rule_text for r in active_rules]
+        active_rule_ids = [r.id for r in active_rules]
+
+        stop_event: asyncio.Event | None = config.get("stop_event")
+        steps: list[StepOutcome] = []
+        turn_records: list[dict[str, Any]] = []
+        turn_combat_deltas: dict[int, int] = {}
+        step_idx = 0
+        steps_in_turn = 0
+        last_turn = -1
+
+        # Wait for game to enter an active phase
+        match_id = str(config.get("match_id") or self.tailer.state.game_id)
+        while step_idx < self.max_total_steps:
+            if stop_event is not None and stop_event.is_set():
+                break
+            events = self.tailer.poll_once()
+            state = self.tailer.state
+            for ev in events:
+                if ev.kind == "game_started":
+                    match_id = state.game_id
+                elif ev.kind == "combat_ended":
+                    turn_combat_deltas[ev.turn] = int(
+                        ev.detail.get("combat_hp_delta", 0)
+                    )
+
+            if state.phase == "game_over":
+                break
+
+            if state.phase in ("recruiting", "hero_select") or state.discover_options:
+                if state.turn != last_turn:
+                    last_turn = state.turn
+                    steps_in_turn = 0
+                if steps_in_turn < self.max_steps_per_turn:
+                    legal = generate_legal_actions(state)
+                    if legal:
+                        outcome, chosen, record = await self._decide_and_act(
+                            client, state, match_id, step_idx, active_rule_texts
+                        )
+                        steps.append(outcome)
+                        turn_records.append(record)
+                        step_idx += 1
+                        steps_in_turn += 1
+                        if self.telemetry is not None:
+                            await self.telemetry.upsert_agent_status(
+                                phase=state.phase,
+                                is_live=True,
+                                stream_youtube_id=self.stream_youtube_id,
+                                policy_version=self.policy_version,
+                                training_step=self.training_step,
+                                uptime_seconds=time.monotonic() - self._start_monotonic,
+                                executor_mode=self.executor.mode,
+                                current_match_id=match_id,
+                                current_board=state.snapshot(),
+                            )
+                        await asyncio.sleep(self.action_settle_s)
+                        continue
+            await asyncio.sleep(self.tailer.poll_interval_s)
+
+        return await self._finalize_match(
+            match_id=match_id,
+            started_at=started_at,
+            final_state=self.tailer.state,
+            steps=steps,
+            turn_records=turn_records,
+            turn_combat_deltas=turn_combat_deltas,
+            active_rule_ids=active_rule_ids,
+        )
+
+    async def _finalize_match(
+        self,
+        *,
+        match_id: str,
+        started_at: str,
+        final_state: BattlegroundsState,
+        steps: list[StepOutcome],
+        turn_records: list[dict[str, Any]],
+        turn_combat_deltas: dict[int, int],
+        active_rule_ids: list[str],
+    ) -> dict[str, float]:
+        ended_at = _utc_now()
+        step_rewards = compute_step_rewards(
+            steps,
+            final_state.placement,
+            gamma=self.gamma,
+            turn_combat_deltas=turn_combat_deltas,
+        )
+        total_reward = (
+            placement_reward(final_state.placement)
+            if final_state.placement is not None
+            else (sum(step_rewards.values()) / max(1, len(step_rewards)))
+        )
+
+        hero_name = final_state.hero.name if final_state.hero else "Unknown"
+        hero_card_id = final_state.hero.card_id if final_state.hero else ""
+        archetype = infer_archetype_tag(final_state)
+
+        if self.telemetry is not None:
+            for outcome, rec in zip(steps, turn_records):
+                delta = turn_combat_deltas.get(outcome.turn, 0)
+                await self.telemetry.insert_turn(
+                    match_id=rec["match_id"],
+                    turn=rec["turn"],
+                    step_idx=rec["step_idx"],
+                    phase=rec["phase"],
+                    board_snapshot=rec["board_snapshot"],
+                    legal_actions=rec["legal_actions"],
+                    think_text=rec["think_text"],
+                    chosen_action_id=rec["chosen_action_id"],
+                    chosen_action_label=rec["chosen_action_label"],
+                    action_probs=rec["action_probs"],
+                    combat_hp_delta=delta,
+                    step_reward=step_rewards.get(outcome.response_id, 0.0),
+                    latency_ms=rec["latency_ms"],
+                    policy_version=rec["policy_version"],
+                )
+            await self.telemetry.upsert_match(
+                match_id=match_id,
+                started_at=started_at,
+                ended_at=ended_at,
+                hero_name=hero_name,
+                hero_card_id=hero_card_id,
+                placement=final_state.placement,
+                mmr_before=final_state.mmr_before,
+                mmr_after=final_state.mmr_after,
+                turns_played=final_state.turn,
+                total_reward=total_reward,
+                policy_version=self.policy_version,
+                archetype_tag=archetype,
+                is_milestone=(final_state.placement == 1),
+                milestone_note=(
+                    "1st place victory" if final_state.placement == 1 else None
+                ),
+            )
+
+        if (
+            self.playbook is not None
+            and final_state.placement is not None
+            and active_rule_ids
+        ):
+            updated_rules = self.playbook.record_match_outcome(
+                active_rule_ids, placement=final_state.placement
+            )
+            if self.telemetry is not None:
+                for rule in updated_rules:
+                    await self.telemetry.upsert_playbook_rule(rule.to_supabase_row())
+
+        if self.telemetry is not None:
+            await self.telemetry.upsert_agent_status(
+                phase="lobby",
+                is_live=True,
+                stream_youtube_id=self.stream_youtube_id,
+                mmr=final_state.mmr_after,
+                policy_version=self.policy_version,
+                training_step=self.training_step,
+                uptime_seconds=time.monotonic() - self._start_monotonic,
+                executor_mode=self.executor.mode,
+                current_match_id=None,
+                current_board=final_state.snapshot(),
+            )
+
+        self.last_match_summary = MatchSummary(
+            match_id=match_id,
+            started_at=started_at,
+            ended_at=ended_at,
+            hero_name=hero_name,
+            hero_card_id=hero_card_id,
+            placement=final_state.placement,
+            turns_played=final_state.turn,
+            total_reward=total_reward,
+            policy_version=self.policy_version,
+            archetype_tag=archetype,
+            response_ids=[s.response_id for s in steps],
+            step_turns=[s.turn for s in steps],
+            step_rewards=step_rewards,
+        )
+        return step_rewards
