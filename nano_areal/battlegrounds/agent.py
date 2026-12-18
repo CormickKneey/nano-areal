@@ -464,6 +464,25 @@ class BattlegroundsAgent(AgentBase):
         }
         return outcome, chosen, turn_record
 
+    async def _upsert_match_start(
+        self,
+        *,
+        match_id: str,
+        started_at: str,
+        state: BattlegroundsState,
+    ) -> None:
+        if self.telemetry is None:
+            return
+        hero_name = (state.hero.name if state.hero else None) or "Unknown Hero"
+        hero_card_id = state.hero.card_id if state.hero else None
+        await self.telemetry.upsert_match(
+            match_id=match_id,
+            started_at=started_at,
+            hero_name=hero_name,
+            hero_card_id=hero_card_id,
+            policy_version=self.policy_version,
+        )
+
     async def _run_dry_run(
         self, client: AsyncOpenAI, config: dict[str, Any]
     ) -> dict[str, float]:
@@ -487,6 +506,11 @@ class BattlegroundsAgent(AgentBase):
             turn_combat_deltas: dict[int, int] = {}
             match_id = str(
                 config.get("match_id") or f"bg-replay-{uuid.uuid4().hex[:10]}"
+            )
+            await self._upsert_match_start(
+                match_id=match_id,
+                started_at=started_at,
+                state=parser.state,
             )
             decided_turns: set[int] = set()
             step_idx = 0
@@ -529,6 +553,11 @@ class BattlegroundsAgent(AgentBase):
         max_turns = int(config.get("max_turns", 3))
         sim = DryRunMatchSimulator(seed=seed, max_turns=max_turns)
         match_id = str(config.get("match_id") or sim.state.game_id)
+        await self._upsert_match_start(
+            match_id=match_id,
+            started_at=started_at,
+            state=sim.state,
+        )
 
         steps = []
         turn_records = []
@@ -612,6 +641,14 @@ class BattlegroundsAgent(AgentBase):
 
         # Wait for game to enter an active phase
         match_id = str(config.get("match_id") or self.tailer.state.game_id)
+        registered_match_ids: set[str] = set()
+        if config.get("match_id") or self.tailer.state.phase != "lobby":
+            await self._upsert_match_start(
+                match_id=match_id,
+                started_at=started_at,
+                state=self.tailer.state,
+            )
+            registered_match_ids.add(match_id)
         while step_idx < self.max_total_steps:
             if stop_event is not None and stop_event.is_set():
                 break
@@ -620,6 +657,13 @@ class BattlegroundsAgent(AgentBase):
             for ev in events:
                 if ev.kind == "game_started":
                     match_id = state.game_id
+                    if match_id not in registered_match_ids:
+                        await self._upsert_match_start(
+                            match_id=match_id,
+                            started_at=started_at,
+                            state=state,
+                        )
+                        registered_match_ids.add(match_id)
                 elif ev.kind == "combat_ended":
                     turn_combat_deltas[ev.turn] = int(
                         ev.detail.get("combat_hp_delta", 0)
@@ -635,6 +679,13 @@ class BattlegroundsAgent(AgentBase):
                 if steps_in_turn < self.max_steps_per_turn:
                     legal = generate_legal_actions(state)
                     if legal:
+                        if match_id not in registered_match_ids:
+                            await self._upsert_match_start(
+                                match_id=match_id,
+                                started_at=started_at,
+                                state=state,
+                            )
+                            registered_match_ids.add(match_id)
                         outcome, chosen, record = await self._decide_and_act(
                             client, state, match_id, step_idx, active_rule_texts
                         )

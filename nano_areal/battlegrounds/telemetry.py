@@ -225,16 +225,16 @@ class SupabaseTelemetryClient:
                     ),
                     is_live INTEGER NOT NULL,
                     stream_youtube_id TEXT,
-                    mmr INTEGER,
+                    mmr INTEGER NOT NULL DEFAULT 0,
                     total_matches INTEGER NOT NULL,
                     avg_placement_20 REAL,
                     top4_rate_20 REAL,
                     policy_version TEXT NOT NULL,
                     training_step INTEGER NOT NULL,
-                    uptime_seconds REAL NOT NULL,
+                    uptime_seconds INTEGER NOT NULL,
                     executor_mode TEXT NOT NULL,
                     current_match_id TEXT,
-                    current_board TEXT,
+                    current_board TEXT NOT NULL DEFAULT '{}',
                     updated_at TEXT NOT NULL
                 );
 
@@ -242,7 +242,7 @@ class SupabaseTelemetryClient:
                     id TEXT PRIMARY KEY,
                     started_at TEXT NOT NULL,
                     ended_at TEXT,
-                    hero_name TEXT,
+                    hero_name TEXT NOT NULL,
                     hero_card_id TEXT,
                     placement INTEGER,
                     mmr_before INTEGER,
@@ -261,15 +261,15 @@ class SupabaseTelemetryClient:
                     turn INTEGER NOT NULL,
                     step_idx INTEGER NOT NULL,
                     phase TEXT NOT NULL,
-                    board_snapshot TEXT,
-                    legal_actions TEXT,
-                    think_text TEXT,
+                    board_snapshot TEXT NOT NULL DEFAULT '{}',
+                    legal_actions TEXT NOT NULL DEFAULT '[]',
+                    think_text TEXT NOT NULL DEFAULT '',
                     chosen_action_id INTEGER,
                     chosen_action_label TEXT,
-                    action_probs TEXT,
+                    action_probs TEXT NOT NULL DEFAULT '[]',
                     combat_hp_delta INTEGER,
                     step_reward REAL,
-                    latency_ms REAL,
+                    latency_ms INTEGER,
                     policy_version TEXT,
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (match_id, turn, step_idx)
@@ -341,7 +341,15 @@ class SupabaseTelemetryClient:
                 headers=self._remote_headers(upsert=upsert),
                 json=payload,
             )
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                detail = resp.text[:300]
+                msg = (
+                    f"Supabase {method} {table} failed with HTTP {resp.status_code}: "
+                    f"{detail}"
+                )
+                self.remote_errors.append(msg)
+                logger.warning(msg)
+                return False
             return True
         except Exception as exc:
             msg = f"Supabase {method} {table} failed: {type(exc).__name__}: {exc}"
@@ -380,7 +388,7 @@ class SupabaseTelemetryClient:
         top4 = sum(1 for p in placements if p <= 4) / len(placements)
         return {
             "total_matches": total,
-            "avg_placement_20": round(avg_p, 4),
+            "avg_placement_20": round(avg_p, 2),
             "top4_rate_20": round(top4, 4),
         }
 
@@ -408,29 +416,46 @@ class SupabaseTelemetryClient:
     ) -> dict[str, Any]:
         stats = self.recent_match_stats(20)
         normalized_phase = normalize_agent_phase(phase, is_live=bool(is_live))
+        normalized_youtube_id = (
+            str(stream_youtube_id).strip() or None
+            if stream_youtube_id is not None
+            else None
+        )
+        resolved_avg_placement = (
+            avg_placement_20
+            if avg_placement_20 is not None
+            else stats["avg_placement_20"]
+        )
+        resolved_top4_rate = (
+            top4_rate_20 if top4_rate_20 is not None else stats["top4_rate_20"]
+        )
         payload = {
             "id": "primary",
             "phase": normalized_phase,
             "is_live": bool(is_live),
-            "stream_youtube_id": stream_youtube_id,
-            "mmr": mmr,
+            "stream_youtube_id": normalized_youtube_id,
+            "mmr": int(mmr) if mmr is not None else 0,
             "total_matches": (
-                total_matches if total_matches is not None else stats["total_matches"]
+                int(total_matches)
+                if total_matches is not None
+                else int(stats["total_matches"])
             ),
             "avg_placement_20": (
-                avg_placement_20
-                if avg_placement_20 is not None
-                else stats["avg_placement_20"]
+                round(float(resolved_avg_placement), 2)
+                if resolved_avg_placement is not None
+                else None
             ),
             "top4_rate_20": (
-                top4_rate_20 if top4_rate_20 is not None else stats["top4_rate_20"]
+                round(float(resolved_top4_rate), 4)
+                if resolved_top4_rate is not None
+                else None
             ),
             "policy_version": str(policy_version),
             "training_step": int(training_step),
-            "uptime_seconds": round(float(uptime_seconds), 2),
+            "uptime_seconds": max(0, int(round(float(uptime_seconds)))),
             "executor_mode": executor_mode,
             "current_match_id": current_match_id,
-            "current_board": current_board,
+            "current_board": current_board if current_board is not None else {},
             "updated_at": updated_at or _utc_now(),
         }
         with self._connect() as conn:
@@ -486,18 +511,21 @@ class SupabaseTelemetryClient:
     ) -> dict[str, Any]:
         if mmr_delta is None and mmr_before is not None and mmr_after is not None:
             mmr_delta = mmr_after - mmr_before
+        normalized_hero_name = (
+            str(hero_name).strip() if hero_name is not None else ""
+        ) or "Unknown Hero"
         payload = {
             "id": match_id,
             "started_at": started_at,
             "ended_at": ended_at,
-            "hero_name": hero_name,
+            "hero_name": normalized_hero_name,
             "hero_card_id": hero_card_id,
             "placement": placement,
             "mmr_before": mmr_before,
             "mmr_after": mmr_after,
             "mmr_delta": mmr_delta,
             "turns_played": int(turns_played),
-            "total_reward": round(float(total_reward), 6),
+            "total_reward": round(float(total_reward), 4),
             "policy_version": str(policy_version),
             "archetype_tag": archetype_tag,
             "is_milestone": bool(is_milestone),
@@ -541,15 +569,15 @@ class SupabaseTelemetryClient:
         turn: int,
         step_idx: int,
         phase: str,
-        board_snapshot: dict[str, Any],
-        legal_actions: list[dict[str, Any]],
-        think_text: str,
+        board_snapshot: dict[str, Any] | None,
+        legal_actions: list[dict[str, Any]] | None,
+        think_text: str | None,
         chosen_action_id: int | None,
         chosen_action_label: str,
-        action_probs: dict[str, float] | None = None,
+        action_probs: list[dict[str, Any]] | dict[str, float] | None = None,
         combat_hp_delta: int = 0,
         step_reward: float = 0.0,
-        latency_ms: float = 0.0,
+        latency_ms: float | int | None = 0,
         policy_version: str = "v0",
         created_at: str | None = None,
     ) -> dict[str, Any]:
@@ -558,15 +586,19 @@ class SupabaseTelemetryClient:
             "turn": int(turn),
             "step_idx": int(step_idx),
             "phase": phase,
-            "board_snapshot": board_snapshot,
-            "legal_actions": legal_actions,
-            "think_text": think_text,
+            "board_snapshot": board_snapshot if board_snapshot is not None else {},
+            "legal_actions": legal_actions if legal_actions is not None else [],
+            "think_text": str(think_text) if think_text is not None else "",
             "chosen_action_id": chosen_action_id,
             "chosen_action_label": chosen_action_label,
-            "action_probs": action_probs or {},
+            "action_probs": action_probs if action_probs is not None else [],
             "combat_hp_delta": int(combat_hp_delta),
-            "step_reward": round(float(step_reward), 6),
-            "latency_ms": round(float(latency_ms), 2),
+            "step_reward": round(float(step_reward), 4),
+            "latency_ms": (
+                max(0, int(round(float(latency_ms))))
+                if latency_ms is not None
+                else None
+            ),
             "policy_version": str(policy_version),
             "created_at": created_at or _utc_now(),
         }
@@ -598,7 +630,7 @@ class SupabaseTelemetryClient:
                 ),
             )
             conn.commit()
-        await self._push_remote("bg_turns", payload, method="POST", upsert=True)
+        await self._push_remote("bg_turns", payload, method="POST", upsert=False)
         return payload
 
     async def insert_training_step(
@@ -629,13 +661,13 @@ class SupabaseTelemetryClient:
             "turns_included": int(turns_included),
             "policy_loss": round(float(policy_loss), 6),
             "kl_divergence": round(float(kl_divergence), 6),
-            "avg_reward": round(float(avg_reward), 6),
-            "avg_advantage": round(float(avg_advantage), 6),
+            "avg_reward": round(float(avg_reward), 4),
+            "avg_advantage": round(float(avg_advantage), 4),
             "avg_placement": (
-                round(float(avg_placement), 4) if avg_placement is not None else None
+                round(float(avg_placement), 2) if avg_placement is not None else None
             ),
-            "duration_seconds": round(float(duration_seconds), 3),
-            "peak_memory_gb": round(float(peak_memory_gb), 4),
+            "duration_seconds": round(float(duration_seconds), 2),
+            "peak_memory_gb": round(float(peak_memory_gb), 2),
             "created_at": created_at or _utc_now(),
         }
         with self._connect() as conn:

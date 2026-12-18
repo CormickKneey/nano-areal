@@ -818,6 +818,23 @@ def test_battlegrounds_agent_dry_run_and_telemetry_contract(tmp_path: Path):
                 assert set(payload.keys()) == set(TABLE_COLUMNS[table])
                 if table == "bg_agent_status":
                     assert payload["phase"] in VALID_AGENT_PHASES
+                    assert isinstance(payload["uptime_seconds"], int)
+                    assert not isinstance(payload["uptime_seconds"], bool)
+                    assert payload["uptime_seconds"] >= 0
+                    assert isinstance(payload["mmr"], int)
+                    assert not isinstance(payload["mmr"], bool)
+                    assert payload["current_board"] is not None
+                if table == "bg_matches":
+                    assert isinstance(payload["hero_name"], str)
+                    assert len(payload["hero_name"]) > 0
+                if table == "bg_turns":
+                    assert isinstance(payload["latency_ms"], int)
+                    assert not isinstance(payload["latency_ms"], bool)
+                    assert payload["latency_ms"] >= 0
+                    assert payload["board_snapshot"] is not None
+                    assert payload["legal_actions"] is not None
+                    assert payload["think_text"] is not None
+                    assert payload["action_probs"] is not None
                 if table == "bg_training_steps":
                     assert payload["algorithm"] in VALID_TRAINING_ALGORITHMS
                 tables_seen.add(table)
@@ -984,6 +1001,395 @@ def test_telemetry_enforces_supabase_check_constraints(tmp_path: Path):
             await mock_http.aclose()
 
     asyncio.run(_run())
+
+
+def test_telemetry_postgres_strict_type_coercions_and_error_detail(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    captured: list[tuple[str, str, dict[str, Any], str]] = []
+
+    def _mock_transport(request: httpx.Request) -> httpx.Response:
+        table = request.url.path.rsplit("/", 1)[-1]
+        prefer = request.headers.get("Prefer", "")
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append((request.method, table, body, prefer))
+        return httpx.Response(201)
+
+    async def _run():
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(_mock_transport))
+        client = SupabaseTelemetryClient(
+            tmp_path / "pg_types.sqlite3",
+            supabase_url="https://example.supabase.co",
+            service_role_key="test-key",
+            http_client=mock_http,
+        )
+        try:
+            # 1. bg_agent_status coercions
+            status_1 = await client.upsert_agent_status(
+                phase="recruiting",
+                is_live=True,
+                stream_youtube_id="",
+                mmr=None,
+                avg_placement_20=3.4567,
+                top4_rate_20=0.666666,
+                policy_version="v1",
+                training_step=2,
+                uptime_seconds=123.6,
+                executor_mode="vm",
+                current_board=None,
+            )
+            assert status_1["uptime_seconds"] == 124
+            assert isinstance(status_1["uptime_seconds"], int)
+            assert not isinstance(status_1["uptime_seconds"], bool)
+            assert status_1["mmr"] == 0
+            assert isinstance(status_1["mmr"], int)
+            assert not isinstance(status_1["mmr"], bool)
+            assert status_1["current_board"] == {}
+            assert status_1["stream_youtube_id"] is None
+            assert status_1["avg_placement_20"] == 3.46
+            assert status_1["top4_rate_20"] == 0.6667
+
+            status_2 = await client.upsert_agent_status(
+                phase="combat",
+                is_live=True,
+                stream_youtube_id="   ",
+                mmr=6420,
+                policy_version="v1",
+                training_step=2,
+                uptime_seconds=-5.4,
+                executor_mode="vm",
+                current_board={"turn": 4},
+            )
+            assert status_2["uptime_seconds"] == 0
+            assert isinstance(status_2["uptime_seconds"], int)
+            assert not isinstance(status_2["uptime_seconds"], bool)
+            assert status_2["mmr"] == 6420
+            assert isinstance(status_2["mmr"], int)
+            assert not isinstance(status_2["mmr"], bool)
+            assert status_2["stream_youtube_id"] is None
+            assert status_2["current_board"] == {"turn": 4}
+
+            status_3 = await client.upsert_agent_status(
+                phase="matching",
+                is_live=True,
+                stream_youtube_id=" dQw4w9WgXcQ ",
+                mmr=6500,
+                policy_version="v1",
+                training_step=2,
+                uptime_seconds=42.2,
+                executor_mode="vm",
+            )
+            assert status_3["stream_youtube_id"] == "dQw4w9WgXcQ"
+            assert status_3["uptime_seconds"] == 42
+
+            # 2. bg_matches coercions
+            match_none = await client.upsert_match(
+                match_id="m-none",
+                started_at="2026-12-18T00:00:00+00:00",
+                hero_name=None,
+                total_reward=0.123456,
+            )
+            assert match_none["hero_name"] == "Unknown Hero"
+            assert match_none["total_reward"] == 0.1235
+
+            match_blank = await client.upsert_match(
+                match_id="m-blank",
+                started_at="2026-12-18T00:00:00+00:00",
+                hero_name="   ",
+                total_reward=-0.987654,
+            )
+            assert match_blank["hero_name"] == "Unknown Hero"
+            assert match_blank["total_reward"] == -0.9877
+
+            match_named = await client.upsert_match(
+                match_id="m-named",
+                started_at="2026-12-18T00:00:00+00:00",
+                hero_name="  The Lich King  ",
+                total_reward=0.5,
+            )
+            assert match_named["hero_name"] == "The Lich King"
+
+            # 3. bg_turns coercions + upsert=False
+            turn_defaults = await client.insert_turn(
+                match_id="m-none",
+                turn=1,
+                step_idx=0,
+                phase="recruiting",
+                board_snapshot=None,
+                legal_actions=None,
+                think_text=None,
+                chosen_action_id=0,
+                chosen_action_label="END_TURN",
+                action_probs=None,
+                step_reward=-0.23456,
+                latency_ms=145.6,
+            )
+            assert turn_defaults["latency_ms"] == 146
+            assert isinstance(turn_defaults["latency_ms"], int)
+            assert not isinstance(turn_defaults["latency_ms"], bool)
+            assert turn_defaults["step_reward"] == -0.2346
+            assert turn_defaults["board_snapshot"] == {}
+            assert turn_defaults["legal_actions"] == []
+            assert turn_defaults["think_text"] == ""
+            assert turn_defaults["action_probs"] == []
+
+            probs_list = [{"id": 0, "label": "BUY Alleycat", "prob": 0.85}]
+            turn_list = await client.insert_turn(
+                match_id="m-none",
+                turn=1,
+                step_idx=1,
+                phase="recruiting",
+                board_snapshot={"gold": 3},
+                legal_actions=[{"id": 0}],
+                think_text="Buy economy",
+                chosen_action_id=0,
+                chosen_action_label="BUY Alleycat",
+                action_probs=probs_list,
+                step_reward=0.1,
+                latency_ms=-12.4,
+            )
+            assert turn_list["latency_ms"] == 0
+            assert isinstance(turn_list["latency_ms"], int)
+            assert not isinstance(turn_list["latency_ms"], bool)
+            assert turn_list["action_probs"] == probs_list
+
+            probs_dict = {"0": 0.72}
+            turn_dict = await client.insert_turn(
+                match_id="m-none",
+                turn=1,
+                step_idx=2,
+                phase="recruiting",
+                board_snapshot={"gold": 0},
+                legal_actions=[{"id": 0}],
+                think_text="End",
+                chosen_action_id=0,
+                chosen_action_label="END_TURN",
+                action_probs=probs_dict,
+                step_reward=0.0,
+                latency_ms=10.0,
+            )
+            assert turn_dict["action_probs"] == probs_dict
+
+            # 4. bg_training_steps precision rounding
+            train_row = await client.insert_training_step(
+                step=1,
+                policy_version="v1",
+                parent_version="v0",
+                algorithm="grpo",
+                matches_included=4,
+                turns_included=20,
+                policy_loss=0.1234567,
+                kl_divergence=0.0012345,
+                avg_reward=0.345678,
+                avg_advantage=-0.098765,
+                avg_placement=3.66666,
+                duration_seconds=12.3456,
+                peak_memory_gb=9.8765,
+            )
+            assert train_row["avg_reward"] == 0.3457
+            assert train_row["avg_advantage"] == -0.0988
+            assert train_row["avg_placement"] == 3.67
+            assert train_row["duration_seconds"] == 12.35
+            assert train_row["peak_memory_gb"] == 9.88
+
+            # Verify wire JSON types & Prefer header for bg_turns (upsert=False)
+            turn_reqs = [c for c in captured if c[1] == "bg_turns"]
+            assert len(turn_reqs) == 3
+            for method, _table, body, prefer in turn_reqs:
+                assert method == "POST"
+                assert prefer == "return=minimal"
+                assert "merge-duplicates" not in prefer
+                assert isinstance(body["latency_ms"], int)
+                assert not isinstance(body["latency_ms"], bool)
+
+            status_reqs = [c for c in captured if c[1] == "bg_agent_status"]
+            assert len(status_reqs) == 3
+            for _method, _table, body, prefer in status_reqs:
+                assert "resolution=merge-duplicates" in prefer
+                assert isinstance(body["uptime_seconds"], int)
+                assert not isinstance(body["uptime_seconds"], bool)
+                assert isinstance(body["mmr"], int)
+                assert not isinstance(body["mmr"], bool)
+                assert body["current_board"] is not None
+
+            # Verify SQLite readback preserves integer types for uptime & latency
+            sqlite_status = client.read_table("bg_agent_status")[0]
+            assert isinstance(sqlite_status["uptime_seconds"], int)
+            assert isinstance(sqlite_status["mmr"], int)
+            sqlite_turns = client.read_table("bg_turns")
+            assert all(isinstance(r["latency_ms"], int) for r in sqlite_turns)
+        finally:
+            await client.aclose()
+            await mock_http.aclose()
+
+        # 5. PostgREST >= 400 error visibility includes resp.text[:300]
+        long_pg_error = (
+            '{"code":"22P02","details":null,"hint":null,'
+            '"message":"invalid input syntax for type bigint: \\"12.34\\" '
+            + ("x" * 400)
+            + '"}'
+        )
+
+        def _error_transport(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(400, text=long_pg_error)
+
+        err_http = httpx.AsyncClient(transport=httpx.MockTransport(_error_transport))
+        err_client = SupabaseTelemetryClient(
+            tmp_path / "pg_err.sqlite3",
+            supabase_url="https://example.supabase.co",
+            service_role_key="test-key",
+            http_client=err_http,
+        )
+        try:
+            with caplog.at_level("WARNING"):
+                await err_client.upsert_agent_status(
+                    phase="matching",
+                    is_live=True,
+                    policy_version="v0",
+                    training_step=0,
+                    uptime_seconds=1.0,
+                    executor_mode="dry-run",
+                )
+            assert len(err_client.remote_errors) == 1
+            err_msg = err_client.remote_errors[0]
+            assert "400" in err_msg
+            assert "22P02" in err_msg
+            assert long_pg_error[:300] in err_msg
+            assert long_pg_error[:301] not in err_msg
+            assert any("22P02" in rec.message for rec in caplog.records)
+        finally:
+            await err_client.aclose()
+            await err_http.aclose()
+
+    asyncio.run(_run())
+
+
+def test_agent_upserts_bg_matches_before_bg_turns_fk(tmp_path: Path):
+    srv, thread, base_url = _start_mock_openai()
+    events: list[tuple[str, dict[str, Any]]] = []
+    seen_matches: set[str] = set()
+
+    def _fk_enforcing_transport(request: httpx.Request) -> httpx.Response:
+        table = request.url.path.rsplit("/", 1)[-1]
+        body = json.loads(request.content.decode("utf-8"))
+        if table == "bg_matches":
+            seen_matches.add(body["id"])
+        elif table == "bg_turns" and body["match_id"] not in seen_matches:
+            return httpx.Response(
+                409,
+                text=(
+                    '{"code":"23503","message":"insert on table \\"bg_turns\\" '
+                    'violates foreign key constraint \\"bg_turns_match_id_fkey\\""}'
+                ),
+            )
+        events.append((table, body))
+        return httpx.Response(201)
+
+    async def _run():
+        mock_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(_fk_enforcing_transport)
+        )
+        telemetry = SupabaseTelemetryClient(
+            tmp_path / "fk_order.sqlite3",
+            supabase_url="https://example.supabase.co",
+            service_role_key="test-key",
+            http_client=mock_http,
+        )
+        try:
+            # 1. Dry-run interactive simulator path
+            agent_sim = BattlegroundsAgent(
+                executor=DryRunExecutor(),
+                telemetry=telemetry,
+                policy_version="v0",
+            )
+            await agent_sim.run(
+                {"mode": "dry-run", "seed": 11, "max_turns": 2},
+                base_url=base_url,
+                api_key="test-key",
+            )
+            assert agent_sim.last_match_summary is not None
+            sim_match_id = agent_sim.last_match_summary.match_id
+
+            # 2. Dry-run Power.log replay path
+            agent_replay = BattlegroundsAgent(
+                executor=DryRunExecutor(),
+                telemetry=telemetry,
+                policy_version="v0",
+            )
+            await agent_replay.run(
+                {
+                    "mode": "dry-run",
+                    "match_id": "bg-replay-fk-test",
+                    "power_log_lines": (
+                        REALISTIC_POWER_LOG + REALISTIC_POWER_LOG_PHASE2
+                    ).splitlines(),
+                },
+                base_url=base_url,
+                api_key="test-key",
+            )
+
+            # 3. Live tailer path
+            log_dir = tmp_path / "live_logs" / "Hearthstone_2026_12_18_21_00_00"
+            log_dir.mkdir(parents=True)
+            power_log = log_dir / "Power.log"
+            power_log.write_text(REALISTIC_POWER_LOG, encoding="utf-8")
+            tailer = PowerLogTailer(tmp_path / "live_logs", poll_interval_s=0.01)
+
+            class _LiveExecutor(DryRunExecutor):
+                async def execute_action(self, action: Any, state: Any) -> Any:
+                    res = await super().execute_action(action, state)
+                    # Advance game to game_over after the first action
+                    if len(self.history) == 1:
+                        with power_log.open("a", encoding="utf-8") as fh:
+                            fh.write(REALISTIC_POWER_LOG_PHASE2)
+                    return res
+
+            agent_live = BattlegroundsAgent(
+                executor=_LiveExecutor(),
+                tailer=tailer,
+                telemetry=telemetry,
+                policy_version="v0",
+                action_settle_s=0.01,
+            )
+            await agent_live.run(
+                {"mode": "live"},
+                base_url=base_url,
+                api_key="test-key",
+            )
+            assert agent_live.last_match_summary is not None
+            live_match_id = agent_live.last_match_summary.match_id
+
+            # Zero FK violations across all 3 paths
+            assert telemetry.remote_errors == []
+
+            # For every match_id, first bg_matches upsert must precede first bg_turns
+            # insert, and a final bg_matches upsert must populate ended_at.
+            for mid in (sim_match_id, "bg-replay-fk-test", live_match_id):
+                match_indices = [
+                    i
+                    for i, (tbl, body) in enumerate(events)
+                    if tbl == "bg_matches" and body["id"] == mid
+                ]
+                turn_indices = [
+                    i
+                    for i, (tbl, body) in enumerate(events)
+                    if tbl == "bg_turns" and body["match_id"] == mid
+                ]
+                assert len(match_indices) >= 2, f"Expected start+end upsert for {mid}"
+                assert len(turn_indices) >= 1, f"Expected turns for {mid}"
+                assert match_indices[0] < turn_indices[0]
+                assert events[match_indices[0]][1]["ended_at"] is None
+                assert events[match_indices[-1]][1]["ended_at"] is not None
+        finally:
+            await telemetry.aclose()
+            await mock_http.aclose()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
 
 
 # ---------------------------------------------------------------------------
