@@ -1,0 +1,926 @@
+"""Comprehensive unit & integration tests for nano_areal.battlegrounds."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import threading
+import time
+import uuid
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import torch
+
+from nano_areal.archon.losses import compute_policy_loss, group_advantages
+from nano_areal.battlegrounds.agent import BattlegroundsAgent
+from nano_areal.battlegrounds.cards import CardDatabase
+from nano_areal.battlegrounds.executor import (
+    BoardGeometry,
+    DryRunExecutor,
+    Point,
+    VMHttpExecutor,
+    action_to_commands,
+    bezier_path,
+)
+from nano_areal.battlegrounds.playbook import PlaybookStore
+from nano_areal.battlegrounds.power_log import (
+    BattlegroundsState,
+    HandCardState,
+    HeroState,
+    MinionState,
+    PowerLogParser,
+    PowerLogTailer,
+    check_log_config,
+    discover_latest_power_log,
+)
+from nano_areal.battlegrounds.reward import (
+    PLACEMENT_REWARDS,
+    StepOutcome,
+    build_turn_group_ids,
+    combat_hp_reward,
+    compute_step_rewards,
+    placement_reward,
+    turn_bucket,
+)
+from nano_areal.battlegrounds.state_prompt import (
+    build_prompt,
+    estimate_tokens,
+    generate_legal_actions,
+    parse_decision,
+)
+from nano_areal.battlegrounds.telemetry import TABLE_COLUMNS, SupabaseTelemetryClient
+from scripts.bg_smoke_check import run_smoke_check
+from scripts.bg_vm_executor import create_server as create_vm_server
+from scripts.run_bg_online_rl import (
+    build_arg_parser,
+    normalize_algorithm,
+    run_online_rl,
+)
+
+# ---------------------------------------------------------------------------
+# Realistic synthetic Battlegrounds Power.log fixture
+# ---------------------------------------------------------------------------
+
+def _gs(body: str, src: str = "GameState.DebugPrintPower") -> str:
+    return f"D 18:00:01.0000001 {src}() - {body}"
+
+
+REALISTIC_POWER_LOG = "\n".join(
+    [
+        _gs("CREATE_GAME"),
+        _gs("    GameEntity EntityID=1"),
+        _gs("        tag=CARDTYPE value=GAME"),
+        _gs("        tag=TURN value=1"),
+        _gs("        tag=STEP value=MAIN_READY"),
+        _gs(
+            "    Player EntityID=2 PlayerID=1 "
+            "GameAccountId=[hi=144115193835963207 lo=99]"
+        ),
+        _gs("        tag=CONTROLLER value=1"),
+        _gs("        tag=HERO_ENTITY value=64"),
+        _gs("        tag=RESOURCES value=3"),
+        _gs("        tag=RESOURCES_USED value=0"),
+        _gs("        tag=PLAYER_TECH_LEVEL value=1"),
+        _gs("    Player EntityID=3 PlayerID=2 GameAccountId=[hi=0 lo=0]"),
+        _gs("        tag=CONTROLLER value=2"),
+        _gs("        tag=BACON_DUMMY_PLAYER value=1"),
+        _gs("PlayerID=1, PlayerName=TestHero", "GameState.DebugPrintGame"),
+        _gs("PlayerID=2, PlayerName=Bartender Bob", "GameState.DebugPrintGame"),
+        _gs("CREATE_GAME", "PowerTaskList.DebugPrintPower"),
+        _gs("FULL_ENTITY - Creating ID=64 CardID=TB_BaconShop_HERO_22"),
+        _gs("    tag=CONTROLLER value=1"),
+        _gs("    tag=CARDTYPE value=HERO"),
+        _gs("    tag=HEALTH value=30"),
+        _gs("    tag=ARMOR value=10"),
+        _gs("    tag=ZONE value=PLAY"),
+        _gs("FULL_ENTITY - Creating ID=65 CardID=TB_BaconShop_HP_022"),
+        _gs("    tag=CONTROLLER value=1"),
+        _gs("    tag=CARDTYPE value=HERO_POWER"),
+        _gs("    tag=COST value=0"),
+        _gs("    tag=ZONE value=PLAY"),
+        _gs("FULL_ENTITY - Creating ID=66 CardID=TB_BaconShopTechUp02_Button"),
+        _gs("    tag=CONTROLLER value=2"),
+        _gs("    tag=CARDTYPE value=GAME_MODE_BUTTON"),
+        _gs("    tag=COST value=5"),
+        _gs("    tag=ZONE value=PLAY"),
+        _gs("FULL_ENTITY - Creating ID=71 CardID=CFM_315"),
+        _gs("    tag=CONTROLLER value=2"),
+        _gs("    tag=CARDTYPE value=MINION"),
+        _gs("    tag=ZONE value=PLAY"),
+        _gs("    tag=ZONE_POSITION value=1"),
+        _gs("    tag=ATK value=1"),
+        _gs("    tag=HEALTH value=1"),
+        _gs("    tag=COST value=3"),
+        _gs("    tag=CARDRACE value=20"),
+        _gs("    tag=TAUNT value=1"),
+        _gs("FULL_ENTITY - Creating ID=72 CardID=BGS_115"),
+        _gs("    tag=CONTROLLER value=2"),
+        _gs("    tag=CARDTYPE value=MINION"),
+        _gs("    tag=ZONE value=PLAY"),
+        _gs("    tag=ZONE_POSITION value=2"),
+        _gs("    tag=ATK value=2"),
+        _gs("    tag=HEALTH value=2"),
+        _gs("    tag=COST value=3"),
+        _gs("    tag=DIVINE_SHIELD value=1"),
+        _gs("    tag=FROZEN value=1"),
+        _gs("TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_ACTION"),
+    ]
+) + "\n"
+
+_ALLEYCAT_PLAY = (
+    "[entityName=Alleycat id=71 zone=PLAY zonePos=1 cardId=CFM_315 player=2]"
+)
+_ALLEYCAT_HAND = (
+    "[entityName=Alleycat id=71 zone=HAND zonePos=1 cardId=CFM_315 player=1]"
+)
+_ALLEYCAT_UNK = (
+    "[entityName=UNKNOWN ENTITY [cardType=INVALID] "
+    "id=71 zone=HAND zonePos=1 cardId= player=1]"
+)
+_SELLEMENTAL_PLAY = (
+    "[entityName=Sellemental id=72 zone=PLAY zonePos=2 cardId=BGS_115 player=2]"
+)
+_OPP_HERO = (
+    "[entityName=A. F. Kay id=90 zone=PLAY zonePos=0 "
+    "cardId=TB_BaconShop_HERO_16 player=2]"
+)
+_MY_HERO = (
+    "[entityName=The Lich King id=64 zone=PLAY zonePos=0 "
+    "cardId=TB_BaconShop_HERO_22 player=1]"
+)
+
+REALISTIC_POWER_LOG_PHASE2 = "\n".join(
+    [
+        _gs(f"BLOCK_START BlockType=PLAY Entity={_ALLEYCAT_PLAY}"),
+        _gs("    TAG_CHANGE Entity=TestHero tag=RESOURCES_USED value=3"),
+        _gs(f"    TAG_CHANGE Entity={_ALLEYCAT_PLAY} tag=CONTROLLER value=1"),
+        _gs(f"    TAG_CHANGE Entity={_ALLEYCAT_HAND} tag=ZONE value=HAND"),
+        _gs("BLOCK_END"),
+        _gs(f"SHOW_ENTITY - Updating Entity={_ALLEYCAT_UNK} CardID=CFM_315"),
+        _gs("    tag=ZONE value=PLAY"),
+        _gs("    tag=ZONE_POSITION value=1"),
+        _gs("    tag=REBORN value=1"),
+        _gs(f"HIDE_ENTITY - Entity={_SELLEMENTAL_PLAY} tag=ZONE value=SETASIDE"),
+        _gs("FULL_ENTITY - Creating ID=90 CardID=TB_BaconShop_HERO_16"),
+        _gs("    tag=CONTROLLER value=2"),
+        _gs("    tag=CARDTYPE value=HERO"),
+        _gs("    tag=HEALTH value=30"),
+        _gs("    tag=ZONE value=PLAY"),
+        _gs("TAG_CHANGE Entity=TestHero tag=BACON_IN_COMBAT value=1"),
+        _gs(f"TAG_CHANGE Entity={_OPP_HERO} tag=DAMAGE value=6"),
+        _gs(f"TAG_CHANGE Entity={_MY_HERO} tag=DAMAGE value=2"),
+        _gs("TAG_CHANGE Entity=TestHero tag=BACON_IN_COMBAT value=0"),
+        _gs("TAG_CHANGE Entity=TestHero tag=RESOURCES value=4"),
+        _gs("TAG_CHANGE Entity=TestHero tag=RESOURCES_USED value=0"),
+        _gs("TAG_CHANGE Entity=TestHero tag=PLAYER_TECH_LEVEL value=2"),
+        _gs("TAG_CHANGE Entity=TestHero tag=PLAYER_LEADERBOARD_PLACE value=2"),
+        _gs("TAG_CHANGE Entity=TestHero tag=PLAYSTATE value=LOST"),
+    ]
+) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# 1. Power.log Parser, Cards & Tailer Tests
+# ---------------------------------------------------------------------------
+
+
+def test_cards_offline_and_local_cache(tmp_path: Path):
+    db_default = CardDatabase(cache_path=tmp_path / "nonexistent.json")
+    assert db_default.get_name("CFM_315") == "Alleycat"
+    # Unknown card falls back gracefully to card_id offline
+    unknown = db_default.resolve("BG99_CUSTOM_XYZ")
+    assert unknown.name == "BG99_CUSTOM_XYZ"
+
+    # Local HearthstoneJSON cache overrides/extends metadata
+    cache_file = tmp_path / "cards.json"
+    cache_file.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "BG99_CUSTOM_XYZ",
+                    "name": "Turbo Murloc",
+                    "type": "MINION",
+                    "races": ["MURLOC"],
+                    "techLevel": 4,
+                    "text": "<b>Battlecry:</b> Give +2/+2.",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    db_cached = CardDatabase(cache_path=cache_file)
+    info = db_cached.resolve("BG99_CUSTOM_XYZ")
+    assert info.name == "Turbo Murloc"
+    assert info.minion_type == "Murloc"
+    assert info.tech_level == 4
+    assert "<b>" not in info.text
+
+
+def test_power_log_full_lifecycle():
+    parser = PowerLogParser()
+    events1 = parser.feed_lines(REALISTIC_POWER_LOG.splitlines())
+    assert any(e.kind == "game_started" for e in events1)
+
+    s1 = parser.state
+    assert s1.phase == "recruiting"
+    assert s1.turn == 1
+    assert s1.local_player_id == 1
+    assert s1.bob_player_id == 2
+    assert s1.gold == 3
+    assert s1.max_gold == 3
+    assert s1.tavern_tier == 1
+    assert s1.upgrade_cost == 5
+    assert s1.hero is not None
+    assert s1.hero.name == "The Lich King"
+    assert s1.hero.health == 30
+    assert s1.hero.armor == 10
+    assert s1.hero.effective_hp == 40
+    assert s1.hero.hero_power_name == "Reborn Rites"
+    assert len(s1.shop) == 2
+    assert s1.shop[0].name == "Alleycat"
+    assert "Taunt" in s1.shop[0].keywords
+    assert s1.shop[0].minion_type == "Beast"
+    assert s1.shop[1].name == "Sellemental"
+    assert "Divine Shield" in s1.shop[1].keywords
+    assert s1.shop_frozen is True
+
+    # Feed buy, play, hide, combat, turn 2, and game over
+    events2 = parser.feed_lines(REALISTIC_POWER_LOG_PHASE2.splitlines())
+    event_kinds = [e.kind for e in events2]
+    assert "combat_ended" in event_kinds
+    assert "game_over" in event_kinds
+
+    s2 = parser.state
+    assert s2.phase == "game_over"
+    assert s2.placement == 2
+    assert s2.tavern_tier == 2
+    assert s2.gold == 4
+    assert len(s2.board) == 1
+    assert s2.board[0].name == "Alleycat"
+    assert "Reborn" in s2.board[0].keywords
+    assert len(s2.shop) == 0  # Sellemental was hidden to SETASIDE
+    assert s2.last_opponent_damage_dealt == 6
+    assert s2.last_player_damage_taken == 2
+    assert s2.last_combat_hp_delta == 4
+
+
+def test_power_log_discover_choices():
+    parser = PowerLogParser()
+    parser.feed_lines(REALISTIC_POWER_LOG.splitlines())
+    choice_src = "GameState.DebugPrintEntityChoices"
+    choice_lines = [
+        _gs(
+            "id=5 Player=TestHero TaskList=20 ChoiceType=GENERAL CountMin=1 CountMax=1",
+            choice_src,
+        ),
+        _gs(
+            "  Entities[0]=[entityName=Alleycat id=71 zone=SETASIDE "
+            "zonePos=0 cardId=CFM_315 player=1]",
+            choice_src,
+        ),
+        _gs(
+            "  Entities[1]=[entityName=Sellemental id=72 zone=SETASIDE "
+            "zonePos=0 cardId=BGS_115 player=1]",
+            choice_src,
+        ),
+    ]
+    parser.feed_lines(choice_lines)
+    assert len(parser.state.discover_options) == 2
+    assert parser.state.discover_options[0].name == "Alleycat"
+
+    # Discover masks all other legal actions
+    legal = generate_legal_actions(parser.state)
+    assert len(legal) == 2
+    assert all(a.action_type == "DISCOVER" for a in legal)
+
+    parser.feed_line("D 18:01:05.000 GameState.SendChoices() - id=5 ChoiceType=GENERAL")
+    assert len(parser.state.discover_options) == 0
+
+
+def test_power_log_discovery_and_tailer(tmp_path: Path):
+    old_dir = tmp_path / "Hearthstone_2026_12_17_10_00_00"
+    new_dir = tmp_path / "Hearthstone_2026_12_18_12_00_00"
+    old_dir.mkdir()
+    new_dir.mkdir()
+    old_log = old_dir / "Power.log"
+    new_log = new_dir / "Power.log"
+    old_log.write_text("old\n", encoding="utf-8")
+    os.utime(old_log, (1000, 1000))
+    new_log.write_text(REALISTIC_POWER_LOG, encoding="utf-8")
+    os.utime(new_log, (2000, 2000))
+
+    assert discover_latest_power_log(tmp_path) == new_log
+
+    tailer = PowerLogTailer(tmp_path)
+    events = tailer.poll_once()
+    assert any(e.kind == "game_started" for e in events)
+    assert tailer.state.phase == "recruiting"
+
+    # Append phase 2 incrementally
+    with new_log.open("a", encoding="utf-8") as fh:
+        fh.write(REALISTIC_POWER_LOG_PHASE2)
+    events2 = tailer.poll_once()
+    assert any(e.kind == "game_over" for e in events2)
+    assert tailer.state.placement == 2
+
+
+def test_check_log_config_readonly(tmp_path: Path):
+    cfg = tmp_path / "log.config"
+    assert check_log_config(cfg)["ready"] is False
+    cfg.write_text("[Power]\nLogLevel=1\nFilePrinting=True\n", encoding="utf-8")
+    res = check_log_config(cfg)
+    assert res["exists"] is True
+    assert res["power_section"] is True
+    assert res["file_printing"] is True
+    assert res["ready"] is True
+
+
+# ---------------------------------------------------------------------------
+# 2. State Prompt, Legal Actions & Strict Parser Tests
+# ---------------------------------------------------------------------------
+
+
+def test_legal_actions_prompt_budget_and_strict_parser():
+    state = BattlegroundsState(
+        turn=5,
+        phase="recruiting",
+        hero=HeroState(
+            entity_id=64,
+            card_id="TB_BaconShop_HERO_22",
+            name="The Lich King",
+            health=28,
+            max_health=30,
+            armor=4,
+            hero_power_id=65,
+            hero_power_name="Reborn Rites",
+            hero_power_cost=0,
+            hero_power_exhausted=False,
+        ),
+        gold=7,
+        max_gold=7,
+        tavern_tier=2,
+        upgrade_cost=6,
+        refresh_cost=1,
+        board=[
+            MinionState(
+                101,
+                "CFM_315",
+                "Alleycat",
+                1,
+                3,
+                3,
+                3,
+                minion_type="Beast",
+                keywords=["Reborn"],
+            ),
+            MinionState(
+                102,
+                "BGS_071",
+                "Deflect-o-Bot",
+                2,
+                5,
+                4,
+                4,
+                minion_type="Mech",
+                keywords=["Divine Shield"],
+            ),
+        ],
+        hand=[
+            HandCardState(
+                201, "BGS_115", "Sellemental", 1, "MINION", 0, 2, 2, "Elemental"
+            ),
+            HandCardState(
+                202, "BG20_GEM", "Blood Gem", 2, "SPELL", 0, needs_target=True
+            ),
+        ],
+        shop=[
+            MinionState(
+                301, "BGS_028", "Deck Swabbie", 1, 2, 2, 2, cost=3, minion_type="Pirate"
+            ),
+            MinionState(
+                302,
+                "BG20_100",
+                "Sun-Bacon Relaxer",
+                2,
+                1,
+                2,
+                2,
+                cost=3,
+                minion_type="Quilboar",
+            ),
+        ],
+    )
+
+    actions = generate_legal_actions(state)
+    action_types = {a.action_type for a in actions}
+    assert {
+        "BUY",
+        "PLAY",
+        "SELL",
+        "REORDER",
+        "UPGRADE",
+        "REFRESH",
+        "FREEZE",
+        "HERO_POWER",
+        "END_TURN",
+    } <= action_types
+    assert [a.action_id for a in actions] == list(range(len(actions)))
+    # Deterministic on repeated calls
+    assert generate_legal_actions(state) == actions
+
+    # Prompt stays strictly <= 1200 tokens even with many verbose playbook rules
+    long_rules = [
+        f"Heuristic #{i}: prioritize tempo and triple efficiency on tavern tiers."
+        for i in range(40)
+    ]
+    messages = build_prompt(state, actions, long_rules, max_prompt_tokens=1200)
+    total_tokens = sum(estimate_tokens(m["content"]) for m in messages)
+    assert total_tokens <= 1200
+
+    # Strict parser tests
+    ok = parse_decision(
+        "<think>Buy Deck Swabbie for economy.</think>\n<action>0</action>", actions
+    )
+    assert ok.valid is True
+    assert ok.action_id == 0
+    assert ok.action == actions[0]
+    assert "Deck Swabbie" in ok.think_text
+
+    out_of_range = parse_decision("<think>Oops</think><action>999</action>", actions)
+    assert out_of_range.valid is False
+    assert out_of_range.action is None
+
+    missing_tag = parse_decision("I think we should buy slot 1", actions)
+    assert missing_tag.valid is False
+    assert missing_tag.action_id is None
+
+
+# ---------------------------------------------------------------------------
+# 3. Coordinate Geometry, Bezier & Action Translation Tests
+# ---------------------------------------------------------------------------
+
+
+def test_board_geometry_centering_and_commands():
+    geom = BoardGeometry(1280, 720)
+    # 1 minion is centered at x=640
+    assert geom.board_slot(0, 1) == Point(640.0, 420.0)
+    # Symmetry for 2..7 minions
+    for count in range(2, 8):
+        left = geom.board_slot(0, count)
+        right = geom.board_slot(count - 1, count)
+        assert abs((left.x + right.x) / 2.0 - 640.0) < 1e-6
+        assert left.x < right.x
+        assert left.y == right.y == 420.0
+    # Hand slots strictly increasing left-to-right
+    for count in range(2, 11):
+        xs = [geom.hand_slot(i, count).x for i in range(count)]
+        assert xs == sorted(xs)
+        assert len(set(xs)) == count
+
+    # Bezier path endpoints match start/end exactly
+    p0, p1 = Point(400.0, 265.0), Point(640.0, 620.0)
+    pts = bezier_path(p0, p1, steps=16)
+    assert len(pts) == 17
+    assert pts[0] == p0
+    assert pts[-1] == p1
+
+    # Action-to-command conversion across action types
+    state = BattlegroundsState(
+        turn=1,
+        phase="recruiting",
+        gold=6,
+        tavern_tier=1,
+        upgrade_cost=5,
+        shop=[MinionState(1, "CFM_315", "Alleycat", 1, 1, 1, 1, cost=3)],
+        board=[MinionState(2, "BGS_115", "Sellemental", 1, 2, 2, 2)],
+        hand=[HandCardState(3, "BGS_028", "Deck Swabbie", 1, "MINION", 0, 2, 2)],
+    )
+    for action in generate_legal_actions(state):
+        cmds = action_to_commands(action, state, geom)
+        assert len(cmds) == 1
+        assert 0 <= cmds[0].x1 <= 1280
+        assert 0 <= cmds[0].y1 <= 720
+
+
+# ---------------------------------------------------------------------------
+# 4. Reward Shaping, Credit Assignment & Loss Compatibility Tests
+# ---------------------------------------------------------------------------
+
+
+def test_rewards_and_turn_bucket_loss_compatibility():
+    # Placement reward table exact values
+    assert PLACEMENT_REWARDS == {
+        1: 1.0,
+        2: 0.6,
+        3: 0.35,
+        4: 0.15,
+        5: -0.15,
+        6: -0.35,
+        7: -0.6,
+        8: -1.0,
+    }
+    assert placement_reward(1) == 1.0
+    assert placement_reward(8) == -1.0
+    assert placement_reward(None) == 0.0
+
+    # Combat HP clipping to [-0.3, +0.3]
+    assert combat_hp_reward(30, 0) == pytest.approx(0.3)
+    assert combat_hp_reward(0, 30) == pytest.approx(-0.3)
+    assert combat_hp_reward(9, 3) == pytest.approx(0.3)
+    assert combat_hp_reward(6, 3) == pytest.approx(3 / 15)
+
+    # Discounted credit assignment + wasted gold + truncation penalties
+    steps = [
+        StepOutcome("r1", turn=1, step_idx=0, action_type="BUY"),
+        StepOutcome(
+            "r2", turn=2, step_idx=1, action_type="END_TURN", unspent_gold_at_end_turn=3
+        ),
+        StepOutcome("r3", turn=6, step_idx=2, action_type="PLAY", truncated=True),
+        StepOutcome("r4", turn=10, step_idx=3, action_type="END_TURN"),
+    ]
+    r_map = compute_step_rewards(
+        steps,
+        placement=1,
+        gamma=0.9,
+        turn_combat_deltas={1: 15, 2: -15},
+    )
+    assert set(r_map) == {"r1", "r2", "r3", "r4"}
+    assert r_map["r4"] == pytest.approx(1.0)
+    # r1 got discounted terminal (0.9^3 = 0.729) + combat win (+0.3)
+    assert r_map["r1"] == pytest.approx(0.9**3 + 0.3, abs=1e-5)
+    # r2: discounted terminal (0.81) - combat loss (0.3) - wasted gold (0.06)
+    assert r_map["r2"] == pytest.approx(0.9**2 - 0.3 - 0.06, abs=1e-5)
+    # r3 got discounted terminal (0.9) - truncation penalty (0.2)
+    assert r_map["r3"] == pytest.approx(0.9 - 0.2, abs=1e-5)
+
+    # Turn-bucket group_ids compatible with nano_areal.archon.losses (all 4 losses)
+    turns = [1, 4, 5, 8, 9, 12]
+    gids = build_turn_group_ids(turns)
+    assert gids == ["bg:early", "bg:early", "bg:mid", "bg:mid", "bg:late", "bg:late"]
+    assert turn_bucket(4) == "early"
+    assert turn_bucket(5) == "mid"
+    assert turn_bucket(9) == "late"
+
+    rewards_t = torch.tensor([0.2, 0.8, -0.4, 0.4, -0.9, 0.9], dtype=torch.float32)
+    adv, stats = group_advantages(rewards_t, None, group_ids=gids)
+    assert stats["advantage_scope"] == "group_ids"
+    assert adv.shape == (6,)
+
+    for loss_name in ("grpo", "drgrpo", "cispo", "gspo"):
+        lp = torch.full((6, 5), -0.6, requires_grad=True)
+        ref = torch.full((6, 5), -0.5)
+        old = torch.full((6, 5), -0.55)
+        mask = torch.ones((6, 5))
+        loss_t, l_stats = compute_policy_loss(
+            loss_name, lp, ref, rewards_t, mask, old_log_probs=old, group_ids=gids
+        )
+        assert torch.isfinite(loss_t)
+        loss_t.backward()
+        assert lp.grad is not None and torch.isfinite(lp.grad).all()
+        assert l_stats["loss_name"] == loss_name
+
+
+# ---------------------------------------------------------------------------
+# 5. PlaybookStore SQLite Tests
+# ---------------------------------------------------------------------------
+
+
+def test_playbook_store_cap_ema_and_retirement(tmp_path: Path):
+    db = tmp_path / "playbook.sqlite3"
+    store = PlaybookStore(db, max_active_rules=15)
+
+    # Adding 17 rules keeps active count capped at 15
+    added = [store.add_rule(f"Rule #{i}", confidence=0.5 + i * 0.01) for i in range(17)]
+    active = store.get_active_rules()
+    assert len(active) == 15
+    retired = store.list_rules(status="retired")
+    assert len(retired) == 2
+
+    # Repeated 8th-place finishes automatically retire an underperforming rule
+    target = added[-1]
+    for _ in range(5):
+        store.record_match_outcome([target.id], placement=8)
+    updated_target = store.get_rule(target.id)
+    assert updated_target is not None
+    assert updated_target.matches_observed == 5
+    assert updated_target.win_delta < -0.5
+    assert updated_target.status == "retired"
+
+    # Supabase row contract check
+    row = updated_target.to_supabase_row()
+    assert tuple(row.keys()) == TABLE_COLUMNS["bg_playbook_rules"]
+
+
+# ---------------------------------------------------------------------------
+# 6. VMHttpExecutor <-> scripts/bg_vm_executor.py Real Loopback HTTP Test
+# ---------------------------------------------------------------------------
+
+
+def test_vm_http_executor_loopback_roundtrip():
+    token = "secret-bg-vm-token"
+    server = create_vm_server("127.0.0.1", 0, token=token, mock=True)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    async def _run():
+        good = VMHttpExecutor(base_url=f"http://127.0.0.1:{port}", token=token)
+        bad = VMHttpExecutor(base_url=f"http://127.0.0.1:{port}", token="wrong-token")
+        try:
+            health = await good.health()
+            assert health["ok"] is True
+            assert health["backend"] == "mock"
+
+            # Wrong bearer token must be rejected (401)
+            rejected = await bad.click(100, 200)
+            assert rejected.ok is False
+            assert "401" in (rejected.error or "")
+
+            # Valid click, drag, and screenshot succeed
+            c_res = await good.click(465, 165)
+            assert c_res.ok is True
+            d_res = await good.drag(500, 265, 640, 620, duration_ms=150)
+            assert d_res.ok is True
+            png = await good.screenshot()
+            assert png is not None and png.startswith(b"\x89PNG")
+
+            assert len(server.backend.recorded_events) == 2
+            assert server.backend.recorded_events[0]["action"] == "click"
+            assert server.backend.recorded_events[1]["action"] == "drag"
+        finally:
+            await good.aclose()
+            await bad.aclose()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# 7. BattlegroundsAgent Dry-Run Episode through Mock OpenAI Server
+# ---------------------------------------------------------------------------
+
+
+class _MockOpenAIHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self.path != "/v1/chat/completions":
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.end_headers()
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        user_text = body["messages"][-1]["content"]
+        # Pick BUY if available, then PLAY, otherwise END_TURN
+        chosen_id = 0
+        for line in user_text.splitlines():
+            if line.startswith("[") and "] PLAY " in line:
+                chosen_id = int(line.split("]")[0][1:])
+                break
+        else:
+            for line in user_text.splitlines():
+                if line.startswith("[") and "] BUY " in line:
+                    chosen_id = int(line.split("]")[0][1:])
+                    break
+            else:
+                for line in user_text.splitlines():
+                    if line.startswith("[") and "] END_TURN" in line:
+                        chosen_id = int(line.split("]")[0][1:])
+                        break
+
+        content = (
+            f"<think>Selecting action {chosen_id} for tempo.</think>\n"
+            f"<action>{chosen_id}</action>"
+        )
+        payload = {
+            "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": body.get("model", "default"),
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": "stop",
+                    "logprobs": {
+                        "content": [
+                            {
+                                "token": str(chosen_id),
+                                "logprob": -0.15,
+                                "bytes": None,
+                                "top_logprobs": [],
+                            }
+                        ]
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 64, "completion_tokens": 16, "total_tokens": 80},
+        }
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def _start_mock_openai() -> tuple[ThreadingHTTPServer, threading.Thread, str]:
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockOpenAIHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, t, f"http://127.0.0.1:{port}/v1"
+
+
+def test_battlegrounds_agent_dry_run_and_telemetry_contract(tmp_path: Path):
+    srv, thread, base_url = _start_mock_openai()
+    db_path = tmp_path / "bg_test.sqlite3"
+
+    # Capture mocked Supabase PostgREST payloads
+    pushed_requests: list[tuple[str, str, dict[str, Any]]] = []
+
+    def _mock_supabase_transport(request: httpx.Request) -> httpx.Response:
+        table = request.url.path.rsplit("/", 1)[-1]
+        body = json.loads(request.content.decode("utf-8"))
+        pushed_requests.append((request.method, table, body))
+        return httpx.Response(201)
+
+    async def _run():
+        mock_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(_mock_supabase_transport)
+        )
+        telemetry = SupabaseTelemetryClient(
+            db_path,
+            supabase_url="https://example.supabase.co",
+            service_role_key="test-service-role-key",
+            http_client=mock_http,
+        )
+        playbook = PlaybookStore(db_path)
+        playbook.add_rule("Buy economy units on turn 1 when offered.")
+        executor = DryRunExecutor()
+        agent = BattlegroundsAgent(
+            executor=executor,
+            telemetry=telemetry,
+            playbook=playbook,
+            policy_version="v0",
+        )
+        try:
+            rewards = await agent.run(
+                {"mode": "dry-run", "seed": 7, "max_turns": 2},
+                base_url=base_url,
+                api_key="test-session-key",
+            )
+            assert isinstance(rewards, dict)
+            assert len(rewards) >= 2
+            assert all(isinstance(v, float) for v in rewards.values())
+            assert agent.last_match_summary is not None
+            assert agent.last_match_summary.placement in range(1, 9)
+            assert len(executor.history) == len(rewards)
+
+            # Verify training step payload too
+            await telemetry.insert_training_step(
+                step=1,
+                policy_version="v1",
+                parent_version="v0",
+                algorithm="grpo",
+                matches_included=1,
+                turns_included=len(rewards),
+                policy_loss=0.12,
+                kl_divergence=0.004,
+                avg_reward=0.35,
+                avg_advantage=0.0,
+                avg_placement=float(agent.last_match_summary.placement),
+                duration_seconds=1.5,
+                peak_memory_gb=1.2,
+            )
+
+            # Verify exact column contract for ALL 5 Supabase tables
+            tables_seen: set[str] = set()
+            for method, table, payload in pushed_requests:
+                assert method == "POST"
+                assert table in TABLE_COLUMNS
+                assert set(payload.keys()) == set(TABLE_COLUMNS[table])
+                tables_seen.add(table)
+            assert tables_seen == set(TABLE_COLUMNS.keys())
+
+            # Verify local SQLite WAL persistence matches
+            assert len(telemetry.read_table("bg_agent_status")) == 1
+            assert len(telemetry.read_table("bg_matches")) == 1
+            assert len(telemetry.read_table("bg_turns")) == len(rewards)
+            assert len(telemetry.read_table("bg_training_steps")) == 1
+            assert len(telemetry.read_table("bg_playbook_rules")) == 1
+        finally:
+            await telemetry.aclose()
+            await mock_http.aclose()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
+
+
+def test_telemetry_noops_remote_when_env_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+
+    async def _run():
+        client = SupabaseTelemetryClient(tmp_path / "offline.sqlite3")
+        assert client.remote_enabled is False
+        await client.upsert_agent_status(
+            phase="lobby",
+            is_live=False,
+            policy_version="v0",
+            training_step=0,
+            uptime_seconds=1.0,
+            executor_mode="dry-run",
+        )
+        assert client.remote_errors == []
+        assert len(client.read_table("bg_agent_status")) == 1
+        await client.aclose()
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 8. Online RL Runner Dry-Run Cycle & Step 0 Smoke Check Tests
+# ---------------------------------------------------------------------------
+
+
+def test_online_rl_runner_dry_run_cycle(tmp_path: Path):
+    assert normalize_algorithm("dr_grpo") == "drgrpo"
+    assert normalize_algorithm("grpo") == "grpo"
+
+    srv, thread, base_url = _start_mock_openai()
+    try:
+        parser = build_arg_parser()
+        args = parser.parse_args(
+            [
+                "--mode",
+                "dry-run",
+                "--update-every-matches",
+                "2",
+                "--max-cycles",
+                "1",
+                "--algorithm",
+                "dr_grpo",
+                "--text-only-load",
+                "--output",
+                str(tmp_path / "bg_run"),
+                "--dry-run-mock-url",
+                base_url,
+                "--dry-run-turns",
+                "2",
+            ]
+        )
+        summary = asyncio.run(run_online_rl(args))
+        assert summary["cycles_completed"] == 1
+        assert summary["matches_completed"] == 2
+        assert summary["algorithm"] == "drgrpo"
+        assert len(summary["training_steps"]) == 1
+        step = summary["training_steps"][0]
+        assert step["policy_version"] == "v1"
+        assert step["parent_version"] == "v0"
+        assert step["matches_included"] == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
+
+
+def test_smoke_check_readonly(tmp_path: Path):
+    fake_hs = tmp_path / "Hearthstone"
+    fake_hs.mkdir()
+    fake_utm = tmp_path / "UTM"
+    fake_utm.mkdir()
+    (fake_utm / "macOS.utm").mkdir()
+    fake_cfg = tmp_path / "log.config"
+    fake_cfg.write_text("[Power]\nFilePrinting=True\n", encoding="utf-8")
+
+    report = run_smoke_check(
+        hs_path=fake_hs,
+        utm_dir=fake_utm,
+        log_config_path=fake_cfg,
+        power_log_dir=tmp_path / "empty_logs",
+        quick_inference=False,
+    )
+    assert report["hearthstone_install"]["exists"] is True
+    assert report["utm_vm"]["macos_utm_exists"] is True
+    assert report["log_config"]["ready"] is True
+    assert report["latest_power_log"]["found"] is False
+    # Read-only guarantee: log.config untouched
+    assert fake_cfg.read_text(encoding="utf-8") == "[Power]\nFilePrinting=True\n"
