@@ -18,10 +18,13 @@ from nano_areal.battlegrounds.executor import (
     VMHttpExecutor,
     action_to_commands,
     bezier_path,
+    check_accessibility_trusted,
     create_executor,
+    detect_hearthstone_window_bounds,
 )
 from nano_areal.battlegrounds.playbook import PlaybookRule, PlaybookStore
 from nano_areal.battlegrounds.power_log import (
+    DEFAULT_POWER_LOG_DIRS,
     BattlegroundsState,
     DiscoverOption,
     EntityState,
@@ -32,6 +35,7 @@ from nano_areal.battlegrounds.power_log import (
     PowerLogParser,
     PowerLogTailer,
     check_log_config,
+    discover_default_power_log,
     discover_latest_power_log,
 )
 from nano_areal.battlegrounds.reward import (
@@ -63,6 +67,7 @@ from nano_areal.battlegrounds.telemetry import (
 )
 
 __all__ = [
+    "DEFAULT_POWER_LOG_DIRS",
     "PLACEMENT_REWARDS",
     "TABLE_COLUMNS",
     "VALID_AGENT_PHASES",
@@ -99,11 +104,14 @@ __all__ = [
     "bezier_path",
     "build_prompt",
     "build_turn_group_ids",
+    "check_accessibility_trusted",
     "check_log_config",
     "combat_delta_reward",
     "combat_hp_reward",
     "compute_step_rewards",
     "create_executor",
+    "detect_hearthstone_window_bounds",
+    "discover_default_power_log",
     "discover_latest_power_log",
     "estimate_tokens",
     "format_state_text",

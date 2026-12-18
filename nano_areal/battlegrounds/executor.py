@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import math
 import os
 import random
+import sys
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -161,6 +163,113 @@ class BoardGeometry:
     def spell_cast_zone(self) -> Point:
         """Neutral board center target for untargeted spells."""
         return self._pt(640.0, 360.0)
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "width": self.width,
+            "height": self.height,
+            "offset_x": self.offset_x,
+            "offset_y": self.offset_y,
+        }
+
+
+def detect_hearthstone_window_bounds(
+    quartz_module: Any = None,
+    titlebar_height: float = 28.0,
+) -> BoardGeometry | None:
+    """Detect the on-screen Hearthstone window and return its BoardGeometry.
+
+    Queries `CGWindowListCopyWindowInfo` with `kCGWindowListOptionOnScreenOnly`
+    and `kCGNullWindowID` for the largest layer-0 window whose
+    `kCGWindowOwnerName` contains `"hearthstone"` (case-insensitive) or
+    `"炉石"` with width >= 400 and height >= 300.
+
+    Subtracts `titlebar_height` (default 28.0px) from height and shifts
+    `offset_y` down by `titlebar_height` when `y > 0` (windowed mode); skips
+    titlebar subtraction when `y <= 0` (fullscreen).
+    """
+    quartz = quartz_module
+    if quartz is None:
+        try:
+            import Quartz as quartz  # type: ignore
+        except ImportError:
+            return None
+
+    try:
+        options = getattr(quartz, "kCGWindowListOptionOnScreenOnly", 1)
+        null_id = getattr(quartz, "kCGNullWindowID", 0)
+        windows = quartz.CGWindowListCopyWindowInfo(options, null_id)
+    except Exception:
+        return None
+
+    if not windows:
+        return None
+
+    best_area = -1.0
+    best_rect: tuple[float, float, float, float] | None = None
+
+    for win in windows:
+        if not hasattr(win, "get"):
+            continue
+        layer = win.get("kCGWindowLayer")
+        if layer is None or isinstance(layer, bool):
+            continue
+        try:
+            if int(layer) != 0:
+                continue
+        except (TypeError, ValueError):
+            continue
+
+        owner = str(win.get("kCGWindowOwnerName") or "")
+        if "hearthstone" not in owner.lower() and "炉石" not in owner:
+            continue
+
+        bounds = win.get("kCGWindowBounds")
+        if not bounds or not hasattr(bounds, "get"):
+            continue
+        try:
+            x = float(bounds.get("X", 0.0))
+            y = float(bounds.get("Y", 0.0))
+            w = float(bounds.get("Width", 0.0))
+            h = float(bounds.get("Height", 0.0))
+        except (TypeError, ValueError):
+            continue
+
+        if w < 400.0 or h < 300.0:
+            continue
+
+        area = w * h
+        if area > best_area:
+            best_area = area
+            best_rect = (x, y, w, h)
+
+    if best_rect is None:
+        return None
+
+    x, y, w, h = best_rect
+    tb = max(0.0, float(titlebar_height)) if y > 0.0 else 0.0
+    return BoardGeometry(
+        width=w,
+        height=max(300.0, h - tb),
+        offset_x=x,
+        offset_y=y + tb,
+    )
+
+
+def check_accessibility_trusted() -> bool | None:
+    """Return macOS Accessibility trust via AXIsProcessTrusted, or None off macOS."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        app_services = ctypes.CDLL(
+            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+        )
+        fn = app_services.AXIsProcessTrusted
+        fn.restype = ctypes.c_bool
+        fn.argtypes = []
+        return bool(fn())
+    except Exception:
+        return None
 
 
 def bezier_path(
@@ -461,17 +570,41 @@ class LocalMacExecutor(BaseExecutor):
         self,
         *,
         geometry: BoardGeometry | None = None,
+        auto_detect_window: bool | None = None,
         min_jitter_ms: int = 80,
         max_jitter_ms: int = 220,
         idle_guard_seconds: float = 0.0,
         rng: random.Random | None = None,
     ):
         super().__init__(geometry=geometry)
+        self.auto_detect_window = (
+            (geometry is None)
+            if auto_detect_window is None
+            else bool(auto_detect_window)
+        )
         self.min_jitter_ms = min_jitter_ms
         self.max_jitter_ms = max_jitter_ms
         self.idle_guard_seconds = idle_guard_seconds
         self._rng = rng or random.Random()
         self._last_pos = Point(640.0, 360.0)
+
+    def refresh_window_geometry(self, quartz: Any = None) -> BoardGeometry | None:
+        """Refresh `self.geometry` from live Hearthstone window bounds if detected."""
+        try:
+            q = quartz if quartz is not None else self._import_quartz()
+        except Exception:
+            return None
+        detected = detect_hearthstone_window_bounds(q)
+        if detected is not None:
+            self.geometry = detected
+        return detected
+
+    async def execute_action(
+        self, action: LegalAction, state: BattlegroundsState
+    ) -> ExecutionResult:
+        if self.auto_detect_window:
+            self.refresh_window_geometry()
+        return await super().execute_action(action, state)
 
     def _import_quartz(self):
         try:
@@ -594,17 +727,28 @@ class LocalMacExecutor(BaseExecutor):
         return stdout if proc.returncode == 0 else None
 
     async def health(self) -> dict[str, Any]:
+        accessibility_trusted = check_accessibility_trusted()
         try:
             quartz = self._import_quartz()
             idle = self._host_idle_seconds(quartz)
-            return {
+            detected = detect_hearthstone_window_bounds(quartz)
+            result: dict[str, Any] = {
                 "ok": True,
                 "mode": self.mode,
                 "backend": "quartz",
                 "host_idle_seconds": idle,
+                "accessibility_trusted": accessibility_trusted,
             }
+            if detected is not None:
+                result["hearthstone_window"] = detected.to_dict()
+            return result
         except Exception as exc:
-            return {"ok": False, "mode": self.mode, "error": str(exc)}
+            return {
+                "ok": False,
+                "mode": self.mode,
+                "accessibility_trusted": accessibility_trusted,
+                "error": str(exc),
+            }
 
 
 class DryRunExecutor(BaseExecutor):

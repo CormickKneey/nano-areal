@@ -16,8 +16,13 @@ import time
 from pathlib import Path
 from typing import Any
 
+from nano_areal.battlegrounds.executor import (
+    check_accessibility_trusted,
+    detect_hearthstone_window_bounds,
+)
 from nano_areal.battlegrounds.power_log import (
     check_log_config,
+    discover_default_power_log,
     discover_latest_power_log,
 )
 
@@ -144,7 +149,13 @@ def run_smoke_check(
     train_model = _find_model_dir("Qwen3-VL-4B-Instruct", repo_root)
 
     utm_bundle = utm_dir / "macOS.utm"
-    latest_log = discover_latest_power_log(power_log_dir)
+    latest_log = (
+        discover_latest_power_log(power_log_dir)
+        if power_log_dir is not None
+        else discover_default_power_log()
+    )
+    accessibility_trusted = check_accessibility_trusted()
+    hs_window = detect_hearthstone_window_bounds()
 
     report: dict[str, Any] = {
         "hearthstone_install": {
@@ -156,6 +167,12 @@ def run_smoke_check(
             "found": latest_log is not None,
             "path": str(latest_log) if latest_log else None,
         },
+        "accessibility_trusted": accessibility_trusted,
+        "hearthstone_window": (
+            {"found": True, **hs_window.to_dict()}
+            if hs_window is not None
+            else {"found": False}
+        ),
         "utm_vm": {
             "utm_dir": str(utm_dir),
             "utm_dir_exists": utm_dir.is_dir(),
@@ -198,6 +215,18 @@ def _print_human(report: dict[str, Any]) -> None:
     )
     pl = report["latest_power_log"]
     print(f"[{mark(pl['found'])}] Latest Power.log    : {pl['path'] or 'not found'}")
+    ax = report.get("accessibility_trusted")
+    ax_label = "yes" if ax is True else ("no" if ax is False else "n/a")
+    print(f"[{mark(ax is True)}] Accessibility trust : {ax_label}")
+    win = report.get("hearthstone_window", {})
+    if win.get("found"):
+        print(
+            f"[{mark(True)}] Hearthstone window  : "
+            f"{win['width']:.0f}x{win['height']:.0f} "
+            f"at ({win['offset_x']:.0f}, {win['offset_y']:.0f})"
+        )
+    else:
+        print(f"[{mark(False)}] Hearthstone window  : not detected")
     utm = report["utm_vm"]
     print(
         f"[{mark(utm['macos_utm_exists'])}] UTM macOS.utm       : "
