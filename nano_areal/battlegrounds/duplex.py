@@ -71,6 +71,10 @@ _SCREEN_ALIASES: dict[str, str] = {
     "CLOSED": "DISCONNECT_POPUP",
     "CONNECTION_LOST": "DISCONNECT_POPUP",
     "IDLE_DISCONNECT": "DISCONNECT_POPUP",
+    "RECONNECT_FAILED": "DISCONNECT_POPUP",
+    "RECONNECT_POPUP": "DISCONNECT_POPUP",
+    "RECONNECT": "DISCONNECT_POPUP",
+    "CRASH_POPUP": "DISCONNECT_POPUP",
     "POST_GAME": "GAME_OVER",
     "MATCH_END": "GAME_OVER",
     "VICTORY": "GAME_OVER",
@@ -117,10 +121,13 @@ VISUAL_UI_SYSTEM_PROMPT = (
     "State the placement number in <think> if visible.\n"
     "- TUTORIAL_POPUP: Modal Battlegrounds tutorial dialog box with a centered "
     "好！ / OK / 继续 button.\n"
-    "- DISCONNECT_POPUP: Hearthstone idle-disconnect or server-closed dialog "
-    "showing 关闭 / 游戏连接中断 / 与炉石传说的连接已断开 / Closed / Disconnected / "
-    "Playful Sprites.\n"
-    "- POPUP: Other modal dialog, reconnect banner, or reward claim overlay.\n"
+    "- DISCONNECT_POPUP: Hearthstone disconnect, reconnect-failed, or "
+    "server-closed/crash modal dialog showing 重新连接失败 / 无法重新连接 / "
+    "请重新启动 / 退出游戏 / 游戏连接中断 / 与炉石传说的连接已断开 / 关闭 / "
+    "Closed / Disconnected / Reconnect Failed / Playful Sprites, or a broken "
+    "Wi-Fi X icon.\n"
+    "- POPUP: Other dismissible modal dialog or reward claim overlay "
+    "(NOT disconnect or reconnect-failed modals).\n"
     "- COLLECTION_OR_OTHER: Wrong menu such as Collection (我的收藏), "
     "Tavern Brawl (乱斗模式), Deck Editor (套牌), Shop (商店), Journal (日志), "
     "or Open Packs (开包).\n"
@@ -1202,6 +1209,7 @@ class DuplexStreamController:
         stuck_click_threshold: int = 3,
         stuck_coord_tol: float = 0.03,
         stuck_frame_diff_threshold: float = 0.05,
+        stuck_force_restart_threshold: int = 5,
     ):
         if capture_hz <= 0:
             raise ValueError("capture_hz must be > 0")
@@ -1217,6 +1225,7 @@ class DuplexStreamController:
         self.stuck_click_threshold = max(2, int(stuck_click_threshold))
         self.stuck_coord_tol = max(0.0, float(stuck_coord_tol))
         self.stuck_frame_diff_threshold = max(0.0, float(stuck_frame_diff_threshold))
+        self.stuck_force_restart_threshold = max(1, int(stuck_force_restart_threshold))
 
         self._stop_event = asyncio.Event()
         self._decision_signal = asyncio.Event()
@@ -1234,6 +1243,7 @@ class DuplexStreamController:
         self._last_ui_click_coords: tuple[float, float] | None = None
         self._stuck_click_count: int = 0
         self._stuck_recovery_idx: int = 0
+        self.consecutive_stuck_recoveries: int = 0
 
         # Live observability metrics
         self.frames_captured = 0
@@ -1384,6 +1394,12 @@ class DuplexStreamController:
 
         if diff_res.accepted:
             self.frames_accepted += 1
+            if (
+                self.frames_captured > 1
+                and diff_res.diff >= self.stuck_frame_diff_threshold
+            ):
+                self._stuck_recovery_idx = 0
+                self.consecutive_stuck_recoveries = 0
             buffered = self.frame_buffer.push(
                 frame,
                 diff=diff_res.diff,
@@ -1547,6 +1563,13 @@ class DuplexStreamController:
         self.last_overlay = overlay
         return res
 
+    def reset_stuck_state(self) -> None:
+        """Reset visual UI stuck-click and stuck-recovery counters."""
+        self._last_ui_click_coords = None
+        self._stuck_click_count = 0
+        self._stuck_recovery_idx = 0
+        self.consecutive_stuck_recoveries = 0
+
     def _apply_stuck_click_safeguard(
         self,
         action: ParsedUIAction,
@@ -1562,6 +1585,12 @@ class DuplexStreamController:
         ):
             self._last_ui_click_coords = None
             self._stuck_click_count = 0
+            if (
+                frame_diff >= self.stuck_frame_diff_threshold
+                or action.screen == "IN_MATCH"
+            ):
+                self._stuck_recovery_idx = 0
+                self.consecutive_stuck_recoveries = 0
             return action, False
 
         coords = (action.x1, action.y1)
@@ -1577,6 +1606,7 @@ class DuplexStreamController:
             self._stuck_click_count = 1
             if frame_diff >= self.stuck_frame_diff_threshold:
                 self._stuck_recovery_idx = 0
+                self.consecutive_stuck_recoveries = 0
             return action, False
 
         if self._stuck_click_count < self.stuck_click_threshold:
@@ -1685,16 +1715,19 @@ class DuplexStreamController:
             picked = (None, "STUCK RECOVERY -> WAIT", screen)
 
         self._stuck_click_count = 0
+        self.consecutive_stuck_recoveries += 1
         fb_coords, fb_label, fb_screen = picked
         base_think = action.think_text.strip()
         logger.warning(
             "Visual UI stuck-loop detected (%d clicks near (%.2f, %.2f), "
-            "diff=%.4f, screen=%s); applying %s",
+            "diff=%.4f, screen=%s, recovery=%d/%d); applying %s",
             self.stuck_click_threshold,
             coords[0],
             coords[1],
             frame_diff,
             screen,
+            self.consecutive_stuck_recoveries,
+            self.stuck_force_restart_threshold,
             fb_label,
         )
         if fb_coords is None:
@@ -1785,6 +1818,8 @@ class DuplexStreamController:
                 "screen": None,
                 "guardrail_applied": False,
                 "stuck_recovery": False,
+                "needs_force_restart": False,
+                "consecutive_stuck_recoveries": self.consecutive_stuck_recoveries,
                 "latency_ms": 0.0,
                 "visual_mode": "visual",
             }
@@ -1793,6 +1828,8 @@ class DuplexStreamController:
                 "ok": False,
                 "error": "No frame available for visual UI grounding",
                 "frame_error": True,
+                "needs_force_restart": False,
+                "consecutive_stuck_recoveries": self.consecutive_stuck_recoveries,
             }
         messages = build_visual_ui_prompt(
             buffered.frame.data_url,
@@ -1831,6 +1868,8 @@ class DuplexStreamController:
                 "screen": None,
                 "guardrail_applied": False,
                 "stuck_recovery": False,
+                "needs_force_restart": False,
+                "consecutive_stuck_recoveries": self.consecutive_stuck_recoveries,
                 "latency_ms": latency_ms,
                 "visual_mode": "visual",
             }
@@ -1839,6 +1878,7 @@ class DuplexStreamController:
         parsed = apply_lobby_safety_guardrail(parse_ui_action(content), phase=phase)
 
         stuck_recovery = False
+        needs_force_restart = False
         if not execute:
             self.last_think = parsed.think_text
             overlay = ui_action_to_overlay(parsed)
@@ -1852,6 +1892,8 @@ class DuplexStreamController:
                 "screen": parsed.screen,
                 "guardrail_applied": parsed.guardrail_applied,
                 "stuck_recovery": False,
+                "needs_force_restart": False,
+                "consecutive_stuck_recoveries": self.consecutive_stuck_recoveries,
                 "latency_ms": latency_ms,
                 "visual_mode": "visual",
             }
@@ -1876,6 +1918,20 @@ class DuplexStreamController:
             parsed, stuck_recovery = self._apply_stuck_click_safeguard(
                 parsed, frame_diff=buffered.diff
             )
+            if (
+                self.consecutive_stuck_recoveries
+                >= self.stuck_force_restart_threshold
+            ):
+                needs_force_restart = True
+                logger.warning(
+                    "Visual UI stuck-recovery exhausted (%d/%d consecutive "
+                    "recoveries without screen transition, diff=%.4f, screen=%s); "
+                    "requesting Hearthstone force_restart",
+                    self.consecutive_stuck_recoveries,
+                    self.stuck_force_restart_threshold,
+                    buffered.diff,
+                    parsed.screen,
+                )
 
         self.last_think = parsed.think_text
         exec_result = await self.execute_ui_action(parsed)
@@ -1894,6 +1950,8 @@ class DuplexStreamController:
             "screen": parsed.screen,
             "guardrail_applied": parsed.guardrail_applied,
             "stuck_recovery": stuck_recovery,
+            "needs_force_restart": needs_force_restart,
+            "consecutive_stuck_recoveries": self.consecutive_stuck_recoveries,
             "latency_ms": latency_ms,
             "visual_mode": "visual",
         }

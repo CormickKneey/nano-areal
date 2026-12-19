@@ -7836,3 +7836,253 @@ def test_online_rl_auto_resume_runner_state_init_adapter_and_lora_reload(
     assert inferred["policy_version"] == 2
     assert inferred["parent_peft_dir"] == live_out / "peft-v2"
     assert inferred["parent_adapter_path"] == live_out / "adapter.safetensors"
+
+
+def test_disconnect_prompt_and_stuck_recovery_force_restart_deadman(
+    tmp_path: Path,
+) -> None:
+    """Verify reconnect prompt, 5-target force_restart deadman, and diff reset."""
+    from types import SimpleNamespace
+
+    from nano_areal.battlegrounds.duplex import (
+        VISUAL_UI_SYSTEM_PROMPT,
+        DuplexStreamController,
+        parse_ui_action,
+    )
+    from nano_areal.battlegrounds.executor import (
+        CapturedFrame,
+        make_synthetic_jpeg_frame,
+    )
+
+    # 1. Visual grounding prompt explicitly lists CN/EN reconnect-failed & Wi-Fi X cues
+    for token in (
+        "重新连接失败",
+        "无法重新连接",
+        "请重新启动",
+        "退出游戏",
+        "游戏连接中断",
+        "关闭",
+        "Wi-Fi X",
+    ):
+        assert token in VISUAL_UI_SYSTEM_PROMPT
+
+    parsed_reconnect = parse_ui_action(
+        "<think>Reconnect failed popup with Wi-Fi X icon.</think>\n"
+        "<screen>RECONNECT_FAILED</screen>\n"
+        "<ui_action>WAIT</ui_action>"
+    )
+    assert parsed_reconnect.screen == "DISCONNECT_POPUP"
+
+    # 2. Genuine screen change (diff >= 0.05) resets consecutive_stuck_recoveries
+    ctrl_reset = DuplexStreamController(
+        DryRunExecutor(),
+        stuck_click_threshold=2,
+        stuck_frame_diff_threshold=0.05,
+        stuck_force_restart_threshold=5,
+    )
+    frozen_action = parse_ui_action(
+        "<think>Misclassified reconnect modal as GAME_OVER.</think>\n"
+        "<screen>GAME_OVER</screen>\n"
+        "<ui_action>CLICK 0.50 0.50</ui_action>"
+    )
+    # Trigger 3 stuck recoveries on a frozen screen (diff=0.0)
+    for _ in range(6):
+        ctrl_reset._apply_stuck_click_safeguard(frozen_action, frame_diff=0.0)
+    assert ctrl_reset.consecutive_stuck_recoveries == 3
+    assert ctrl_reset._stuck_recovery_idx == 3
+
+    # A genuine screen transition (diff=0.08 >= 0.05) resets stuck counters cleanly
+    _, triggered = ctrl_reset._apply_stuck_click_safeguard(
+        frozen_action, frame_diff=0.08
+    )
+    assert triggered is False
+    assert ctrl_reset.consecutive_stuck_recoveries == 0
+    assert ctrl_reset._stuck_recovery_idx == 0
+
+    # 3. Exhausting all 5 stuck-recovery targets on a frozen screen triggers
+    #    needs_force_restart=True -> executor.launch_hearthstone(force_restart=True)
+    #    and respects stuck_force_restart_throttle_s cooldown!
+    relaunch_calls: list[bool] = []
+    frame_jpeg = make_synthetic_jpeg_frame(width=64, height=36, step=1)
+
+    class _FrozenScreenExecutor(DryRunExecutor):
+        async def capture_frame(
+            self, width: int = 640, height: int = 360, quality: int = 70
+        ) -> CapturedFrame:
+            return CapturedFrame(
+                jpeg_bytes=frame_jpeg,
+                width=64,
+                height=36,
+                timestamp=time.monotonic(),
+            )
+
+        async def launch_hearthstone(self, *, force_restart: bool = False) -> bool:
+            relaunch_calls.append(bool(force_restart))
+            return True
+
+    class _MisclassifyingClient:
+        def __init__(self) -> None:
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=self._create)
+            )
+
+        async def _create(self, **_kw: Any) -> SimpleNamespace:
+            return SimpleNamespace(
+                id="resp-frozen",
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=(
+                                "<think>Looks like game over.</think>\n"
+                                "<screen>GAME_OVER</screen>\n"
+                                "<ui_action>CLICK 0.50 0.50</ui_action>"
+                            )
+                        )
+                    )
+                ],
+            )
+
+    exec_frozen = _FrozenScreenExecutor()
+    ctrl_deadman = DuplexStreamController(
+        exec_frozen,
+        stuck_click_threshold=2,
+        stuck_frame_diff_threshold=0.05,
+        stuck_force_restart_threshold=5,
+    )
+    fake_client = _MisclassifyingClient()
+    frozen_frame = CapturedFrame(
+        jpeg_bytes=frame_jpeg, width=64, height=36, timestamp=time.monotonic()
+    )
+
+    # First 4 recoveries (8 calls with threshold=2) must NOT request force_restart yet
+    for i in range(8):
+        ctrl_deadman.frame_buffer.push(frozen_frame, diff=0.0, scene_cut=False)
+        res = asyncio.run(
+            ctrl_deadman.step_visual_ui_grounding(
+                fake_client, "mock-vlm", phase="lobby"
+            )
+        )
+        assert res["ok"] is True
+        assert res["needs_force_restart"] is False, f"Triggered too early at call {i}"
+
+    assert ctrl_deadman.consecutive_stuck_recoveries == 4
+
+    # Calls 9 & 10 hit the 5th stuck-recovery target -> needs_force_restart=True!
+    ctrl_deadman.frame_buffer.push(frozen_frame, diff=0.0, scene_cut=False)
+    res9 = asyncio.run(
+        ctrl_deadman.step_visual_ui_grounding(fake_client, "mock-vlm", phase="lobby")
+    )
+    assert res9["needs_force_restart"] is False
+    ctrl_deadman.frame_buffer.push(frozen_frame, diff=0.0, scene_cut=False)
+    res10 = asyncio.run(
+        ctrl_deadman.step_visual_ui_grounding(fake_client, "mock-vlm", phase="lobby")
+    )
+    assert res10["stuck_recovery"] is True
+    assert res10["consecutive_stuck_recoveries"] == 5
+    assert res10["needs_force_restart"] is True
+
+    # 4. End-to-end BattlegroundsAgent live lobby loop:
+    #    - 1st deadman exhaustion invokes launch_hearthstone(force_restart=True)
+    #    - 2nd deadman exhaustion immediately after is throttled by 180s cooldown
+    power_log = tmp_path / "deadman_Power.log"
+    power_log.write_text("", encoding="utf-8")
+    tailer = PowerLogTailer(power_log, from_end=False, poll_interval_s=0.005)
+    stop_event = asyncio.Event()
+    grounding_steps = {"n": 0}
+
+    class _DeadmanAgentController(DuplexStreamController):
+        async def step_visual_ui_grounding(
+            self, *args: Any, **kwargs: Any
+        ) -> dict[str, Any]:
+            grounding_steps["n"] += 1
+            # Push a fresh frozen frame every step so agent keeps advancing
+            self.frame_buffer.push(frozen_frame, diff=0.0, scene_cut=False)
+            res = await super().step_visual_ui_grounding(*args, **kwargs)
+            # Stop after enough steps for 2 full 5-recovery deadman cycles (20 calls)
+            if grounding_steps["n"] >= 22:
+                stop_event.set()
+            return res
+
+    relaunch_calls.clear()
+    agent_ctrl = _DeadmanAgentController(
+        exec_frozen,
+        tailer=tailer,
+        capture_hz=20.0,
+        stuck_click_threshold=2,
+        stuck_frame_diff_threshold=0.05,
+        stuck_force_restart_threshold=5,
+    )
+    agent_ctrl.frame_buffer.push(frozen_frame, diff=0.0, scene_cut=False)
+
+    class _FrozenGameOverHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            payload = {
+                "id": f"chatcmpl-{uuid.uuid4().hex[:8]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": "mock-vlm",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": (
+                                "<think>Frozen popup misclassified.</think>\n"
+                                "<screen>GAME_OVER</screen>\n"
+                                "<ui_action>CLICK 0.50 0.50</ui_action>"
+                            ),
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 10,
+                    "total_tokens": 20,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv_frozen = ThreadingHTTPServer(("127.0.0.1", 0), _FrozenGameOverHandler)
+    port_frozen = srv_frozen.server_address[1]
+    t_frozen = threading.Thread(target=srv_frozen.serve_forever, daemon=True)
+    t_frozen.start()
+    try:
+        agent = BattlegroundsAgent(
+            executor=exec_frozen,
+            tailer=tailer,
+            model_name="mock-vlm",
+            action_settle_s=0.005,
+            duplex_enabled=True,
+            visual_ui_grounding=True,
+            duplex_controller=agent_ctrl,
+            relaunch_throttle_s=90.0,
+            stuck_force_restart_throttle_s=180.0,
+            relaunch_wait_s=0.0,
+            missing_window_relaunch_s=0.0,
+        )
+        asyncio.run(
+            agent.run(
+                {"mode": "vm", "stop_event": stop_event},
+                base_url=f"http://127.0.0.1:{port_frozen}/v1",
+                api_key="test-key",
+            )
+        )
+    finally:
+        srv_frozen.shutdown()
+        srv_frozen.server_close()
+
+    # Two deadman cycles occurred (22 steps >= 20); 180s throttle limits to 1 restart
+    assert grounding_steps["n"] >= 20
+    assert relaunch_calls == [True]
+    assert agent_ctrl.consecutive_stuck_recoveries < 5
