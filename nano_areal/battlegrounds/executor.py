@@ -10,11 +10,13 @@ import math
 import os
 import random
 import sys
+import tempfile
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
@@ -322,25 +324,9 @@ class BoardGeometry:
         }
 
 
-def detect_hearthstone_window_info(
-    quartz_module: Any = None,
-    titlebar_height: float = 28.0,
-) -> dict[str, Any] | None:
-    """Detect the on-screen Hearthstone window and return geometry + window_id."""
-    quartz = quartz_module
-    if quartz is None:
-        try:
-            import Quartz as quartz  # type: ignore
-        except ImportError:
-            return None
-
-    try:
-        options = getattr(quartz, "kCGWindowListOptionOnScreenOnly", 1)
-        null_id = getattr(quartz, "kCGNullWindowID", 0)
-        windows = quartz.CGWindowListCopyWindowInfo(options, null_id)
-    except Exception:
-        return None
-
+def _find_best_hearthstone_window(
+    windows: Any,
+) -> tuple[float, float, float, float, int | None, str] | None:
     if not windows:
         return None
 
@@ -390,6 +376,44 @@ def detect_hearthstone_window_info(
             best_area = area
             best_match = (x, y, w, h, window_id, owner)
 
+    return best_match
+
+
+def detect_hearthstone_window_info(
+    quartz_module: Any = None,
+    titlebar_height: float = 28.0,
+) -> dict[str, Any] | None:
+    """Detect the Hearthstone window and return geometry, window_id, and on_screen.
+
+    Checks `kCGWindowListOptionOnScreenOnly` first (`on_screen=True`), and falls
+    back to `kCGWindowListOptionAll` (`on_screen=False`) when Hearthstone is on
+    another Space or in the background.
+    """
+    quartz = quartz_module
+    if quartz is None:
+        try:
+            import Quartz as quartz  # type: ignore
+        except ImportError:
+            return None
+
+    null_id = getattr(quartz, "kCGNullWindowID", 0)
+    on_screen_opt = getattr(quartz, "kCGWindowListOptionOnScreenOnly", 1)
+    all_opt = getattr(quartz, "kCGWindowListOptionAll", 0)
+
+    best_match: tuple[float, float, float, float, int | None, str] | None = None
+    on_screen = True
+
+    for options, is_on_screen in ((on_screen_opt, True), (all_opt, False)):
+        try:
+            windows = quartz.CGWindowListCopyWindowInfo(options, null_id)
+        except Exception:
+            continue
+        match = _find_best_hearthstone_window(windows)
+        if match is not None:
+            best_match = match
+            on_screen = is_on_screen
+            break
+
     if best_match is None:
         return None
 
@@ -407,6 +431,7 @@ def detect_hearthstone_window_info(
         "owner_name": owner,
         "raw_bounds": {"x": x, "y": y, "width": w, "height": h},
         "titlebar_height": tb,
+        "on_screen": on_screen,
     }
 
 
@@ -414,10 +439,11 @@ def detect_hearthstone_window_bounds(
     quartz_module: Any = None,
     titlebar_height: float = 28.0,
 ) -> BoardGeometry | None:
-    """Detect the on-screen Hearthstone window and return its BoardGeometry.
+    """Detect the Hearthstone window and return its BoardGeometry.
 
     Queries `CGWindowListCopyWindowInfo` with `kCGWindowListOptionOnScreenOnly`
-    and `kCGNullWindowID` for the largest layer-0 window whose
+    first (falling back to `kCGWindowListOptionAll` if off-screen) and
+    `kCGNullWindowID` for the largest layer-0 window whose
     `kCGWindowOwnerName` contains `"hearthstone"` (case-insensitive) or
     `"炉石"` with width >= 400 and height >= 300.
 
@@ -1139,17 +1165,30 @@ class LocalMacExecutor(BaseExecutor):
             self._action_active = False
 
     async def screenshot(self) -> bytes | None:
-        proc = await asyncio.create_subprocess_exec(
-            "screencapture",
-            "-x",
-            "-t",
-            "png",
-            "-",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await proc.communicate()
-        return stdout if proc.returncode == 0 else None
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                tmp_path = tf.name
+            proc = await asyncio.create_subprocess_exec(
+                "screencapture",
+                "-x",
+                "-t",
+                "png",
+                tmp_path,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await proc.communicate()
+            if proc.returncode != 0 or not os.path.exists(tmp_path):
+                return None
+            data = Path(tmp_path).read_bytes()
+            return data if data else None
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     async def capture_frame(
         self,
@@ -1170,21 +1209,33 @@ class LocalMacExecutor(BaseExecutor):
         raw_img_bytes: bytes | None = None
         wid = info.get("window_id") if info else None
         if wid is not None:
-            proc = await asyncio.create_subprocess_exec(
-                "screencapture",
-                "-x",
-                "-o",
-                "-l",
-                str(wid),
-                "-t",
-                "jpg",
-                "-",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, _ = await proc.communicate()
-            if proc.returncode == 0 and stdout:
-                raw_img_bytes = stdout
+            tmp_path: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
+                    tmp_path = tf.name
+                proc = await asyncio.create_subprocess_exec(
+                    "screencapture",
+                    "-x",
+                    "-o",
+                    "-l",
+                    str(wid),
+                    "-t",
+                    "jpg",
+                    tmp_path,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                await proc.communicate()
+                if proc.returncode == 0 and os.path.exists(tmp_path):
+                    data = Path(tmp_path).read_bytes()
+                    if data:
+                        raw_img_bytes = data
+            finally:
+                if tmp_path is not None:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
 
         if raw_img_bytes is None:
             raw_img_bytes = await self.screenshot()

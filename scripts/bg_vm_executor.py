@@ -28,6 +28,7 @@ import random
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -176,6 +177,7 @@ class PointerBackend:
                     "height": self._geometry.height,
                 },
                 "titlebar_height": 0.0,
+                "on_screen": True,
             }
         info = detect_hearthstone_window_info(self._quartz)
         if info is not None:
@@ -190,6 +192,7 @@ class PointerBackend:
                 "owner_name": "Hearthstone",
                 "raw_bounds": bounds.to_dict(),
                 "titlebar_height": 0.0,
+                "on_screen": False,
             }
         return None
 
@@ -200,6 +203,8 @@ class PointerBackend:
             hs_window = dict(win_info["geometry"].to_dict())
             if win_info.get("window_id") is not None:
                 hs_window["window_id"] = win_info["window_id"]
+            if "on_screen" in win_info:
+                hs_window["on_screen"] = bool(win_info["on_screen"])
         if self.backend_name == "mock":
             accessibility_trusted: bool | None = True
             screen_recording_ready: bool | None = True
@@ -430,16 +435,32 @@ class PointerBackend:
     def screenshot(self) -> bytes:
         if self.backend_name == "mock":
             return MOCK_PNG_BYTES
-        proc = subprocess.run(
-            ["screencapture", "-x", "-t", "png", "-"],
-            capture_output=True,
-            check=False,
-        )
-        if proc.returncode != 0 or not proc.stdout:
-            raise RuntimeError(
-                f"screencapture failed: {proc.stderr.decode(errors='replace')}"
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                tmp_path = tf.name
+            proc = subprocess.run(
+                ["screencapture", "-x", "-t", "png", tmp_path],
+                capture_output=True,
+                check=False,
             )
-        return proc.stdout
+            data = (
+                Path(tmp_path).read_bytes()
+                if proc.returncode == 0 and os.path.exists(tmp_path)
+                else b""
+            )
+            if proc.returncode != 0 or not data:
+                stderr = proc.stderr.decode(errors="replace").strip()
+                raise RuntimeError(
+                    f"screencapture failed (rc={proc.returncode}): {stderr}"
+                )
+            return data
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def capture_frame(
         self,
@@ -507,20 +528,45 @@ class PointerBackend:
             except Exception:
                 pil_img = None
 
-        # 2. Fallback: `screencapture -x -o -l <window_id>`
+        # 2. Fallback: `screencapture -x -o -l <window_id>` via temp file
         if pil_img is None and wid is not None:
-            proc = subprocess.run(
-                ["screencapture", "-x", "-o", "-l", str(wid), "-t", "jpg", "-"],
-                capture_output=True,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout:
-                pil_img = Image.open(io.BytesIO(proc.stdout)).convert("RGB")
+            tmp_path: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
+                    tmp_path = tf.name
+                proc = subprocess.run(
+                    [
+                        "screencapture",
+                        "-x",
+                        "-o",
+                        "-l",
+                        str(wid),
+                        "-t",
+                        "jpg",
+                        tmp_path,
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                if proc.returncode == 0 and os.path.exists(tmp_path):
+                    raw_jpg = Path(tmp_path).read_bytes()
+                    if raw_jpg:
+                        with Image.open(io.BytesIO(raw_jpg)) as img:
+                            pil_img = img.convert("RGB")
+            except Exception:
+                pil_img = None
+            finally:
+                if tmp_path is not None:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
 
         # 3. Last resort: full display capture
         if pil_img is None:
             raw_png = self.screenshot()
-            pil_img = Image.open(io.BytesIO(raw_png)).convert("RGB")
+            with Image.open(io.BytesIO(raw_png)) as img:
+                pil_img = img.convert("RGB")
             titlebar = 0.0
 
         # Trim macOS titlebar from windowed capture when applicable
