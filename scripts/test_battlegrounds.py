@@ -6243,3 +6243,150 @@ def test_stream_bilibili_room_validation_duplex_payload_and_remote_vm_focus_guar
             await local_ex.aclose()
 
     asyncio.run(_verify_remote_no_host_focus())
+
+
+def test_bg_vm_executor_server_side_hearthstone_focus_before_click_and_drag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from types import SimpleNamespace
+
+    from scripts import bg_vm_executor as bg_vm
+
+    # 1. activate_hearthstone_sync prioritizes /Applications/Hearthstone/Hearthstone.app
+    #    then falls back to /Volumes/workspace/... and `open -a Hearthstone`
+    vm_app = tmp_path / "Applications" / "Hearthstone" / "Hearthstone.app"
+    vm_app.mkdir(parents=True)
+    host_app = tmp_path / "Volumes" / "workspace" / "Hearthstone" / "Hearthstone.app"
+    host_app.mkdir(parents=True)
+
+    run_calls: list[list[str]] = []
+    frontmost = {"name": "Battle.net"}
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        run_calls.append(list(cmd))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(bg_vm.sys, "platform", "darwin")
+    monkeypatch.setattr(bg_vm, "get_frontmost_app_name", lambda: frontmost["name"])
+    monkeypatch.setattr(bg_vm.subprocess, "run", _fake_run)
+
+    ok_vm = bg_vm.activate_hearthstone_sync(
+        app_paths=(str(vm_app), str(host_app)), settle_s=0.0
+    )
+    assert ok_vm is True
+    assert run_calls == [["open", "-a", str(vm_app)]]
+
+    # Fallback to host app path when VM path does not exist
+    run_calls.clear()
+    ok_host = bg_vm.activate_hearthstone_sync(
+        app_paths=(str(tmp_path / "missing.app"), str(host_app)), settle_s=0.0
+    )
+    assert ok_host is True
+    assert run_calls == [["open", "-a", str(host_app)]]
+
+    # Fallback to `open -a Hearthstone` when no bundle paths exist
+    run_calls.clear()
+    ok_name = bg_vm.activate_hearthstone_sync(
+        app_paths=(str(tmp_path / "missing1.app"), str(tmp_path / "missing2.app")),
+        settle_s=0.0,
+    )
+    assert ok_name is True
+    assert run_calls == [["open", "-a", "Hearthstone"]]
+
+    # Already frontmost -> skips subprocess
+    run_calls.clear()
+    frontmost["name"] = "炉石传说"
+    assert (
+        bg_vm.activate_hearthstone_sync(app_paths=(str(vm_app),), settle_s=0.0) is True
+    )
+    assert run_calls == []
+
+    # Non-darwin skips cleanly
+    monkeypatch.setattr(bg_vm.sys, "platform", "linux")
+    frontmost["name"] = "Google Chrome"
+    assert (
+        bg_vm.activate_hearthstone_sync(app_paths=(str(vm_app),), settle_s=0.0) is False
+    )
+    assert run_calls == []
+    monkeypatch.setattr(bg_vm.sys, "platform", "darwin")
+
+    # 2. PointerBackend activates Hearthstone BEFORE posting /click & /drag events,
+    #    throttles to at most once per focus_throttle_s (3s), and is strictly non-fatal
+    timeline: list[str] = []
+
+    class _FakeBridge:
+        def post(self, event: str, x: float, y: float) -> dict[str, Any]:
+            timeline.append(f"post:{event}")
+            return {"ok": True}
+
+        def health(self) -> dict[str, Any]:
+            return {"accessibility_trusted": True, "screen_recording_ready": True}
+
+        def close(self) -> None:
+            return None
+
+    fake_clock = {"t": 100.0}
+    monkeypatch.setattr(bg_vm.time, "monotonic", lambda: fake_clock["t"])
+    monkeypatch.setattr(
+        bg_vm,
+        "VM_HEARTHSTONE_APP_PATHS",
+        (str(vm_app), str(host_app)),
+    )
+
+    def _ordered_run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        run_calls.append(list(cmd))
+        timeline.append(f"focus:{cmd[-1]}")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(bg_vm.subprocess, "run", _ordered_run)
+
+    # Verify production default when PYTEST_CURRENT_TEST is unset
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    prod_backend = bg_vm.PointerBackend(
+        mock=False,
+        native_bridge=_FakeBridge(),  # type: ignore[arg-type]
+        focus_throttle_s=3.0,
+        focus_settle_s=0.0,
+    )
+    assert prod_backend.auto_focus_hearthstone is True
+    assert bg_vm.PointerBackend(mock=True).auto_focus_hearthstone is False
+
+    # Click while Battle.net covers Hearthstone -> focus runs BEFORE any pointer post
+    frontmost["name"] = "Battle.net"
+    res1 = prod_backend.click(960.0, 450.0, step_delay_ms=0.0)
+    assert res1["ok"] is True
+    assert len(run_calls) == 1
+    assert run_calls[0] == ["open", "-a", str(vm_app)]
+    assert timeline[0] == f"focus:{vm_app}"
+    assert "post:down" in timeline
+
+    # Rapid drag 1s later (< 3s throttle) -> does NOT spam `open -a`
+    fake_clock["t"] = 101.0
+    frontmost["name"] = "Google Chrome"
+    res2 = prod_backend.drag(400.0, 300.0, 600.0, 500.0, step_delay_ms=0.0)
+    assert res2["ok"] is True
+    assert len(run_calls) == 1
+
+    # Drag after 3s throttle window elapses -> focuses Hearthstone again
+    fake_clock["t"] = 104.5
+    res3 = prod_backend.drag(400.0, 300.0, 600.0, 500.0, step_delay_ms=0.0)
+    assert res3["ok"] is True
+    assert len(run_calls) == 2
+
+    # When Hearthstone is frontmost -> no `open -a` spawned even past throttle window
+    fake_clock["t"] = 110.0
+    frontmost["name"] = "Hearthstone"
+    res4 = prod_backend.click(960.0, 450.0, step_delay_ms=0.0)
+    assert res4["ok"] is True
+    assert len(run_calls) == 2
+
+    # Non-fatal when `open -a` raises OSError
+    def _failing_run(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("open binary unavailable")
+
+    monkeypatch.setattr(bg_vm.subprocess, "run", _failing_run)
+    fake_clock["t"] = 120.0
+    frontmost["name"] = "Battle.net"
+    res5 = prod_backend.click(960.0, 450.0, step_delay_ms=0.0)
+    assert res5["ok"] is True
