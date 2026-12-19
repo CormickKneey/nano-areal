@@ -2751,3 +2751,571 @@ def test_multimodal_messages_duplex_hud_and_drgrpo_runner(tmp_path: Path):
         mm_srv.server_close()
         mm_thread.join(timeout=5)
 
+
+# ---------------------------------------------------------------------------
+# 11. Live Power.log from_end, Duplex Visual UI Lobby/GameOver & Native Bridge
+# ---------------------------------------------------------------------------
+
+
+def test_native_pointer_bridge_client_and_backend(monkeypatch: pytest.MonkeyPatch):
+    import socket
+    import tempfile
+
+    import scripts.bg_vm_executor as bg_vm
+
+    # Keep AF_UNIX path well below macOS's 104-byte sun_path limit.
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="bg-bridge-") as sock_dir:
+        sock_path = Path(sock_dir) / "native.sock"
+        recorded_requests: list[dict[str, Any]] = []
+        close_after_first = {"armed": False}
+        stop_server = threading.Event()
+
+        srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv_sock.bind(str(sock_path))
+        srv_sock.listen(8)
+        srv_sock.settimeout(0.1)
+
+        def _handle_conn(conn: socket.socket) -> None:
+            try:
+                rfile = conn.makefile("rb")
+                while not stop_server.is_set():
+                    line = rfile.readline()
+                    if not line:
+                        break
+                    req = json.loads(line.decode("utf-8"))
+                    recorded_requests.append(req)
+                    op = req.get("op")
+                    if op == "health":
+                        resp: dict[str, Any] = {
+                            "ok": True,
+                            "accessibility_trusted": True,
+                            "screen_recording_ready": True,
+                        }
+                    elif op == "post":
+                        resp = {"ok": True}
+                    else:
+                        resp = {"ok": False, "error": "unknown op"}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    if close_after_first["armed"]:
+                        close_after_first["armed"] = False
+                        break
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        def _accept_loop() -> None:
+            while not stop_server.is_set():
+                try:
+                    conn, _ = srv_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(
+                    target=_handle_conn, args=(conn,), daemon=True
+                ).start()
+
+        accept_thread = threading.Thread(target=_accept_loop, daemon=True)
+        accept_thread.start()
+
+        try:
+            # 1. Unset / missing socket env returns None
+            monkeypatch.delenv("BG_NATIVE_POINTER_SOCK", raising=False)
+            assert bg_vm.NativePointerBridgeClient.from_env() is None
+            monkeypatch.setenv(
+                "BG_NATIVE_POINTER_SOCK", str(Path(sock_dir) / "nope.sock")
+            )
+            assert bg_vm.NativePointerBridgeClient.from_env() is None
+
+            # 2. Point env to live mock AF_UNIX bridge & verify reconnect resilience
+            monkeypatch.setenv("BG_NATIVE_POINTER_SOCK", str(sock_path))
+            client = bg_vm.NativePointerBridgeClient.from_env()
+            assert client is not None
+            close_after_first["armed"] = True
+            h1 = client.health()
+            assert h1 == {
+                "ok": True,
+                "accessibility_trusted": True,
+                "screen_recording_ready": True,
+            }
+            # Server closed after first reply; second call must reconnect cleanly
+            h2 = client.health()
+            assert h2["ok"] is True
+            client.close()
+
+            # 3. PointerBackend uses native-cocoa-bridge even if local AX check is False
+            monkeypatch.setattr(bg_vm, "check_accessibility_trusted", lambda: False)
+            monkeypatch.setattr(bg_vm, "check_screen_recording_ready", lambda: False)
+            backend = bg_vm.PointerBackend(mock=False)
+            backend._quartz = None  # Force pure native-cocoa-bridge path
+            try:
+                assert backend.backend_name == "native-cocoa-bridge"
+                health = backend.health_info()
+                assert health["ok"] is True
+                assert health["backend"] == "native-cocoa-bridge"
+                assert health["accessibility_trusted"] is True
+                assert health["screen_recording_ready"] is True
+
+                # Click over native bridge: moves + down + up
+                recorded_requests.clear()
+                click_res = backend.click(412.5, 518.0, label="Play", step_delay_ms=0.0)
+                assert click_res["ok"] is True
+                assert click_res["interrupted"] is False
+                assert click_res["backend"] == "native-cocoa-bridge"
+                post_events = [r for r in recorded_requests if r.get("op") == "post"]
+                assert any(r["event"] == "move" for r in post_events)
+                downs = [r for r in post_events if r["event"] == "down"]
+                ups = [r for r in post_events if r["event"] == "up"]
+                assert len(downs) == 1
+                assert (downs[0]["x"], downs[0]["y"]) == (412.5, 518.0)
+                assert len(ups) == 1
+                assert (ups[0]["x"], ups[0]["y"]) == (412.5, 518.0)
+
+                # Drag over native bridge: moves + down + drags + up
+                recorded_requests.clear()
+                drag_res = backend.drag(
+                    300.0, 260.0, 640.0, 620.0, duration_ms=10, step_delay_ms=0.0
+                )
+                assert drag_res["ok"] is True
+                assert drag_res["interrupted"] is False
+                assert drag_res["backend"] == "native-cocoa-bridge"
+                drag_posts = [r for r in recorded_requests if r.get("op") == "post"]
+                assert drag_posts[0]["event"] == "move"
+                assert any(
+                    r["event"] == "down" and r["x"] == 300.0 and r["y"] == 260.0
+                    for r in drag_posts
+                )
+                assert any(r["event"] == "drag" for r in drag_posts)
+                assert drag_posts[-1]["event"] == "up"
+                assert drag_posts[-1]["x"] == 640.0 and drag_posts[-1]["y"] == 620.0
+
+                # Interrupt mid-drag must abort and still send mouse-up over bridge
+                recorded_requests.clear()
+                drag_box: dict[str, Any] = {}
+
+                def _slow_drag() -> None:
+                    drag_box["result"] = backend.drag(
+                        310.0, 270.0, 700.0, 650.0, duration_ms=500, step_delay_ms=25.0
+                    )
+
+                drag_thread = threading.Thread(target=_slow_drag)
+                drag_thread.start()
+                # Wait until mouse down has been posted (drag in progress)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if any(
+                        r.get("op") == "post" and r.get("event") == "down"
+                        for r in list(recorded_requests)
+                    ):
+                        break
+                    time.sleep(0.01)
+                intr = backend.interrupt()
+                drag_thread.join(timeout=3.0)
+                assert intr["ok"] is True
+                assert intr["was_active"] is True
+                assert drag_box["result"]["interrupted"] is True
+                intr_posts = [r for r in recorded_requests if r.get("op") == "post"]
+                assert any(r["event"] == "down" for r in intr_posts)
+                assert intr_posts[-1]["event"] == "up"
+            finally:
+                backend.close()
+
+            # 4. Fallback to direct Quartz when BG_NATIVE_POINTER_SOCK is unset
+            monkeypatch.delenv("BG_NATIVE_POINTER_SOCK", raising=False)
+            mock_q = _MockQuartz(windows=[])
+            q_backend = bg_vm.PointerBackend(mock=True)
+            q_backend.mock = False
+            q_backend._quartz = mock_q
+            assert q_backend.backend_name == "quartz"
+            q_res = q_backend.click(200.0, 300.0, step_delay_ms=0.0)
+            assert q_res["ok"] is True
+            assert q_res["backend"] == "quartz"
+            assert any(
+                ev_type == mock_q.kCGEventLeftMouseDown and pt == (200.0, 300.0)
+                for ev_type, pt in mock_q.posted_events
+            )
+            assert any(
+                ev_type == mock_q.kCGEventLeftMouseUp and pt == (200.0, 300.0)
+                for ev_type, pt in mock_q.posted_events
+            )
+        finally:
+            stop_server.set()
+            srv_sock.close()
+            accept_thread.join(timeout=2.0)
+
+
+def test_live_power_log_from_end_and_duplex_visual_ui_grounding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from scripts.run_bg_online_rl import build_power_log_tailer, should_tail_from_end
+
+    # 1. Verify run_bg_online_rl PowerLogTailer from_end policy & --from-beginning flag
+    assert should_tail_from_end("vm") is True
+    assert should_tail_from_end("local") is True
+    assert should_tail_from_end("vm", from_beginning=True) is False
+    assert should_tail_from_end("local", from_beginning=True) is False
+    assert should_tail_from_end("dry-run") is False
+    assert should_tail_from_end("dry-run", from_beginning=False) is False
+
+    log_dir = tmp_path / "hs_logs" / "Hearthstone_2026_12_19_08_00_00"
+    log_dir.mkdir(parents=True)
+    power_log = log_dir / "Power.log"
+    # Pre-populate with an old completed match (simulating earlier tutorial/game)
+    power_log.write_text(
+        REALISTIC_POWER_LOG + REALISTIC_POWER_LOG_PHASE2, encoding="utf-8"
+    )
+
+    vm_tailer = build_power_log_tailer("vm", power_log)
+    assert vm_tailer is not None and vm_tailer.from_end is True
+    assert vm_tailer.poll_once() == []
+    assert vm_tailer.state.phase == "lobby"
+
+    local_tailer = build_power_log_tailer("local", power_log)
+    assert local_tailer is not None and local_tailer.from_end is True
+
+    replay_live_tailer = build_power_log_tailer("vm", power_log, from_beginning=True)
+    assert replay_live_tailer is not None and replay_live_tailer.from_end is False
+    assert any(ev.kind == "game_over" for ev in replay_live_tailer.poll_once())
+
+    dry_tailer = build_power_log_tailer("dry-run", power_log)
+    assert dry_tailer is not None and dry_tailer.from_end is False
+    assert build_power_log_tailer("dry-run", None) is None
+
+    # Verify CLI --from-beginning + run_online_rl instantiation
+    parser = build_arg_parser()
+    assert parser.parse_args(["--mode", "vm"]).from_beginning is False
+    assert (
+        parser.parse_args(["--mode", "vm", "--from-beginning"]).from_beginning is True
+    )
+
+    captured_tailer_kwargs: list[dict[str, Any]] = []
+    real_tailer_cls = PowerLogTailer
+
+    def _spy_tailer(path: Any = None, **kwargs: Any) -> PowerLogTailer:
+        captured_tailer_kwargs.append({"path": path, **kwargs})
+        return real_tailer_cls(path, **kwargs)
+
+    class _StopAfterInit(RuntimeError):
+        pass
+
+    async def _stop_on_status(self: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise _StopAfterInit()
+
+    monkeypatch.setattr("scripts.run_bg_online_rl.PowerLogTailer", _spy_tailer)
+    monkeypatch.setattr(
+        SupabaseTelemetryClient, "upsert_agent_status", _stop_on_status
+    )
+
+    for cli_args, expected_from_end in (
+        (
+            [
+                "--mode",
+                "vm",
+                "--power-log",
+                str(power_log),
+                "--max-cycles",
+                "1",
+                "--output",
+                str(tmp_path / "o1"),
+            ],
+            True,
+        ),
+        (
+            [
+                "--mode",
+                "local",
+                "--power-log",
+                str(power_log),
+                "--max-cycles",
+                "1",
+                "--output",
+                str(tmp_path / "o2"),
+            ],
+            True,
+        ),
+        (
+            [
+                "--mode",
+                "vm",
+                "--power-log",
+                str(power_log),
+                "--from-beginning",
+                "--max-cycles",
+                "1",
+                "--output",
+                str(tmp_path / "o3"),
+            ],
+            False,
+        ),
+        (
+            [
+                "--mode",
+                "dry-run",
+                "--power-log",
+                str(power_log),
+                "--max-cycles",
+                "1",
+                "--output",
+                str(tmp_path / "o4"),
+            ],
+            False,
+        ),
+    ):
+        captured_tailer_kwargs.clear()
+        parsed_args = parser.parse_args(cli_args)
+        with pytest.raises(_StopAfterInit):
+            asyncio.run(run_online_rl(parsed_args))
+        assert len(captured_tailer_kwargs) == 1
+        assert captured_tailer_kwargs[0]["from_end"] is expected_from_end
+
+    monkeypatch.undo()
+
+    # 2. Verify live --duplex BattlegroundsAgent enters Visual UI Grounding in
+    #    both "lobby" (from_end=True) and stale "game_over" (between matches)
+    ui_prompts_seen: list[str] = []
+
+    class _DuplexLiveMockHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            user_content = body["messages"][-1]["content"]
+            if isinstance(user_content, list):
+                user_text = "\n".join(
+                    b["text"] for b in user_content if b.get("type") == "text"
+                )
+            else:
+                user_text = str(user_content)
+
+            if "Current UI phase:" in user_text:
+                ui_prompts_seen.append(user_text)
+                content = (
+                    "<think>Click Battlegrounds / 酒馆战棋 to start match.</think>\n"
+                    "<ui_action>CLICK 0.50 0.68</ui_action>"
+                )
+            else:
+                chosen_id = 0
+                for line in user_text.splitlines():
+                    if line.startswith("[") and "] END_TURN" in line:
+                        chosen_id = int(line.split("]")[0][1:])
+                        break
+                content = f"<think>End turn.</think>\n<action>{chosen_id}</action>"
+
+            payload = {
+                "id": f"chatcmpl-live-{uuid.uuid4().hex[:8]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.get("model", "default"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                        "logprobs": {"content": []},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 50,
+                    "completion_tokens": 12,
+                    "total_tokens": 62,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), _DuplexLiveMockHandler)
+    mock_port = mock_srv.server_address[1]
+    mock_thread = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+    mock_thread.start()
+
+    status_updates: list[dict[str, Any]] = []
+
+    def _status_transport(request: httpx.Request) -> httpx.Response:
+        table = request.url.path.rsplit("/", 1)[-1]
+        if table == "bg_agent_status":
+            status_updates.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(201)
+
+    class _LobbyAndMatchExecutor(DryRunExecutor):
+        def __init__(self, log_file: Path):
+            super().__init__()
+            self.log_file = log_file
+            self.ui_clicks = 0
+            self.match_actions = 0
+            self._in_match_action = False
+
+        async def click(self, x: float, y: float) -> Any:
+            res = await super().click(x, y)
+            if not self._in_match_action:
+                self.ui_clicks += 1
+                # UI click in lobby or post-game launches a new Battlegrounds match!
+                with self.log_file.open("a", encoding="utf-8") as fh:
+                    fh.write("\n" + REALISTIC_POWER_LOG)
+            return res
+
+        async def execute_action(self, action: Any, state: Any) -> Any:
+            self._in_match_action = True
+            try:
+                res = await super().execute_action(action, state)
+            finally:
+                self._in_match_action = False
+            self.match_actions += 1
+            # Finish the match after its first recruiting decision
+            with self.log_file.open("a", encoding="utf-8") as fh:
+                fh.write("\n" + REALISTIC_POWER_LOG_PHASE2)
+            return res
+
+    async def _run_two_live_matches() -> None:
+        mock_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(_status_transport)
+        )
+        tel = SupabaseTelemetryClient(
+            tmp_path / "live_duplex.sqlite3",
+            supabase_url="https://example.supabase.co",
+            service_role_key="test-key",
+            http_client=mock_http,
+        )
+        live_tailer = PowerLogTailer(power_log, poll_interval_s=0.01, from_end=True)
+        exec_live = _LobbyAndMatchExecutor(power_log)
+        agent = BattlegroundsAgent(
+            executor=exec_live,
+            tailer=live_tailer,
+            telemetry=tel,
+            duplex_enabled=True,
+            visual_ui_grounding=True,
+            capture_hz=20.0,
+            action_settle_s=0.02,
+        )
+        try:
+            # Match 1: starts in "lobby" (old log skipped by from_end=True)
+            await agent.run(
+                {"mode": "vm"},
+                base_url=f"http://127.0.0.1:{mock_port}/v1",
+                api_key="test-key",
+            )
+            assert exec_live.ui_clicks == 1
+            assert exec_live.match_actions == 1
+            assert live_tailer.state.phase == "game_over"
+
+            # Match 2: starts with stale tailer.state.phase == "game_over"; must
+            # enter Visual UI Grounding to click back into a new match!
+            await agent.run(
+                {"mode": "vm"},
+                base_url=f"http://127.0.0.1:{mock_port}/v1",
+                api_key="test-key",
+            )
+            assert exec_live.ui_clicks == 2
+            assert exec_live.match_actions == 2
+        finally:
+            await tel.aclose()
+            await mock_http.aclose()
+
+    try:
+        asyncio.run(_run_two_live_matches())
+    finally:
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        mock_thread.join(timeout=5)
+
+    assert any("Current UI phase: lobby." in p for p in ui_prompts_seen)
+    assert any("Current UI phase: game_over." in p for p in ui_prompts_seen)
+    visual_statuses = [
+        s
+        for s in status_updates
+        if isinstance(s.get("current_board"), dict)
+        and isinstance(s["current_board"].get("duplex"), dict)
+        and s["current_board"]["duplex"].get("visual_mode") == "visual"
+    ]
+    assert len(visual_statuses) >= 2
+    for st in visual_statuses:
+        assert st["phase"] == "matching"
+        _assert_valid_duplex_overlay(st["current_board"]["duplex"])
+
+
+def test_bg_executor_app_native_bridge_zero_warnings_and_codesign(tmp_path: Path):
+    import shutil
+    import subprocess
+    import sys
+
+    from scripts.build_bg_executor_app import (
+        _render_objc_cocoa_host,
+        build_bg_executor_app,
+    )
+
+    objc_src = _render_objc_cocoa_host(
+        python_path="/usr/bin/python3",
+        script_path="/tmp/bg_vm_executor.py",
+        repo_root="/tmp/repo",
+        default_host="127.0.0.1",
+        default_port=8765,
+        log_path=str(tmp_path / "bg.log"),
+    )
+    for token in (
+        "AF_UNIX",
+        "BG_NATIVE_POINTER_SOCK",
+        "/tmp/bg-executor-native-%d.sock",
+        "0600",
+        "unlink(",
+        "CGEventCreateMouseEvent",
+        "CGEventPost",
+        "CFRelease",
+        "AXIsProcessTrusted",
+        "CGPreflightScreenCaptureAccess",
+        "stopNativeBridgeServer",
+    ):
+        assert token in objc_src, f"Missing expected ObjC bridge symbol: {token}"
+
+    clang = shutil.which("clang")
+    if clang and sys.platform == "darwin":
+        src_file = tmp_path / "bg_executor_host.m"
+        out_bin = tmp_path / "BGExecutor"
+        src_file.write_text(objc_src, encoding="utf-8")
+        proc = subprocess.run(
+            [
+                clang,
+                "-O2",
+                "-fobjc-arc",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-framework",
+                "Cocoa",
+                "-framework",
+                "ApplicationServices",
+                "-framework",
+                "CoreGraphics",
+                str(src_file),
+                "-o",
+                str(out_bin),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"clang failed:\n{proc.stderr}"
+        assert proc.stderr.strip() == "", f"Unexpected clang warnings:\n{proc.stderr}"
+
+        app_out = tmp_path / "BGExecutorNative.app"
+        built = build_bg_executor_app(app_out, codesign=True)
+        assert built["ok"] is True
+        assert built["cocoa_host"] is True
+        assert built["is_macho"] is True
+        if shutil.which("codesign"):
+            assert built["signed"] is True
+            verify = subprocess.run(
+                ["codesign", "--verify", "--deep", "--strict", str(app_out)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert verify.returncode == 0, verify.stderr
+
+

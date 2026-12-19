@@ -26,6 +26,7 @@ import math
 import os
 import random
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -110,13 +111,106 @@ def _cgimage_to_pil(quartz: Any, cg_image: Any) -> Any | None:
     return img.convert("RGB")
 
 
+class NativePointerBridgeClient:
+    """Thread-safe newline-delimited JSON client for BGExecutor.app's AF_UNIX bridge."""
+
+    def __init__(self, socket_path: str | Path, *, timeout_s: float = 2.0):
+        self.socket_path = str(socket_path)
+        self.timeout_s = max(0.1, float(timeout_s))
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._rfile: Any = None
+
+    @classmethod
+    def from_env(cls, *, timeout_s: float = 2.0) -> NativePointerBridgeClient | None:
+        raw = os.environ.get("BG_NATIVE_POINTER_SOCK", "").strip()
+        if not raw:
+            return None
+        path = Path(raw)
+        if not path.exists():
+            return None
+        return cls(path, timeout_s=timeout_s)
+
+    def _close_locked(self) -> None:
+        if self._rfile is not None:
+            try:
+                self._rfile.close()
+            except OSError:
+                pass
+            self._rfile = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def _ensure_connected_locked(self) -> None:
+        if self._sock is not None and self._rfile is not None:
+            return
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout_s)
+        sock.connect(self.socket_path)
+        self._sock = sock
+        self._rfile = sock.makefile("rb")
+
+    def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        with self._lock:
+            last_exc: Exception | None = None
+            for attempt in range(2):
+                try:
+                    self._ensure_connected_locked()
+                    assert self._sock is not None and self._rfile is not None
+                    self._sock.sendall(raw)
+                    line = self._rfile.readline()
+                    if not line:
+                        raise ConnectionError(
+                            "Native pointer bridge closed connection "
+                            f"({self.socket_path})"
+                        )
+                    resp = json.loads(line.decode("utf-8"))
+                    if not isinstance(resp, dict):
+                        raise ValueError(
+                            "Native pointer bridge returned non-object JSON"
+                        )
+                    return resp
+                except (OSError, ConnectionError, ValueError) as exc:
+                    last_exc = exc
+                    self._close_locked()
+                    if attempt == 1:
+                        break
+            raise RuntimeError(
+                f"Native pointer bridge request failed: {last_exc}"
+            ) from last_exc
+
+    def health(self) -> dict[str, Any]:
+        return self.request({"op": "health"})
+
+    def post(self, event: str, x: float, y: float) -> dict[str, Any]:
+        return self.request(
+            {"op": "post", "event": str(event), "x": float(x), "y": float(y)}
+        )
+
+
 class PointerBackend:
     """Interruptible click/drag + Hearthstone window frame capture backend."""
 
-    def __init__(self, *, mock: bool = False, mock_step_delay_s: float = 0.0):
+    def __init__(
+        self,
+        *,
+        mock: bool = False,
+        mock_step_delay_s: float = 0.0,
+        native_bridge: NativePointerBridgeClient | None = None,
+    ):
         self.mock = mock
         self.mock_step_delay_s = max(0.0, float(mock_step_delay_s))
         self._quartz: Any = None
+        self._native_bridge: NativePointerBridgeClient | None = None
         self.recorded_events: list[dict[str, Any]] = []
         self._last_xy = (640.0, 360.0)
         self._frame_seq = 0
@@ -125,16 +219,33 @@ class PointerBackend:
         self._active_action_id: str | None = None
         self._geometry = BoardGeometry()
         if not mock:
+            self._native_bridge = (
+                native_bridge
+                if native_bridge is not None
+                else NativePointerBridgeClient.from_env()
+            )
             try:
                 import Quartz  # type: ignore
 
                 self._quartz = Quartz
             except ImportError:
+                self._quartz = None
+            if self._native_bridge is None and self._quartz is None:
                 self.mock = True
 
     @property
     def backend_name(self) -> str:
-        return "mock" if self.mock or self._quartz is None else "quartz"
+        if self.mock:
+            return "mock"
+        if self._native_bridge is not None:
+            return "native-cocoa-bridge"
+        if self._quartz is not None:
+            return "quartz"
+        return "mock"
+
+    def close(self) -> None:
+        if self._native_bridge is not None:
+            self._native_bridge.close()
 
     @property
     def active_action_id(self) -> str | None:
@@ -179,6 +290,8 @@ class PointerBackend:
                 "titlebar_height": 0.0,
                 "on_screen": True,
             }
+        if self._quartz is None:
+            return None
         info = detect_hearthstone_window_info(self._quartz)
         if info is not None:
             self._geometry = info["geometry"]
@@ -208,6 +321,18 @@ class PointerBackend:
         if self.backend_name == "mock":
             accessibility_trusted: bool | None = True
             screen_recording_ready: bool | None = True
+        elif self._native_bridge is not None:
+            try:
+                bridge_health = self._native_bridge.health()
+                accessibility_trusted = bool(
+                    bridge_health.get("accessibility_trusted", False)
+                )
+                screen_recording_ready = bool(
+                    bridge_health.get("screen_recording_ready", False)
+                )
+            except Exception:
+                accessibility_trusted = check_accessibility_trusted()
+                screen_recording_ready = check_screen_recording_ready()
         else:
             accessibility_trusted = check_accessibility_trusted()
             screen_recording_ready = check_screen_recording_ready()
@@ -221,9 +346,50 @@ class PointerBackend:
             "active_action_id": self.active_action_id,
         }
 
+    def _resolve_event_name(self, event_type: Any) -> str:
+        if isinstance(event_type, str):
+            key = event_type.strip().lower()
+            if key in ("move", "down", "drag", "up"):
+                return key
+            raise ValueError(f"Unsupported pointer event name: {event_type!r}")
+        if self._quartz is not None:
+            mapping = {
+                self._quartz.kCGEventMouseMoved: "move",
+                self._quartz.kCGEventLeftMouseDown: "down",
+                self._quartz.kCGEventLeftMouseDragged: "drag",
+                self._quartz.kCGEventLeftMouseUp: "up",
+            }
+            if event_type in mapping:
+                return mapping[event_type]
+        raise ValueError(f"Unsupported pointer event type: {event_type!r}")
+
+    def _resolve_quartz_event_type(self, event_type: Any) -> Any:
+        if not isinstance(event_type, str):
+            return event_type
+        key = event_type.strip().lower()
+        mapping = {
+            "move": self._quartz.kCGEventMouseMoved,
+            "down": self._quartz.kCGEventLeftMouseDown,
+            "drag": self._quartz.kCGEventLeftMouseDragged,
+            "up": self._quartz.kCGEventLeftMouseUp,
+        }
+        if key not in mapping:
+            raise ValueError(f"Unsupported pointer event name: {event_type!r}")
+        return mapping[key]
+
     def _post(self, event_type: Any, x: float, y: float) -> None:
+        if self._native_bridge is not None:
+            event_name = self._resolve_event_name(event_type)
+            resp = self._native_bridge.post(event_name, float(x), float(y))
+            if not resp.get("ok", False):
+                err_msg = resp.get("error", resp)
+                raise RuntimeError(
+                    f"Native pointer bridge rejected {event_name}: {err_msg}"
+                )
+            return
+        cg_type = self._resolve_quartz_event_type(event_type)
         ev = self._quartz.CGEventCreateMouseEvent(
-            None, event_type, (float(x), float(y)), self._quartz.kCGMouseButtonLeft
+            None, cg_type, (float(x), float(y)), self._quartz.kCGMouseButtonLeft
         )
         self._quartz.CGEventPost(self._quartz.kCGHIDEventTap, ev)
 
@@ -251,7 +417,7 @@ class PointerBackend:
         self.recorded_events.append(event)
         try:
             pts = _bezier_points(self._last_xy[0], self._last_xy[1], x, y, steps=10)
-            if self.backend_name == "quartz":
+            if self.backend_name in ("quartz", "native-cocoa-bridge"):
                 delay = (
                     0.006
                     if step_delay_ms is None
@@ -261,15 +427,15 @@ class PointerBackend:
                     if self._cancel_event.is_set():
                         interrupted = True
                         break
-                    self._post(self._quartz.kCGEventMouseMoved, px, py)
+                    self._post("move", px, py)
                     if self._wait_step(delay):
                         interrupted = True
                         break
                 if not interrupted:
-                    self._post(self._quartz.kCGEventLeftMouseDown, x, y)
+                    self._post("down", x, y)
                     if self._wait_step(random.uniform(0.03, 0.06)):
                         interrupted = True
-                    self._post(self._quartz.kCGEventLeftMouseUp, x, y)
+                    self._post("up", x, y)
                     if not interrupted:
                         self._wait_step(random.uniform(0.08, 0.18))
                         if self._cancel_event.is_set():
@@ -343,7 +509,7 @@ class PointerBackend:
                 self._last_xy[0], self._last_xy[1], x1, y1, steps=8
             )
             drag_pts = _bezier_points(x1, y1, x2, y2, steps=steps)
-            if self.backend_name == "quartz":
+            if self.backend_name in ("quartz", "native-cocoa-bridge"):
                 move_sleep = (
                     0.005
                     if step_delay_ms is None
@@ -353,13 +519,13 @@ class PointerBackend:
                     if self._cancel_event.is_set():
                         interrupted = True
                         break
-                    self._post(self._quartz.kCGEventMouseMoved, px, py)
+                    self._post("move", px, py)
                     current_xy = (px, py)
                     if self._wait_step(move_sleep):
                         interrupted = True
                         break
                 if not interrupted:
-                    self._post(self._quartz.kCGEventLeftMouseDown, x1, y1)
+                    self._post("down", x1, y1)
                     mouse_down = True
                     current_xy = (float(x1), float(y1))
                     if self._wait_step(0.03):
@@ -374,14 +540,14 @@ class PointerBackend:
                         if self._cancel_event.is_set():
                             interrupted = True
                             break
-                        self._post(self._quartz.kCGEventLeftMouseDragged, px, py)
+                        self._post("drag", px, py)
                         current_xy = (px, py)
                         if self._wait_step(step_sleep):
                             interrupted = True
                             break
                 if mouse_down:
                     up_x, up_y = current_xy if interrupted else (float(x2), float(y2))
-                    self._post(self._quartz.kCGEventLeftMouseUp, up_x, up_y)
+                    self._post("up", up_x, up_y)
                     mouse_down = False
                 if not interrupted:
                     self._wait_step(random.uniform(0.08, 0.18))
@@ -421,13 +587,9 @@ class PointerBackend:
                 "normalized_overlay": overlay,
             }
         finally:
-            if mouse_down and self.backend_name == "quartz":
+            if mouse_down and self.backend_name in ("quartz", "native-cocoa-bridge"):
                 try:
-                    self._post(
-                        self._quartz.kCGEventLeftMouseUp,
-                        current_xy[0],
-                        current_xy[1],
-                    )
+                    self._post("up", current_xy[0], current_xy[1])
                 except Exception:
                     pass
             self._end_action(action_id)
@@ -802,6 +964,7 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        server.backend.close()
         server.server_close()
     return 0
 

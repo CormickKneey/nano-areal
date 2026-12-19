@@ -360,6 +360,33 @@ def _stop_mlx_server(
     _wait_port_closed("127.0.0.1", port, timeout_s=15.0)
 
 
+def should_tail_from_end(mode: str, *, from_beginning: bool = False) -> bool:
+    """Return True for live modes (`vm`/`local`) unless `--from-beginning` is set."""
+    if mode in ("vm", "local"):
+        return not bool(from_beginning)
+    return False
+
+
+def build_power_log_tailer(
+    mode: str,
+    power_log: Path | str | None = None,
+    *,
+    from_beginning: bool = False,
+) -> PowerLogTailer | None:
+    """Instantiate a PowerLogTailer with live-safe `from_end` semantics.
+
+    Live modes (`vm`, `local`) default to `from_end=True` so historical matches
+    in an existing Power.log are skipped unless `--from-beginning` is requested.
+    `dry-run` replay fixtures always use `from_end=False`.
+    """
+    from_end = should_tail_from_end(mode, from_beginning=from_beginning)
+    if mode in ("vm", "local"):
+        return PowerLogTailer(power_log, from_end=from_end)
+    if power_log is not None:
+        return PowerLogTailer(power_log, from_end=False)
+    return None
+
+
 async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
     """Execute the sequential online RL loop until max_cycles or SIGINT/SIGTERM."""
     root = Path(__file__).resolve().parents[1]
@@ -393,7 +420,11 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
         vm_token=args.vm_token,
         idle_guard_seconds=args.idle_guard_seconds,
     )
-    tailer = PowerLogTailer(args.power_log) if args.mode != "dry-run" else None
+    tailer = build_power_log_tailer(
+        args.mode,
+        args.power_log,
+        from_beginning=bool(getattr(args, "from_beginning", False)),
+    )
 
     duplex_enabled = bool(getattr(args, "duplex", False))
     multimodal_train = bool(getattr(args, "multimodal_train", False))
@@ -728,6 +759,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--vm-token", default=None)
     parser.add_argument("--idle-guard-seconds", type=float, default=0.0)
     parser.add_argument("--power-log", type=Path, default=None)
+    parser.add_argument(
+        "--from-beginning",
+        action="store_true",
+        default=False,
+        help="Replay an existing Power.log from the start even in live vm/local modes",
+    )
     parser.add_argument(
         "--infer-model",
         type=Path,
