@@ -1286,6 +1286,7 @@ class PowerLogTailer:
         parser: PowerLogParser | None = None,
         poll_interval_s: float = 0.2,
         from_end: bool = False,
+        resume_active_game: bool = True,
     ):
         self.watch_path: Path | None = (
             Path(watch_path).expanduser() if watch_path is not None else None
@@ -1293,6 +1294,7 @@ class PowerLogTailer:
         self.parser = parser or PowerLogParser()
         self.poll_interval_s = poll_interval_s
         self.from_end = from_end
+        self.resume_active_game = bool(resume_active_game)
         self._active_file: Path | None = None
         self._active_inode: int | None = None
         self._offset: int = 0
@@ -1306,6 +1308,53 @@ class PowerLogTailer:
         if self.watch_path is None:
             return discover_default_power_log()
         return discover_latest_power_log(self.watch_path)
+
+    @staticmethod
+    def _find_active_game_offset(log_file: Path, file_size: int) -> int:
+        """Return byte offset of an active in-progress `CREATE_GAME`, or EOF."""
+        last_create_offset: int | None = None
+        saw_complete = False
+        try:
+            with log_file.open("rb") as fh:
+                while True:
+                    line_start = fh.tell()
+                    raw_bytes = fh.readline()
+                    if not raw_bytes:
+                        break
+                    line = raw_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if not line.strip():
+                        continue
+                    m = _POWER_PREFIX_RE.match(line)
+                    if m:
+                        if m.group("source").startswith("PowerTaskList"):
+                            continue
+                        stripped = m.group("body").strip()
+                    else:
+                        stripped = line.strip()
+                    if stripped == "CREATE_GAME":
+                        last_create_offset = line_start
+                        saw_complete = False
+                    elif (
+                        last_create_offset is not None
+                        and "tag=STATE value=COMPLETE" in stripped
+                    ):
+                        saw_complete = True
+
+                if last_create_offset is None or saw_complete:
+                    return file_size
+
+                # Probe the candidate active game to verify it has not already
+                # ended via PLAYSTATE=WON/LOST/TIED without a STATE=COMPLETE line.
+                fh.seek(last_create_offset)
+                tail_text = fh.read().decode("utf-8", errors="replace")
+        except OSError:
+            return file_size
+
+        probe = PowerLogParser()
+        probe.feed_lines(tail_text.splitlines())
+        if probe.state.phase == "game_over":
+            return file_size
+        return last_create_offset
 
     def _switch_file_if_needed(self) -> Path | None:
         latest = self._discover_log()
@@ -1325,7 +1374,13 @@ class PowerLogTailer:
             self._active_file = latest
             self._active_inode = inode
             self._partial = ""
-            self._offset = st.st_size if (first_attach and self.from_end) else 0
+            if first_attach and self.from_end:
+                if self.resume_active_game:
+                    self._offset = self._find_active_game_offset(latest, st.st_size)
+                else:
+                    self._offset = st.st_size
+            else:
+                self._offset = 0
         return self._active_file
 
     def poll_once(self) -> list[LogEvent]:

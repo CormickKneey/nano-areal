@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import random
 import time
@@ -51,9 +52,26 @@ from nano_areal.battlegrounds.state_prompt import (
 )
 from nano_areal.battlegrounds.telemetry import SupabaseTelemetryClient
 
+logger = logging.getLogger(__name__)
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _recruiting_state_key(state: BattlegroundsState) -> tuple[Any, ...]:
+    """Compact fingerprint to detect when an active recruiting turn is modal-blocked."""
+    return (
+        state.game_id,
+        state.turn,
+        state.phase,
+        state.gold,
+        state.tavern_tier,
+        tuple(m.entity_id for m in state.board),
+        tuple(c.entity_id for c in state.hand),
+        tuple(s.entity_id for s in state.shop),
+        tuple(d.entity_id for d in state.discover_options),
+    )
 
 
 def infer_archetype_tag(state: BattlegroundsState) -> str:
@@ -808,6 +826,15 @@ class BattlegroundsAgent(AgentBase):
             await controller.start()
             started_controller = True
         last_ui_frame_seq = 0
+        consecutive_errors = 0
+        last_recruit_state_key: tuple[Any, ...] | None = None
+        stalled_recruit_steps = 0
+
+        def _error_backoff_s(err_count: int) -> float:
+            if self.action_settle_s < 0.25:
+                return min(0.2, max(self.action_settle_s * 2.0, 0.03) * err_count)
+            base = max(self.action_settle_s, 1.0)
+            return min(5.0, base * (2 ** min(err_count - 1, 3)))
 
         try:
             while step_idx < self.max_total_steps:
@@ -867,6 +894,87 @@ class BattlegroundsAgent(AgentBase):
                     if state.turn != last_turn:
                         last_turn = state.turn
                         steps_in_turn = 0
+                        last_recruit_state_key = None
+                        stalled_recruit_steps = 0
+
+                    # If repeated in-match actions produced zero Power.log change,
+                    # a tutorial modal (好！/OK) or popup may be blocking the board.
+                    state_key = _recruiting_state_key(state)
+                    if (
+                        controller is not None
+                        and self.visual_ui_grounding
+                        and state.phase == "recruiting"
+                        and last_recruit_state_key is not None
+                        and state_key == last_recruit_state_key
+                        and stalled_recruit_steps >= 2
+                    ):
+                        stalled_recruit_steps = 0
+                        tutorial_hint = (
+                            "An active Battlegrounds match/tutorial appears blocked "
+                            "by a modal dialog. If a tutorial dialog with 好！/OK/继续 "
+                            "or popup is visible, classify TUTORIAL_POPUP or POPUP to "
+                            "dismiss it; otherwise output IN_MATCH and WAIT."
+                        )
+                        try:
+                            ui_res = await controller.step_visual_ui_grounding(
+                                client,
+                                self.model_name,
+                                max_tokens=min(self.max_output_tokens, 120),
+                                phase=state.phase,
+                                context_hint=tutorial_hint,
+                                allow_screens=("TUTORIAL_POPUP", "POPUP"),
+                            )
+                        except Exception as exc:
+                            consecutive_errors += 1
+                            err_note = f"[Visual UI error] {type(exc).__name__}: {exc}"
+                            logger.warning(
+                                "In-match tutorial popup check failed: %s", err_note
+                            )
+                            self._last_think = err_note[:240]
+                            controller.last_think = self._last_think
+                            await asyncio.sleep(_error_backoff_s(consecutive_errors))
+                            continue
+
+                        if ui_res.get("ok"):
+                            consecutive_errors = 0
+                            ui_think = str(
+                                ui_res.get("think_text") or controller.last_think or ""
+                            )
+                            if ui_think:
+                                self._last_think = ui_think
+                            if self.telemetry is not None:
+                                current_board = self._attach_duplex_snapshot(
+                                    state.snapshot(),
+                                    controller=controller,
+                                    visual_mode="visual",
+                                    overlay=ui_res.get("overlay"),
+                                    last_think=ui_think,
+                                )
+                                await self.telemetry.upsert_agent_status(
+                                    phase=state.phase,
+                                    is_live=True,
+                                    stream_youtube_id=self.stream_youtube_id,
+                                    policy_version=self.policy_version,
+                                    training_step=self.training_step,
+                                    uptime_seconds=time.monotonic()
+                                    - self._start_monotonic,
+                                    executor_mode=self.executor.mode,
+                                    current_match_id=match_id,
+                                    current_board=current_board,
+                                )
+                            parsed_ui = ui_res.get("parsed")
+                            if (
+                                parsed_ui is not None
+                                and parsed_ui.valid
+                                and parsed_ui.kind in ("click", "drag")
+                            ):
+                                await asyncio.sleep(self.action_settle_s)
+                                continue
+                        else:
+                            consecutive_errors += 1
+                            await asyncio.sleep(_error_backoff_s(consecutive_errors))
+                            continue
+
                     if steps_in_turn < self.max_steps_per_turn:
                         legal = generate_legal_actions(state)
                         if legal:
@@ -877,9 +985,42 @@ class BattlegroundsAgent(AgentBase):
                                     state=state,
                                 )
                                 registered_match_ids.add(match_id)
-                            outcome, chosen, record = await self._decide_and_act(
-                                client, state, match_id, step_idx, active_rule_texts
-                            )
+                            try:
+                                outcome, chosen, record = await self._decide_and_act(
+                                    client,
+                                    state,
+                                    match_id,
+                                    step_idx,
+                                    active_rule_texts,
+                                )
+                            except Exception as exc:
+                                consecutive_errors += 1
+                                err_note = (
+                                    f"[Inference error] {type(exc).__name__}: {exc}"
+                                )
+                                logger.warning(
+                                    "Live in-match inference/action step failed "
+                                    "(turn=%d, step=%d, errs=%d): %s",
+                                    state.turn,
+                                    step_idx,
+                                    consecutive_errors,
+                                    err_note,
+                                )
+                                self._last_think = err_note[:240]
+                                if controller is not None:
+                                    controller.last_think = self._last_think
+                                await asyncio.sleep(
+                                    _error_backoff_s(consecutive_errors)
+                                )
+                                continue
+
+                            consecutive_errors = 0
+                            if state_key == last_recruit_state_key:
+                                stalled_recruit_steps += 1
+                            else:
+                                last_recruit_state_key = state_key
+                                stalled_recruit_steps = 1
+
                             steps.append(outcome)
                             turn_records.append(record)
                             step_idx += 1
@@ -916,21 +1057,40 @@ class BattlegroundsAgent(AgentBase):
                     if latest is None:
                         latest = await controller.ensure_latest_frame()
                     if latest is not None and latest.seq > last_ui_frame_seq:
-                        last_ui_frame_seq = latest.seq
                         ui_hint = (
                             "Navigate Hearthstone menus (Battlegrounds / 酒馆战棋, "
-                            "Play / 开始, or dismiss post-game/popup dialogs) to start "
+                            "Bartender Bob intro / 出发！, Play / 开始, or dismiss "
+                            "tutorial 好！/post-game/popup dialogs) to enter and start "
                             "a Battlegrounds match."
                             if state.phase in ("lobby", "game_over")
-                            else "Select a Battlegrounds hero or dismiss popup dialogs."
+                            else (
+                                "Select a Battlegrounds hero or dismiss "
+                                "tutorial (好！)/popup dialogs."
+                            )
                         )
-                        ui_res = await controller.step_visual_ui_grounding(
-                            client,
-                            self.model_name,
-                            max_tokens=min(self.max_output_tokens, 120),
-                            phase=state.phase,
-                            context_hint=ui_hint,
-                        )
+                        try:
+                            ui_res = await controller.step_visual_ui_grounding(
+                                client,
+                                self.model_name,
+                                max_tokens=min(self.max_output_tokens, 120),
+                                phase=state.phase,
+                                context_hint=ui_hint,
+                            )
+                        except Exception as exc:
+                            consecutive_errors += 1
+                            err_note = f"[Visual UI error] {type(exc).__name__}: {exc}"
+                            logger.warning(
+                                "Visual UI grounding step crashed "
+                                "(phase=%s, errs=%d): %s",
+                                state.phase,
+                                consecutive_errors,
+                                err_note,
+                            )
+                            self._last_think = err_note[:240]
+                            controller.last_think = self._last_think
+                            await asyncio.sleep(_error_backoff_s(consecutive_errors))
+                            continue
+
                         ui_think = str(
                             ui_res.get("think_text") or controller.last_think or ""
                         )
@@ -958,6 +1118,20 @@ class BattlegroundsAgent(AgentBase):
                                 current_match_id=active_mid,
                                 current_board=current_board,
                             )
+                        if not ui_res.get("ok"):
+                            consecutive_errors += 1
+                            logger.warning(
+                                "Visual UI grounding returned error "
+                                "(phase=%s, errs=%d): %s",
+                                state.phase,
+                                consecutive_errors,
+                                ui_res.get("error"),
+                            )
+                            await asyncio.sleep(_error_backoff_s(consecutive_errors))
+                            continue
+
+                        consecutive_errors = 0
+                        last_ui_frame_seq = latest.seq
                         await asyncio.sleep(self.action_settle_s)
                         continue
 

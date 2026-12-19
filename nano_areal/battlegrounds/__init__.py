@@ -9,8 +9,11 @@ from nano_areal.battlegrounds.agent import (
 from nano_areal.battlegrounds.cards import CardDatabase, CardInfo
 from nano_areal.battlegrounds.duplex import (
     BATTLEGROUNDS_MENU_COORDS,
+    BG_INTRO_GO_COORDS,
+    BG_LOBBY_PLAY_COORDS,
     DANGER_ZONE_MIN_Y,
     SAFE_BACK_COORDS,
+    TUTORIAL_OK_COORDS,
     VALID_UI_SCREENS,
     VISUAL_UI_SYSTEM_PROMPT,
     BufferedFrame,
@@ -97,11 +100,14 @@ from nano_areal.battlegrounds.telemetry import (
 
 __all__ = [
     "BATTLEGROUNDS_MENU_COORDS",
+    "BG_INTRO_GO_COORDS",
+    "BG_LOBBY_PLAY_COORDS",
     "DANGER_ZONE_MIN_Y",
     "DEFAULT_POWER_LOG_DIRS",
     "PLACEMENT_REWARDS",
     "SAFE_BACK_COORDS",
     "TABLE_COLUMNS",
+    "TUTORIAL_OK_COORDS",
     "VALID_AGENT_PHASES",
     "VALID_TRAINING_ALGORITHMS",
     "VALID_UI_SCREENS",

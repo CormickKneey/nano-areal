@@ -3761,4 +3761,586 @@ def test_utm_guest_setup_script_syntax_and_log_config(tmp_path: Path):
     assert diag["file_printing"] is True
 
 
+def test_http_422_tool_call_fix_proxy_logging_and_live_resilience(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    from fastapi import HTTPException
+    from openai import AsyncOpenAI
+
+    from nano_areal.battlegrounds.duplex import DuplexStreamController
+    from nano_areal.engine.mlx_server import should_reject_unparsed_tool_call
+    from nano_areal.engine.proxy import OpenAIProxyServer, ProxySession
+
+    # 1. mlx_server must only reject <tool_call> when caller requested tools
+    sample_with_tool_tag = "<think>Looking at screen.</think><tool_call>foo</tool_call>"
+    assert should_reject_unparsed_tool_call(sample_with_tool_tag, tools=None) is False
+    assert should_reject_unparsed_tool_call(sample_with_tool_tag, tools=[]) is False
+    assert (
+        should_reject_unparsed_tool_call(
+            sample_with_tool_tag,
+            tools=[{"type": "function", "function": {"name": "click"}}],
+        )
+        is True
+    )
+    assert (
+        should_reject_unparsed_tool_call("<ui_action>WAIT</ui_action>", [{}]) is False
+    )
+
+    # 2. Proxy catches upstream 422 / 500, logs status + body, raises HTTPException
+    upstream_statuses = [422, 500]
+
+    class _UpstreamErrHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            code = upstream_statuses.pop(0) if upstream_statuses else 500
+            raw = json.dumps({"detail": f"synthetic upstream {code}"}).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    up_srv = ThreadingHTTPServer(("127.0.0.1", 0), _UpstreamErrHandler)
+    up_port = up_srv.server_address[1]
+    up_thread = threading.Thread(target=up_srv.serve_forever, daemon=True)
+    up_thread.start()
+
+    class _SimpleTok:
+        def apply_chat_template(self, messages: Any, **_kw: Any) -> list[int]:
+            return [1, 2, 3]
+
+        def encode(self, text: str, **_kw: Any) -> list[int]:
+            return [4, 5]
+
+    async def _check_proxy_errors() -> None:
+        proxy = OpenAIProxyServer(
+            vllm_base_url=f"http://127.0.0.1:{up_port}/v1",
+            tokenizer=_SimpleTok(),
+            model_name="test-model",
+        )
+        proxy._vllm = AsyncOpenAI(
+            base_url=proxy.vllm_base_url,
+            api_key="EMPTY",
+            max_retries=0,
+        )
+        try:
+            sess = ProxySession(session_id="s-err", api_key="test-k")
+            with pytest.raises(HTTPException) as exc422:
+                await proxy._handle_chat_completion(
+                    {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 16,
+                    },
+                    sess,
+                )
+            assert exc422.value.status_code == 422
+            assert "synthetic upstream 422" in str(exc422.value.detail)
+
+            with pytest.raises(HTTPException) as exc502:
+                await proxy._handle_chat_completion(
+                    {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 16,
+                    },
+                    sess,
+                )
+            assert exc502.value.status_code == 502
+            assert "synthetic upstream 500" in str(exc502.value.detail)
+        finally:
+            await proxy._vllm.close()
+
+    try:
+        with caplog.at_level("WARNING"):
+            asyncio.run(_check_proxy_errors())
+    finally:
+        up_srv.shutdown()
+        up_srv.server_close()
+        up_thread.join(timeout=5)
+    log_messages = [r.message for r in caplog.records]
+    assert any("Upstream inference error status=422" in m for m in log_messages)
+    assert any("Upstream inference error status=500" in m for m in log_messages)
+
+    # 3. Resilient step_visual_ui_grounding + _run_live survive transient 422/500
+    call_counts = {"visual": 0, "match": 0}
+
+    class _FlakyLiveHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            user_content = body["messages"][-1]["content"]
+            user_text = (
+                "\n".join(b["text"] for b in user_content if b.get("type") == "text")
+                if isinstance(user_content, list)
+                else str(user_content)
+            )
+            if "Current UI phase:" in user_text:
+                call_counts["visual"] += 1
+                if call_counts["visual"] == 1:
+                    raw = json.dumps({"detail": "transient 422"}).encode("utf-8")
+                    self.send_response(HTTPStatus.UNPROCESSABLE_ENTITY)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                content = (
+                    "<think>Bob intro screen detected; click Let's Go.</think>\n"
+                    "<screen>BG_INTRO</screen>\n"
+                    "<ui_action>CLICK 0.70 0.90</ui_action>"
+                )
+            else:
+                call_counts["match"] += 1
+                if call_counts["match"] == 1:
+                    raw = json.dumps({"detail": "transient 500"}).encode("utf-8")
+                    self.send_response(HTTPStatus.INTERNAL_SERVER_ERROR)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                chosen_id = 0
+                for line in user_text.splitlines():
+                    if line.startswith("[") and "] END_TURN" in line:
+                        chosen_id = int(line.split("]")[0][1:])
+                        break
+                content = f"<think>End turn.</think>\n<action>{chosen_id}</action>"
+
+            payload = {
+                "id": f"chatcmpl-flaky-{uuid.uuid4().hex[:8]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.get("model", "default"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                        "logprobs": {"content": []},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 40,
+                    "completion_tokens": 10,
+                    "total_tokens": 50,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    flaky_srv = ThreadingHTTPServer(("127.0.0.1", 0), _FlakyLiveHandler)
+    flaky_port = flaky_srv.server_address[1]
+    flaky_thread = threading.Thread(target=flaky_srv.serve_forever, daemon=True)
+    flaky_thread.start()
+
+    log_file = tmp_path / "Power.log"
+    log_file.write_text("", encoding="utf-8")
+
+    class _FlakyExecutor(DryRunExecutor):
+        def __init__(self, path: Path):
+            super().__init__()
+            self.path = path
+            self.ui_clicks = 0
+            self._in_match = False
+
+        async def click(self, x: float, y: float) -> Any:
+            res = await super().click(x, y)
+            if not self._in_match:
+                self.ui_clicks += 1
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write("\n" + REALISTIC_POWER_LOG)
+            return res
+
+        async def execute_action(self, action: Any, state: Any) -> Any:
+            self._in_match = True
+            try:
+                res = await super().execute_action(action, state)
+            finally:
+                self._in_match = False
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write("\n" + REALISTIC_POWER_LOG_PHASE2)
+            return res
+
+    async def _run_resilient() -> None:
+        tailer = PowerLogTailer(log_file, poll_interval_s=0.01, from_end=True)
+        ex = _FlakyExecutor(log_file)
+        ctrl = DuplexStreamController(ex, tailer=tailer, capture_hz=20.0)
+        # Direct step_visual_ui_grounding returns ok=False instead of raising on 422
+        direct_client = AsyncOpenAI(
+            base_url=f"http://127.0.0.1:{flaky_port}/v1",
+            api_key="test-key",
+            max_retries=0,
+        )
+        try:
+            err_res = await ctrl.step_visual_ui_grounding(
+                direct_client, "default", phase="lobby"
+            )
+            assert err_res["ok"] is False
+            assert "422" in str(err_res["error"])
+            assert "Visual UI error" in ctrl.last_think
+        finally:
+            await direct_client.close()
+
+        # Reset visual call count so _run_live itself hits both 422 and 500 and recovers
+        call_counts["visual"] = 0
+        call_counts["match"] = 0
+        agent = BattlegroundsAgent(
+            executor=ex,
+            tailer=tailer,
+            duplex_enabled=True,
+            duplex_controller=ctrl,
+            visual_ui_grounding=True,
+            action_settle_s=0.02,
+        )
+        await agent.run(
+            {"mode": "vm"},
+            base_url=f"http://127.0.0.1:{flaky_port}/v1",
+            api_key="test-key",
+        )
+        assert ex.ui_clicks == 1
+        assert call_counts["visual"] >= 2
+        assert call_counts["match"] >= 2
+
+    try:
+        asyncio.run(_run_resilient())
+    finally:
+        flaky_srv.shutdown()
+        flaky_srv.server_close()
+        flaky_thread.join(timeout=5)
+
+
+def test_bg_intro_tutorial_guardrails_scoped_danger_zone_and_stuck_loop(
+    tmp_path: Path,
+):
+    from openai import AsyncOpenAI
+
+    from nano_areal.battlegrounds.duplex import (
+        BG_INTRO_GO_COORDS,
+        BG_LOBBY_PLAY_COORDS,
+        TUTORIAL_OK_COORDS,
+        VISUAL_UI_SYSTEM_PROMPT,
+        DuplexStreamController,
+        FrameDiffGate,
+        apply_lobby_safety_guardrail,
+        is_danger_zone,
+        parse_ui_action,
+    )
+
+    # 1. Prompt distinguishes BG_INTRO / TUTORIAL_POPUP without (0.50, 0.375) bias
+    assert "BG_INTRO" in VISUAL_UI_SYSTEM_PROMPT
+    assert "TUTORIAL_POPUP" in VISUAL_UI_SYSTEM_PROMPT
+    assert "0.50 0.375" not in VISUAL_UI_SYSTEM_PROMPT
+
+    # 2. BG_INTRO -> deterministic 出发！ (0.70, 0.90)
+    raw_intro = parse_ui_action(
+        "<think>Bartender Bob splash screen with Let's Go button.</think>\n"
+        "<screen>BG_INTRO</screen>\n"
+        "<ui_action>CLICK 0.50 0.375</ui_action>"
+    )
+    assert raw_intro.screen == "BG_INTRO"
+    g_intro = apply_lobby_safety_guardrail(raw_intro, phase="lobby")
+    assert g_intro.valid is True
+    assert g_intro.kind == "click"
+    assert (g_intro.x1, g_intro.y1) == BG_INTRO_GO_COORDS
+    assert g_intro.label == "NAV BG_INTRO -> Let's Go (出发！)"
+    assert g_intro.guardrail_applied is True
+
+    # 3. TUTORIAL_POPUP -> deterministic 好！ (0.50, 0.72) in lobby AND recruiting
+    raw_tut = parse_ui_action(
+        "<think>Tutorial dialog with 好！ button blocking board.</think>\n"
+        "<screen>TUTORIAL_POPUP</screen>\n"
+        "<ui_action>CLICK 0.42 0.61</ui_action>"
+    )
+    assert raw_tut.screen == "TUTORIAL_POPUP"
+    for active_phase in ("lobby", "hero_select", "recruiting"):
+        g_tut = apply_lobby_safety_guardrail(raw_tut, phase=active_phase)
+        assert g_tut.kind == "click"
+        assert (g_tut.x1, g_tut.y1) == TUTORIAL_OK_COORDS
+        assert g_tut.label == "DISMISS TUTORIAL_POPUP -> OK (好！)"
+        assert g_tut.guardrail_applied is True
+
+    # 4. Scoped is_danger_zone(x, y, screen=...)
+    assert is_danger_zone(0.70, 0.90, screen="BG_INTRO") is False
+    assert is_danger_zone(0.78, 0.82, screen="BG_LOBBY") is False
+    assert is_danger_zone(0.20, 0.85, screen="MAIN_MENU") is True
+    assert is_danger_zone(0.30, 0.85, screen="COLLECTION_OR_OTHER") is True
+    assert is_danger_zone(0.20, 0.85, screen="POPUP") is True
+    assert is_danger_zone(0.20, 0.85, screen=None) is True
+
+    bg_play = parse_ui_action(
+        "<think>In Battlegrounds lobby; click Play.</think>\n"
+        "<screen>BG_LOBBY</screen>\n"
+        "<ui_action>CLICK 0.78 0.82</ui_action>"
+    )
+    g_play = apply_lobby_safety_guardrail(bg_play, phase="lobby")
+    assert g_play.kind == "click"
+    assert (g_play.x1, g_play.y1) == BG_LOBBY_PLAY_COORDS
+    assert g_play.guardrail_applied is False
+
+    # 5. Stuck-loop safeguard breaks >=3 repeated low-diff clicks on same coord
+    class _StuckLobbyHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            content = (
+                "<think>Clicking center button again.</think>\n"
+                "<screen>BG_LOBBY</screen>\n"
+                "<ui_action>CLICK 0.50 0.375</ui_action>"
+            )
+            payload = {
+                "id": f"chatcmpl-stuck-{uuid.uuid4().hex[:8]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.get("model", "default"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                        "logprobs": {"content": []},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 30,
+                    "completion_tokens": 10,
+                    "total_tokens": 40,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    stuck_srv = ThreadingHTTPServer(("127.0.0.1", 0), _StuckLobbyHandler)
+    stuck_port = stuck_srv.server_address[1]
+    stuck_thread = threading.Thread(target=stuck_srv.serve_forever, daemon=True)
+    stuck_thread.start()
+
+    static_jpeg = _solid_jpeg((45, 55, 65))
+
+    async def _run_stuck_sequence() -> list[dict[str, Any]]:
+        ex = DryRunExecutor(frame_provider=lambda _w, _h, _q, _s: static_jpeg)
+        ctrl = DuplexStreamController(
+            ex,
+            diff_gate=FrameDiffGate(
+                threshold=0.025, scene_cut_threshold=0.12, max_idle_interval_s=0.0
+            ),
+            stuck_click_threshold=3,
+        )
+        client = AsyncOpenAI(
+            base_url=f"http://127.0.0.1:{stuck_port}/v1",
+            api_key="test-key",
+            max_retries=0,
+        )
+        results: list[dict[str, Any]] = []
+        try:
+            for _ in range(3):
+                # Force-capture static frame (diff=1.0 on #1, diff=0.0 on #2 and #3)
+                await ctrl.perceive_once()
+                res = await ctrl.step_visual_ui_grounding(
+                    client, "default", phase="lobby"
+                )
+                results.append(res)
+        finally:
+            await client.close()
+        return results
+
+    try:
+        seq = asyncio.run(_run_stuck_sequence())
+    finally:
+        stuck_srv.shutdown()
+        stuck_srv.server_close()
+        stuck_thread.join(timeout=5)
+
+    assert seq[0]["stuck_recovery"] is False
+    assert (seq[0]["parsed"].x1, seq[0]["parsed"].y1) == (0.5, 0.375)
+    assert seq[1]["stuck_recovery"] is False
+    assert seq[2]["stuck_recovery"] is True
+    assert (seq[2]["parsed"].x1, seq[2]["parsed"].y1) == BG_LOBBY_PLAY_COORDS
+    assert "StuckGuard" in seq[2]["think_text"]
+
+    # 6. Stalled recruiting turn triggers in-match TUTORIAL_POPUP dismissal (好！)
+    log_file = tmp_path / "Power.log"
+    log_file.write_text(REALISTIC_POWER_LOG, encoding="utf-8")
+
+    class _TutorialModalHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            user_content = body["messages"][-1]["content"]
+            user_text = (
+                "\n".join(b["text"] for b in user_content if b.get("type") == "text")
+                if isinstance(user_content, list)
+                else str(user_content)
+            )
+            if "Current UI phase:" in user_text:
+                content = (
+                    "<think>Bob tutorial modal with 好！ is blocking board.</think>\n"
+                    "<screen>TUTORIAL_POPUP</screen>\n"
+                    "<ui_action>CLICK 0.50 0.72</ui_action>"
+                )
+            else:
+                content = "<think>Try action 0.</think>\n<action>0</action>"
+            payload = {
+                "id": f"chatcmpl-tut-{uuid.uuid4().hex[:8]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.get("model", "default"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                        "logprobs": {"content": []},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 40,
+                    "completion_tokens": 10,
+                    "total_tokens": 50,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    tut_srv = ThreadingHTTPServer(("127.0.0.1", 0), _TutorialModalHandler)
+    tut_port = tut_srv.server_address[1]
+    tut_thread = threading.Thread(target=tut_srv.serve_forever, daemon=True)
+    tut_thread.start()
+
+    class _ModalBlockedExecutor(DryRunExecutor):
+        def __init__(self, path: Path):
+            super().__init__()
+            self.path = path
+            self.modal_dismissed = False
+            self.dismiss_coords: list[tuple[float, float]] = []
+            self._in_match_exec = False
+
+        async def click(self, x: float, y: float) -> Any:
+            res = await super().click(x, y)
+            if not self._in_match_exec:
+                self.modal_dismissed = True
+                self.dismiss_coords.append((x, y))
+                # Dismissing modal unblocks the match and finishes it
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write("\n" + REALISTIC_POWER_LOG_PHASE2)
+            return res
+
+        async def execute_action(self, action: Any, state: Any) -> Any:
+            self._in_match_exec = True
+            try:
+                return await super().execute_action(action, state)
+            finally:
+                self._in_match_exec = False
+
+    async def _run_modal_recovery() -> None:
+        # PowerLogTailer resumes the active in-progress match automatically!
+        tailer = PowerLogTailer(log_file, poll_interval_s=0.01, from_end=True)
+        ex = _ModalBlockedExecutor(log_file)
+        ctrl = DuplexStreamController(ex, tailer=tailer, capture_hz=20.0)
+        agent = BattlegroundsAgent(
+            executor=ex,
+            tailer=tailer,
+            duplex_enabled=True,
+            duplex_controller=ctrl,
+            visual_ui_grounding=True,
+            action_settle_s=0.02,
+        )
+        await agent.run(
+            {"mode": "vm"},
+            base_url=f"http://127.0.0.1:{tut_port}/v1",
+            api_key="test-key",
+        )
+        assert ex.modal_dismissed is True
+        px, py = ex.dismiss_coords[0]
+        geom = ex.geometry
+        assert (px - geom.offset_x) / geom.width == pytest.approx(0.50, abs=0.01)
+        assert (py - geom.offset_y) / geom.height == pytest.approx(0.72, abs=0.01)
+
+    try:
+        asyncio.run(_run_modal_recovery())
+    finally:
+        tut_srv.shutdown()
+        tut_srv.server_close()
+        tut_thread.join(timeout=5)
+
+
+def test_power_log_tailer_active_game_resume_vs_completed_skip(tmp_path: Path):
+    # 1. Old completed game (STATE=COMPLETE) followed by active in-progress game:
+    #    from_end=True (resume_active_game=True) must skip old game & resume active!
+    old_finished_game = "\n".join(
+        [
+            _gs("CREATE_GAME"),
+            _gs("    GameEntity EntityID=1"),
+            _gs("        tag=CARDTYPE value=GAME"),
+            _gs("    Player EntityID=2 PlayerID=1 GameAccountId=[hi=1 lo=1]"),
+            _gs("    Player EntityID=3 PlayerID=2 GameAccountId=[hi=0 lo=0]"),
+            _gs("PlayerID=1, PlayerName=OldTutorialPlayer", "GameState.DebugPrintGame"),
+            _gs("FULL_ENTITY - Creating ID=64 CardID=TUTR_HERO_Jaina"),
+            _gs("    tag=CONTROLLER value=1"),
+            _gs("    tag=CARDTYPE value=HERO"),
+            _gs("    tag=ZONE value=PLAY"),
+            _gs("TAG_CHANGE Entity=GameEntity tag=STATE value=COMPLETE"),
+        ]
+    ) + "\n"
+
+    active_log = tmp_path / "active_Power.log"
+    active_log.write_text(old_finished_game + REALISTIC_POWER_LOG, encoding="utf-8")
+
+    resumed_tailer = PowerLogTailer(active_log, from_end=True)
+    assert resumed_tailer.resume_active_game is True
+    events = resumed_tailer.poll_once()
+    assert any(ev.kind == "game_started" for ev in events)
+    assert resumed_tailer.state.phase == "recruiting"
+    assert resumed_tailer.state.hero is not None
+    assert resumed_tailer.state.hero.name == "The Lich King"
+    assert len(resumed_tailer.state.shop) == 2
+
+    # 2. Old completed game with STATE=COMPLETE only -> seeks to EOF, no replay
+    completed_state_log = tmp_path / "completed_state_Power.log"
+    completed_state_log.write_text(old_finished_game, encoding="utf-8")
+    tailer_done_state = PowerLogTailer(completed_state_log, from_end=True)
+    assert tailer_done_state.poll_once() == []
+    assert tailer_done_state.state.phase == "lobby"
+
+    # 3. Old completed game ending with PLAYSTATE=LOST -> seeks to EOF, no replay
+    completed_playstate_log = tmp_path / "completed_playstate_Power.log"
+    completed_playstate_log.write_text(
+        REALISTIC_POWER_LOG + REALISTIC_POWER_LOG_PHASE2, encoding="utf-8"
+    )
+    tailer_done_ps = PowerLogTailer(completed_playstate_log, from_end=True)
+    assert tailer_done_ps.poll_once() == []
+    assert tailer_done_ps.state.phase == "lobby"
+
+    # 4. resume_active_game=False skips even an active game and starts at EOF
+    tailer_no_resume = PowerLogTailer(
+        active_log, from_end=True, resume_active_game=False
+    )
+    assert tailer_no_resume.poll_once() == []
+    assert tailer_no_resume.state.phase == "lobby"
+
+
+
 

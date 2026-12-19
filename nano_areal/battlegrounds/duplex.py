@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import logging
 import math
 import re
 import time
@@ -41,18 +42,28 @@ from nano_areal.battlegrounds.executor import (
 )
 from nano_areal.battlegrounds.power_log import PowerLogTailer
 
+logger = logging.getLogger(__name__)
+
 VALID_UI_SCREENS: tuple[str, ...] = (
     "MAIN_MENU",
+    "BG_INTRO",
     "BG_LOBBY",
     "HERO_SELECT",
+    "TUTORIAL_POPUP",
     "POPUP",
     "COLLECTION_OR_OTHER",
     "IN_MATCH",
 )
 
 _SCREEN_ALIASES: dict[str, str] = {
+    "INTRO": "BG_INTRO",
+    "BATTLEGROUNDS_INTRO": "BG_INTRO",
+    "BOB_INTRO": "BG_INTRO",
     "BATTLEGROUNDS_LOBBY": "BG_LOBBY",
     "LOBBY": "BG_LOBBY",
+    "TUTORIAL": "TUTORIAL_POPUP",
+    "TUTORIAL_DIALOG": "TUTORIAL_POPUP",
+    "TUTORIAL_MODAL": "TUTORIAL_POPUP",
     "COLLECTION": "COLLECTION_OR_OTHER",
     "TAVERN_BRAWL": "COLLECTION_OR_OTHER",
     "DECK_EDITOR": "COLLECTION_OR_OTHER",
@@ -64,36 +75,49 @@ _SCREEN_ALIASES: dict[str, str] = {
 }
 
 BATTLEGROUNDS_MENU_COORDS: tuple[float, float] = (0.50, 0.375)
+BG_INTRO_GO_COORDS: tuple[float, float] = (0.70, 0.90)
+BG_LOBBY_PLAY_COORDS: tuple[float, float] = (0.78, 0.82)
+TUTORIAL_OK_COORDS: tuple[float, float] = (0.50, 0.72)
 SAFE_BACK_COORDS: tuple[float, float] = (0.91, 0.92)
 DANGER_ZONE_MIN_Y: float = 0.78
 
 VISUAL_UI_SYSTEM_PROMPT = (
     "You are an autonomous Hearthstone Battlegrounds visual UI agent. "
-    "Inspect the 640x360 game screenshot, classify the current screen, and choose "
-    "one normalized UI action to enter or progress a Battlegrounds (酒馆战棋) match. "
-    "Coordinates are normalized floats in [0.0, 1.0] relative to the client viewport.\n"
-    "Screen categories:\n"
-    "- MAIN_MENU: Hearthstone main menu "
-    "(Traditional / Battlegrounds 酒馆战棋 / Arena / Modes)\n"
-    "- BG_LOBBY: Battlegrounds lobby showing rating and Play (开始) button\n"
-    "- HERO_SELECT: Battlegrounds hero selection screen\n"
-    "- POPUP: Modal dialog, reward, reconnect, tutorial, or post-game overlay\n"
-    "- COLLECTION_OR_OTHER: Wrong menu "
-    "(Collection / Tavern Brawl / Deck Editor / Shop / Journal / Packs)\n"
-    "- IN_MATCH: Active Battlegrounds match board or combat\n"
-    "Never click bottom-bar icons (Shop/Journal/Packs/Collection) "
-    "or Delete/Craft buttons.\n"
+    "Inspect the 640x360 game screenshot, classify the exact screen category, and "
+    "choose one normalized UI action to enter or progress a Battlegrounds (酒馆战棋) "
+    "match. Coordinates are normalized floats in [0.0, 1.0] relative to the viewport.\n"
+    "Screen categories (choose the single best match):\n"
+    "- MAIN_MENU: Hearthstone wooden box main menu with vertical mode buttons "
+    "(炉石传说 / 酒馆战棋 / 竞技场 / 其他模式).\n"
+    "- BG_INTRO: Bartender Bob (鲍勃) Battlegrounds intro splash screen "
+    "(组建你的战队 / Welcome to Battlegrounds) with a glowing blue "
+    "出发！ / Let's Go! button at the bottom-right.\n"
+    "- BG_LOBBY: Battlegrounds matchmaking lobby showing rating, hero skins, "
+    "and the large round 开始 / Play button at the lower-right.\n"
+    "- HERO_SELECT: Battlegrounds hero selection showing 2-4 hero portraits "
+    "and a Confirm (确认) button.\n"
+    "- TUTORIAL_POPUP: Modal Battlegrounds tutorial dialog box with a centered "
+    "好！ / OK / 继续 button.\n"
+    "- POPUP: Other modal dialog, reconnect banner, reward claim, "
+    "or post-game screen.\n"
+    "- COLLECTION_OR_OTHER: Wrong menu such as Collection (我的收藏), "
+    "Tavern Brawl (乱斗模式), Deck Editor (套牌), Shop (商店), Journal (日志), "
+    "or Open Packs (开包).\n"
+    "- IN_MATCH: Active Battlegrounds board, tavern shop, or combat.\n"
+    "On MAIN_MENU or COLLECTION_OR_OTHER, never click bottom-bar icons "
+    "(Shop/Journal/Packs/Collection) or Delete/Craft buttons.\n"
     "Respond strictly in this format:\n"
-    "<think>concise reasoning (1-2 sentences)</think>\n"
-    "<screen>MAIN_MENU|BG_LOBBY|HERO_SELECT|POPUP|COLLECTION_OR_OTHER|IN_MATCH</screen>\n"
+    "<think>concise visual reasoning (1-2 sentences)</think>\n"
+    "<screen>MAIN_MENU|BG_INTRO|BG_LOBBY|HERO_SELECT|TUTORIAL_POPUP|"
+    "POPUP|COLLECTION_OR_OTHER|IN_MATCH</screen>\n"
     "<ui_action>CLICK x y</ui_action>\n"
     "or <ui_action>DRAG x1 y1 x2 y2</ui_action>\n"
     "or <ui_action>WAIT</ui_action>\n\n"
     "Example:\n"
-    "<think>The Hearthstone main menu is open; "
-    "click Battlegrounds (酒馆战棋) to enter the lobby.</think>\n"
-    "<screen>MAIN_MENU</screen>\n"
-    "<ui_action>CLICK 0.50 0.375</ui_action>"
+    "<think>A menu transition animation is currently playing, so wait briefly "
+    "for the next screen to finish loading.</think>\n"
+    "<screen>POPUP</screen>\n"
+    "<ui_action>WAIT</ui_action>"
 )
 
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
@@ -538,9 +562,25 @@ def parse_ui_action(response_text: str) -> ParsedUIAction:
     )
 
 
-def is_danger_zone(x: float, y: float) -> bool:
-    """Return True if normalized `(x, y)` is in the bottom danger strip (y >= 0.78)."""
-    return bool(math.isfinite(x) and math.isfinite(y) and y >= DANGER_ZONE_MIN_Y)
+def is_danger_zone(
+    x: float,
+    y: float,
+    *,
+    screen: str | None = None,
+) -> bool:
+    """Return True if `(x, y)` hits a blocked bottom-strip danger zone for `screen`.
+
+    Explicitly allows bottom-right action buttons on `BG_INTRO` (`出发！` at
+    `(0.70, 0.90)`) and `BG_LOBBY` (`开始/Play` at `(0.78, 0.82)`), while blocking
+    `y >= 0.78` on `MAIN_MENU`, `COLLECTION_OR_OTHER`, `POPUP`, `HERO_SELECT`, and
+    unclassified (`None`) screens.
+    """
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return False
+    norm_screen = screen.strip().upper() if isinstance(screen, str) else None
+    if norm_screen in ("BG_INTRO", "BG_LOBBY"):
+        return False
+    return y >= DANGER_ZONE_MIN_Y
 
 
 def apply_lobby_safety_guardrail(
@@ -548,13 +588,37 @@ def apply_lobby_safety_guardrail(
     *,
     phase: str,
 ) -> ParsedUIAction:
-    """Enforce deterministic lobby navigation and danger-zone click guardrails."""
-    if phase not in ("lobby", "game_over"):
-        return action
+    """Enforce deterministic lobby/intro/tutorial navigation and danger-zone guards."""
     if not action.valid or action.kind is None:
         return action
 
     base_think = action.think_text.strip()
+
+    # Tutorial modals (好！ / OK / 继续) can appear both pre-match and mid-match.
+    if action.screen == "TUTORIAL_POPUP":
+        tx, ty = TUTORIAL_OK_COORDS
+        note = (
+            f"[Guardrail] TUTORIAL_POPUP -> deterministic OK (好！) "
+            f"target ({tx:.2f}, {ty:.2f})."
+        )
+        think_text = f"{base_think} | {note}" if base_think else note
+        return ParsedUIAction(
+            kind="click",
+            x1=tx,
+            y1=ty,
+            x2=tx,
+            y2=ty,
+            think_text=think_text,
+            valid=True,
+            raw_action=f"CLICK {tx:.2f} {ty:.2f}",
+            error=None,
+            screen="TUTORIAL_POPUP",
+            guardrail_applied=True,
+            label_override="DISMISS TUTORIAL_POPUP -> OK (好！)",
+        )
+
+    if phase not in ("lobby", "game_over"):
+        return action
 
     if action.screen == "MAIN_MENU":
         tx, ty = BATTLEGROUNDS_MENU_COORDS
@@ -576,6 +640,28 @@ def apply_lobby_safety_guardrail(
             screen="MAIN_MENU",
             guardrail_applied=True,
             label_override="NAV MAIN_MENU -> Battlegrounds (酒馆战棋)",
+        )
+
+    if action.screen == "BG_INTRO":
+        tx, ty = BG_INTRO_GO_COORDS
+        note = (
+            f"[Guardrail] BG_INTRO -> deterministic Let's Go (出发！) "
+            f"target ({tx:.2f}, {ty:.2f})."
+        )
+        think_text = f"{base_think} | {note}" if base_think else note
+        return ParsedUIAction(
+            kind="click",
+            x1=tx,
+            y1=ty,
+            x2=tx,
+            y2=ty,
+            think_text=think_text,
+            valid=True,
+            raw_action=f"CLICK {tx:.2f} {ty:.2f}",
+            error=None,
+            screen="BG_INTRO",
+            guardrail_applied=True,
+            label_override="NAV BG_INTRO -> Let's Go (出发！)",
         )
 
     if action.screen == "COLLECTION_OR_OTHER":
@@ -600,50 +686,49 @@ def apply_lobby_safety_guardrail(
             label_override="SAFE ESCAPE -> Back from Collection/Other",
         )
 
-    if action.screen not in ("BG_LOBBY", "COLLECTION_OR_OTHER"):
-        blocked_coords: tuple[float, float] | None = None
-        if (
-            action.kind == "click"
-            and action.x1 is not None
-            and action.y1 is not None
-            and is_danger_zone(action.x1, action.y1)
-        ):
+    blocked_coords: tuple[float, float] | None = None
+    if (
+        action.kind == "click"
+        and action.x1 is not None
+        and action.y1 is not None
+        and is_danger_zone(action.x1, action.y1, screen=action.screen)
+    ):
+        blocked_coords = (action.x1, action.y1)
+    elif (
+        action.kind == "drag"
+        and action.x1 is not None
+        and action.y1 is not None
+        and action.x2 is not None
+        and action.y2 is not None
+    ):
+        if is_danger_zone(action.x1, action.y1, screen=action.screen):
             blocked_coords = (action.x1, action.y1)
-        elif (
-            action.kind == "drag"
-            and action.x1 is not None
-            and action.y1 is not None
-            and action.x2 is not None
-            and action.y2 is not None
-        ):
-            if is_danger_zone(action.x1, action.y1):
-                blocked_coords = (action.x1, action.y1)
-            elif is_danger_zone(action.x2, action.y2):
-                blocked_coords = (action.x2, action.y2)
+        elif is_danger_zone(action.x2, action.y2, screen=action.screen):
+            blocked_coords = (action.x2, action.y2)
 
-        if blocked_coords is not None:
-            bx, by = blocked_coords
-            screen_name = action.screen or "UNKNOWN"
-            note = (
-                f"[Guardrail] Blocked danger-zone {action.kind.upper()} at "
-                f"({bx:.2f}, {by:.2f}) (y >= {DANGER_ZONE_MIN_Y:.2f}, "
-                f"screen={screen_name}); converted to WAIT."
-            )
-            think_text = f"{base_think} | {note}" if base_think else note
-            return ParsedUIAction(
-                kind="wait",
-                x1=None,
-                y1=None,
-                x2=None,
-                y2=None,
-                think_text=think_text,
-                valid=True,
-                raw_action="WAIT",
-                error=None,
-                screen=action.screen,
-                guardrail_applied=True,
-                label_override="GUARDRAIL BLOCKED (danger zone) -> WAIT",
-            )
+    if blocked_coords is not None:
+        bx, by = blocked_coords
+        screen_name = action.screen or "UNKNOWN"
+        note = (
+            f"[Guardrail] Blocked danger-zone {action.kind.upper()} at "
+            f"({bx:.2f}, {by:.2f}) (y >= {DANGER_ZONE_MIN_Y:.2f}, "
+            f"screen={screen_name}); converted to WAIT."
+        )
+        think_text = f"{base_think} | {note}" if base_think else note
+        return ParsedUIAction(
+            kind="wait",
+            x1=None,
+            y1=None,
+            x2=None,
+            y2=None,
+            think_text=think_text,
+            valid=True,
+            raw_action="WAIT",
+            error=None,
+            screen=action.screen,
+            guardrail_applied=True,
+            label_override="GUARDRAIL BLOCKED (danger zone) -> WAIT",
+        )
 
     return action
 
@@ -696,8 +781,9 @@ def build_visual_ui_prompt(
     hint = f" Context: {context_hint.strip()}" if context_hint.strip() else ""
     user_text = (
         f"Current UI phase: {phase}.{hint}\n"
-        "Output <think>, <screen> (MAIN_MENU|BG_LOBBY|HERO_SELECT|POPUP|"
-        "COLLECTION_OR_OTHER|IN_MATCH), and <ui_action> (CLICK x y / DRAG / WAIT)."
+        "Output <think>, <screen> (MAIN_MENU|BG_INTRO|BG_LOBBY|HERO_SELECT|"
+        "TUTORIAL_POPUP|POPUP|COLLECTION_OR_OTHER|IN_MATCH), "
+        "and <ui_action> (CLICK x y / DRAG / WAIT)."
     )
     return [
         {"role": "system", "content": VISUAL_UI_SYSTEM_PROMPT},
@@ -827,6 +913,9 @@ class DuplexStreamController:
         diff_gate: FrameDiffGate | None = None,
         frame_buffer: RollingFrameBuffer | None = None,
         on_decision: Callable[[BufferedFrame | None], Awaitable[None]] | None = None,
+        stuck_click_threshold: int = 3,
+        stuck_coord_tol: float = 0.03,
+        stuck_frame_diff_threshold: float = 0.05,
     ):
         if capture_hz <= 0:
             raise ValueError("capture_hz must be > 0")
@@ -839,6 +928,9 @@ class DuplexStreamController:
         self.diff_gate = diff_gate or FrameDiffGate()
         self.frame_buffer = frame_buffer or RollingFrameBuffer(max_frames=2)
         self.on_decision = on_decision
+        self.stuck_click_threshold = max(2, int(stuck_click_threshold))
+        self.stuck_coord_tol = max(0.0, float(stuck_coord_tol))
+        self.stuck_frame_diff_threshold = max(0.0, float(stuck_frame_diff_threshold))
 
         self._stop_event = asyncio.Event()
         self._decision_signal = asyncio.Event()
@@ -853,6 +945,9 @@ class DuplexStreamController:
         self._last_discover_count: int = (
             len(tailer.state.discover_options) if tailer is not None else 0
         )
+        self._last_ui_click_coords: tuple[float, float] | None = None
+        self._stuck_click_count: int = 0
+        self._stuck_recovery_idx: int = 0
 
         # Live observability metrics
         self.frames_captured = 0
@@ -1104,6 +1199,163 @@ class DuplexStreamController:
         self.last_overlay = overlay
         return res
 
+    def _apply_stuck_click_safeguard(
+        self,
+        action: ParsedUIAction,
+        *,
+        frame_diff: float,
+    ) -> tuple[ParsedUIAction, bool]:
+        """Break repeated low-diff visual UI clicks on the same coordinate."""
+        if (
+            not action.valid
+            or action.kind != "click"
+            or action.x1 is None
+            or action.y1 is None
+        ):
+            self._last_ui_click_coords = None
+            self._stuck_click_count = 0
+            return action, False
+
+        coords = (action.x1, action.y1)
+        same_spot = (
+            self._last_ui_click_coords is not None
+            and abs(coords[0] - self._last_ui_click_coords[0]) <= self.stuck_coord_tol
+            and abs(coords[1] - self._last_ui_click_coords[1]) <= self.stuck_coord_tol
+        )
+        if same_spot and frame_diff < self.stuck_frame_diff_threshold:
+            self._stuck_click_count += 1
+        else:
+            self._last_ui_click_coords = coords
+            self._stuck_click_count = 1
+            if frame_diff >= self.stuck_frame_diff_threshold:
+                self._stuck_recovery_idx = 0
+            return action, False
+
+        if self._stuck_click_count < self.stuck_click_threshold:
+            return action, False
+
+        screen = action.screen
+        candidates: list[tuple[tuple[float, float] | None, str, str | None]]
+        if screen == "BG_LOBBY":
+            candidates = [
+                (
+                    BG_LOBBY_PLAY_COORDS,
+                    "STUCK RECOVERY -> BG_LOBBY Play (开始)",
+                    "BG_LOBBY",
+                ),
+                (
+                    BG_INTRO_GO_COORDS,
+                    "STUCK RECOVERY -> BG_INTRO Let's Go (出发！)",
+                    "BG_INTRO",
+                ),
+                (
+                    TUTORIAL_OK_COORDS,
+                    "STUCK RECOVERY -> Dismiss Popup (好！)",
+                    "TUTORIAL_POPUP",
+                ),
+            ]
+        elif screen == "BG_INTRO":
+            candidates = [
+                (
+                    BG_LOBBY_PLAY_COORDS,
+                    "STUCK RECOVERY -> BG_LOBBY Play (开始)",
+                    "BG_LOBBY",
+                ),
+                (
+                    TUTORIAL_OK_COORDS,
+                    "STUCK RECOVERY -> Dismiss Popup (好！)",
+                    "TUTORIAL_POPUP",
+                ),
+                (None, "STUCK RECOVERY -> WAIT", screen),
+            ]
+        else:
+            candidates = [
+                (
+                    TUTORIAL_OK_COORDS,
+                    "STUCK RECOVERY -> Dismiss Popup (好！)",
+                    "TUTORIAL_POPUP",
+                ),
+                (None, "STUCK RECOVERY -> WAIT", screen),
+            ]
+
+        picked: tuple[tuple[float, float] | None, str, str | None] | None = None
+        for offset in range(len(candidates)):
+            cand = candidates[(self._stuck_recovery_idx + offset) % len(candidates)]
+            cand_coords = cand[0]
+            if cand_coords is None or (
+                abs(cand_coords[0] - coords[0]) > self.stuck_coord_tol
+                or abs(cand_coords[1] - coords[1]) > self.stuck_coord_tol
+            ):
+                picked = cand
+                self._stuck_recovery_idx = (
+                    self._stuck_recovery_idx + offset + 1
+                ) % len(candidates)
+                break
+        if picked is None:
+            picked = (None, "STUCK RECOVERY -> WAIT", screen)
+
+        self._stuck_click_count = 0
+        fb_coords, fb_label, fb_screen = picked
+        base_think = action.think_text.strip()
+        logger.warning(
+            "Visual UI stuck-loop detected (%d clicks near (%.2f, %.2f), "
+            "diff=%.4f, screen=%s); applying %s",
+            self.stuck_click_threshold,
+            coords[0],
+            coords[1],
+            frame_diff,
+            screen,
+            fb_label,
+        )
+        if fb_coords is None:
+            self._last_ui_click_coords = None
+            note = (
+                f"[StuckGuard] Repeated click near ({coords[0]:.2f}, {coords[1]:.2f}) "
+                f"with low frame diff ({frame_diff:.4f}); switching to WAIT."
+            )
+            return (
+                ParsedUIAction(
+                    kind="wait",
+                    x1=None,
+                    y1=None,
+                    x2=None,
+                    y2=None,
+                    think_text=f"{base_think} | {note}" if base_think else note,
+                    valid=True,
+                    raw_action="WAIT",
+                    error=None,
+                    screen=fb_screen,
+                    guardrail_applied=True,
+                    label_override=fb_label,
+                ),
+                True,
+            )
+
+        fx, fy = fb_coords
+        self._last_ui_click_coords = (fx, fy)
+        note = (
+            f"[StuckGuard] Repeated click near ({coords[0]:.2f}, {coords[1]:.2f}) "
+            f"with low frame diff ({frame_diff:.4f}); trying fallback "
+            f"({fx:.2f}, {fy:.2f}) [{fb_label}]."
+        )
+        return (
+            ParsedUIAction(
+                kind="click",
+                x1=fx,
+                y1=fy,
+                x2=fx,
+                y2=fy,
+                think_text=f"{base_think} | {note}" if base_think else note,
+                valid=True,
+                raw_action=f"CLICK {fx:.2f} {fy:.2f}",
+                error=None,
+                screen=fb_screen,
+                guardrail_applied=True,
+                label_override=fb_label,
+            ),
+            True,
+        )
+
     async def step_visual_ui_grounding(
         self,
         client: Any,
@@ -1112,6 +1364,7 @@ class DuplexStreamController:
         max_tokens: int = 120,
         phase: str = "lobby",
         context_hint: str = "",
+        allow_screens: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Run one Visual UI Grounding step using the latest 640x360 keyframe."""
         buffered = await self.ensure_latest_frame()
@@ -1123,16 +1376,62 @@ class DuplexStreamController:
             context_hint=context_hint,
         )
         t0 = time.monotonic()
-        response = await client.chat.completions.create(
-            model=model_name,
-            messages=messages,
-            max_tokens=max_tokens,
-            temperature=1.0,
-            top_p=1.0,
-        )
+        try:
+            response = await client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=1.0,
+                top_p=1.0,
+            )
+        except Exception as exc:
+            latency_ms = (time.monotonic() - t0) * 1000.0
+            err_msg = f"{type(exc).__name__}: {exc}"
+            logger.warning(
+                "Visual UI grounding inference error (phase=%s): %s",
+                phase,
+                err_msg,
+            )
+            self.last_think = f"[Visual UI error] {err_msg[:240]}"
+            return {
+                "ok": False,
+                "error": err_msg,
+                "parsed": None,
+                "execution": None,
+                "overlay": None,
+                "think_text": self.last_think,
+                "screen": None,
+                "guardrail_applied": False,
+                "stuck_recovery": False,
+                "latency_ms": latency_ms,
+                "visual_mode": "visual",
+            }
         latency_ms = (time.monotonic() - t0) * 1000.0
         content = response.choices[0].message.content or ""
         parsed = apply_lobby_safety_guardrail(parse_ui_action(content), phase=phase)
+
+        stuck_recovery = False
+        if allow_screens is not None and parsed.screen not in allow_screens:
+            # In-match popup-only check: never execute stray clicks outside allowed
+            parsed = ParsedUIAction(
+                kind="wait",
+                x1=None,
+                y1=None,
+                x2=None,
+                y2=None,
+                think_text=parsed.think_text,
+                valid=True,
+                raw_action="WAIT",
+                error=None,
+                screen=parsed.screen,
+                guardrail_applied=parsed.guardrail_applied,
+                label_override=parsed.label_override,
+            )
+        else:
+            parsed, stuck_recovery = self._apply_stuck_click_safeguard(
+                parsed, frame_diff=buffered.diff
+            )
+
         self.last_think = parsed.think_text
         exec_result = await self.execute_ui_action(parsed)
         overlay = exec_result.detail.get("normalized_overlay") or ui_action_to_overlay(
@@ -1149,6 +1448,7 @@ class DuplexStreamController:
             "think_text": parsed.think_text,
             "screen": parsed.screen,
             "guardrail_applied": parsed.guardrail_applied,
+            "stuck_recovery": stuck_recovery,
             "latency_ms": latency_ms,
             "visual_mode": "visual",
         }

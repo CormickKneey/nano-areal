@@ -24,6 +24,7 @@ Session lifecycle:
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import secrets
 import uuid
@@ -34,7 +35,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from openai import AsyncOpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
 
 from nano_areal.engine.messages import (
     anthropic_request_to_openai,
@@ -42,6 +43,8 @@ from nano_areal.engine.messages import (
 )
 from nano_areal.engine.multimodal import has_images, prepare_single_image
 from nano_areal.engine.types import InteractionRecord, TrajectoryTensors
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Session state
@@ -383,12 +386,19 @@ class OpenAIProxyServer:
         parent_id = self._find_parent_id(messages, session)
 
         # 3. Forward to vllm with logprobs enabled
+        temperature = (
+            1.0 if body.get("temperature") is None else body.get("temperature", 1.0)
+        )
+        max_tokens = (
+            1024 if body.get("max_tokens") is None else body.get("max_tokens", 1024)
+        )
+        top_p = 1.0 if body.get("top_p") is None else body.get("top_p", 1.0)
         vllm_kwargs = {
             "model": self.model_name,
             "messages": messages,
-            "temperature": body.get("temperature", 1.0),
-            "max_tokens": body.get("max_tokens", 1024),
-            "top_p": body.get("top_p", 1.0),
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "top_p": top_p,
             "logprobs": True,
             "top_logprobs": 1,
             "extra_body": {"return_token_ids": True, "top_k": -1},
@@ -397,7 +407,44 @@ class OpenAIProxyServer:
             vllm_kwargs["tools"] = body["tools"]
             vllm_kwargs["tool_choice"] = body.get("tool_choice", "auto")
 
-        response = await self._vllm.chat.completions.create(**vllm_kwargs)
+        try:
+            response = await self._vllm.chat.completions.create(**vllm_kwargs)
+        except APIStatusError as error:
+            resp_body = ""
+            if getattr(error, "response", None) is not None:
+                try:
+                    resp_body = error.response.text
+                except Exception:
+                    resp_body = ""
+            if not resp_body:
+                resp_body = str(error)
+            logger.warning(
+                "Upstream inference error status=%s body=%s",
+                error.status_code,
+                resp_body[:500],
+            )
+            status = (
+                int(error.status_code)
+                if 400 <= int(error.status_code) < 500
+                else 502
+            )
+            raise HTTPException(
+                status_code=status,
+                detail=(
+                    f"Upstream inference error ({error.status_code}): "
+                    f"{resp_body[:400]}"
+                ),
+            ) from error
+        except (APIConnectionError, APITimeoutError) as error:
+            logger.warning(
+                "Upstream inference connection/timeout error (%s): %s",
+                type(error).__name__,
+                error,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"Upstream inference unavailable: {error}",
+            ) from error
         if binding is not None:
             try:
                 binding.verify_response(response.model, expected_version)

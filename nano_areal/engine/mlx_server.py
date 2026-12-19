@@ -57,6 +57,11 @@ def prepare_completion_inputs(processor, messages: list[dict], tools=None):
     return prompt_ids, None, None
 
 
+def should_reject_unparsed_tool_call(content: str, tools=None) -> bool:
+    """Only reject `<tool_call>` emissions when the caller actually supplied tools."""
+    return bool(tools) and "<tool_call>" in (content or "")
+
+
 def collect_tokens(chunks) -> dict:
     text, tokens, logprobs = [], [], []
     final = None
@@ -154,8 +159,13 @@ def create_app(model_path: Path, adapter_path: Path, max_context: int = 2048):
             )
         except (ValueError, OSError, KeyError) as error:
             raise HTTPException(400, str(error)) from error
-        max_tokens = int(body.get("max_tokens", 32))
-        if body.get("temperature", 1.0) != 1.0 or body.get("top_p", 1.0) != 1.0:
+        raw_max_tokens = body.get("max_tokens", 32)
+        max_tokens = int(32 if raw_max_tokens is None else raw_max_tokens)
+        temperature = (
+            1.0 if body.get("temperature") is None else body.get("temperature", 1.0)
+        )
+        top_p = 1.0 if body.get("top_p") is None else body.get("top_p", 1.0)
+        if temperature != 1.0 or top_p != 1.0:
             raise HTTPException(
                 400, "RL fallback requires untempered full-distribution sampling"
             )
@@ -164,7 +174,7 @@ def create_app(model_path: Path, adapter_path: Path, max_context: int = 2048):
         gen_kwargs = {
             "input_ids": mx.array([prompt_ids]),
             "max_tokens": max_tokens,
-            "temperature": body.get("temperature", 1.0),
+            "temperature": temperature,
             "top_p": 1.0,
             "top_k": 0,
             "logits_processors": [lambda tokens, logits: logits.astype(mx.float32)],
@@ -184,7 +194,7 @@ def create_app(model_path: Path, adapter_path: Path, max_context: int = 2048):
         if result["prompt_tokens"] != len(prompt_ids):
             raise HTTPException(500, "Prepared prompt token count mismatch")
         content = result["text"]
-        if "<tool_call>" in content:
+        if should_reject_unparsed_tool_call(content, body.get("tools")):
             raise HTTPException(422, "Fallback tool-call parsing is not implemented")
         return {
             "id": "mlx-" + uuid.uuid4().hex,
