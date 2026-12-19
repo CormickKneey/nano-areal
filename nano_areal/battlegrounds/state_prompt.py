@@ -24,12 +24,19 @@ ActionType = Literal[
 SYSTEM_PROMPT = (
     "You are an expert Hearthstone Battlegrounds AI agent. "
     "Pick the single best legal action ID for the current state. "
-    "Be concise. Respond strictly in this format:\n"
+    "Be concise. Always include brief reasoning inside <think>...</think> "
+    "before <action>ID</action>. Respond strictly in this format:\n"
     "<think>short strategic reasoning (max 2 sentences)</think>\n"
-    "<action>ID</action>"
+    "<action>ID</action>\n\n"
+    "Example:\n"
+    "<think>Turn 1 with 3 gold; buying Sellemental gives economy "
+    "and a strong 2/2 body.</think>\n"
+    "<action>0</action>"
 )
 
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+_THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
+_ACTION_TAG_START_RE = re.compile(r"<action\b", re.IGNORECASE)
 _ACTION_RE = re.compile(r"<action>\s*(-?\d+)\s*</action>", re.IGNORECASE)
 
 
@@ -415,17 +422,38 @@ def build_prompt(
     ]
 
 
+def _extract_decision_think(text: str, *, fallback_label: str) -> str:
+    """Extract `<think>...</think>` with guaranteed non-empty CoT fallback."""
+    think_match = _THINK_RE.search(text)
+    if think_match:
+        think_body = think_match.group(1).strip()
+        if think_body:
+            return think_body
+
+    action_start = _ACTION_TAG_START_RE.search(text)
+    pre_text = text[: action_start.start()] if action_start else text
+    pre_text = _THINK_TAG_RE.sub("", pre_text).strip()
+    if pre_text:
+        return pre_text[:400]
+
+    return (
+        f"Selected action: {fallback_label} "
+        "(direct model output without <think> tag)"
+    )
+
+
 def parse_decision(
     response_text: str,
     legal_actions: list[LegalAction],
 ) -> ParsedDecision:
     """Strictly parse `<think>...</think>` and `<action>id</action>` vs legal mask."""
     text = response_text or ""
-    think_match = _THINK_RE.search(text)
-    think_text = think_match.group(1).strip() if think_match else ""
 
     action_matches = _ACTION_RE.findall(text)
     if not action_matches:
+        think_text = _extract_decision_think(
+            text, fallback_label="INVALID (missing <action> tag)"
+        )
         return ParsedDecision(
             think_text=think_text,
             action_id=None,
@@ -439,6 +467,9 @@ def parse_decision(
     try:
         action_id = int(raw_id)
     except ValueError:
+        think_text = _extract_decision_think(
+            text, fallback_label=f"INVALID ({raw_id!r})"
+        )
         return ParsedDecision(
             think_text=think_text,
             action_id=None,
@@ -450,6 +481,9 @@ def parse_decision(
     by_id = {a.action_id: a for a in legal_actions}
     action = by_id.get(action_id)
     if action is None:
+        think_text = _extract_decision_think(
+            text, fallback_label=f"ILLEGAL ID {action_id}"
+        )
         return ParsedDecision(
             think_text=think_text,
             action_id=action_id,
@@ -461,6 +495,7 @@ def parse_decision(
             ),
         )
 
+    think_text = _extract_decision_think(text, fallback_label=action.label)
     return ParsedDecision(
         think_text=think_text,
         action_id=action_id,

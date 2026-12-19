@@ -17,6 +17,7 @@ import argparse
 import asyncio
 import gc
 import json
+import logging
 import os
 import resource
 import secrets
@@ -45,6 +46,9 @@ from nano_areal.battlegrounds.telemetry import (
     normalize_telemetry_algorithm,
 )
 from nano_areal.engine.proxy import OpenAIProxyServer, OpenAIProxyWorkflow
+from nano_areal.engine.types import cleanup_tensor_file, load_tensor_file
+
+logger = logging.getLogger(__name__)
 
 ALGORITHM_MAP: dict[str, str] = {
     "grpo": "grpo",
@@ -62,6 +66,40 @@ def normalize_algorithm(name: str) -> str:
             f"Unsupported algorithm {name!r}; choose from {sorted(ALGORITHM_MAP)}"
         )
     return ALGORITHM_MAP[key]
+
+
+def subsample_trajectories(
+    trajectories: list[Trajectory],
+    max_trajs: int,
+) -> list[Trajectory]:
+    """Subsample trajectories evenly while preserving start/end & reward contrast."""
+    if max_trajs <= 0 or len(trajectories) <= max_trajs:
+        return list(trajectories)
+    if max_trajs == 1:
+        return [trajectories[-1]]
+
+    n = len(trajectories)
+    indices = [round(i * (n - 1) / (max_trajs - 1)) for i in range(max_trajs)]
+
+    # Ensure nonzero reward contrast is preserved if the full batch had contrast
+    full_rewards = {round(float(t.reward), 6) for t in trajectories}
+    sel_rewards = {round(float(trajectories[i].reward), 6) for i in indices}
+    if len(full_rewards) > 1 and len(sel_rewards) <= 1 and max_trajs >= 3:
+        base_r = float(trajectories[indices[0]].reward)
+        chosen_set = set(indices)
+        best_idx = max(
+            (i for i in range(n) if i not in chosen_set),
+            key=lambda i: abs(float(trajectories[i].reward) - base_r),
+        )
+        # Replace the interior index closest to best_idx (keeping first & last intact)
+        replace_slot = min(
+            range(1, len(indices) - 1),
+            key=lambda slot: abs(indices[slot] - best_idx),
+        )
+        indices[replace_slot] = best_idx
+        indices.sort()
+
+    return [trajectories[i] for i in indices]
 
 
 def _wait_port_closed(host: str, port: int, timeout_s: float = 15.0) -> None:
@@ -455,7 +493,10 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
     policy_version = 0
     training_step = 0
     parent_peft_dir: Path | None = None
-    cycle = 0
+    completed_cycles = 0
+    attempt_cycle = 0
+    max_trajs_per_step = int(getattr(args, "max_trajs_per_step", 16))
+    is_live_mode = args.mode in ("vm", "local")
     summary: dict[str, Any] = {
         "mode": args.mode,
         "algorithm": normalize_algorithm(args.algorithm),
@@ -469,9 +510,9 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
 
     try:
         while not stop_event.is_set():
-            if args.max_cycles > 0 and cycle >= args.max_cycles:
+            if args.max_cycles > 0 and completed_cycles >= args.max_cycles:
                 break
-            cycle += 1
+            attempt_cycle += 1
             version_label = f"v{policy_version}"
             await telemetry.upsert_agent_status(
                 phase="matching",
@@ -485,6 +526,7 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
             )
 
             collected_trajectories: list[Trajectory] = []
+            collected_pixel_refs: dict[int, dict[str, Any]] = {}
             cycle_placements: list[int] = []
             cycle_turns = 0
 
@@ -517,7 +559,7 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                     step_rewards = await agent.run(
                         {
                             "mode": "dry-run",
-                            "seed": cycle * 100 + m_idx,
+                            "seed": attempt_cycle * 100 + m_idx,
                             "max_turns": args.dry_run_turns,
                         },
                         base_url=args.dry_run_mock_url,
@@ -620,55 +662,127 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                         max_idle_interval_s=max_idle_interval_s,
                         visual_ui_grounding=visual_ui_grounding,
                     )
-                    workflow = OpenAIProxyWorkflow(agent, proxy, turn_discount=0.0)
+                    workflow = OpenAIProxyWorkflow(
+                        agent, proxy, turn_discount=0.0, lazy_pixels=True
+                    )
 
-                    for m_idx in range(args.update_every_matches):
-                        if stop_event.is_set():
-                            break
+                    matches_in_cycle = 0
+                    episode_attempt = 0
+                    while (
+                        matches_in_cycle < args.update_every_matches
+                        and not stop_event.is_set()
+                    ):
+                        episode_attempt += 1
                         episode_data: dict[str, Any] = {
                             "mode": args.mode,
-                            "seed": cycle * 100 + m_idx,
+                            "seed": attempt_cycle * 100 + episode_attempt,
                             "max_turns": args.dry_run_turns,
                             "stop_event": stop_event,
+                            "drain_stale_log": bool(
+                                is_live_mode
+                                and not bool(getattr(args, "from_beginning", False))
+                            ),
                         }
                         trajs = await workflow.arun_episode(episode_data)
-                        ms = agent.last_match_summary
-                        if ms is None:
+                        if not trajs:
+                            logger.warning(
+                                "Episode #%d in cycle %d yielded 0 trajectories "
+                                "(stale/empty match); continuing to next match",
+                                episode_attempt,
+                                completed_cycles + 1,
+                            )
+                            if not is_live_mode:
+                                break
+                            await asyncio.sleep(1.0)
                             continue
+                        ms = agent.last_match_summary
+                        matches_in_cycle += 1
                         summary["matches_completed"] += 1
-                        if ms.placement is not None:
+                        if ms is not None and ms.placement is not None:
                             cycle_placements.append(ms.placement)
                         cycle_turns += len(trajs)
                         turns_for_trajs = (
                             ms.step_turns
-                            if len(ms.step_turns) == len(trajs)
+                            if (ms is not None and len(ms.step_turns) == len(trajs))
                             else [1] * len(trajs)
                         )
                         group_ids = build_turn_group_ids(turns_for_trajs)
                         for item, gid in zip(trajs, group_ids):
-                            collected_trajectories.append(
-                                Trajectory(
-                                    input_ids=item.input_ids,
-                                    response_mask=item.response_mask,
-                                    reward=item.reward,
-                                    old_log_probs=item.logprobs,
-                                    policy_version=policy_version,
-                                    group_id=gid,
-                                    truncated=item.truncated,
-                                    pixel_values=item.pixel_values,
-                                    image_grid_thw=item.image_grid_thw,
-                                )
+                            traj = Trajectory(
+                                input_ids=item.input_ids,
+                                response_mask=item.response_mask,
+                                reward=item.reward,
+                                old_log_probs=item.logprobs,
+                                policy_version=policy_version,
+                                group_id=gid,
+                                truncated=item.truncated,
+                                pixel_values=item.pixel_values,
+                                image_grid_thw=item.image_grid_thw,
                             )
+                            pv_ref = getattr(item, "pixel_values_ref", None)
+                            if pv_ref is not None and traj.pixel_values is None:
+                                collected_pixel_refs[id(traj)] = pv_ref
+                            collected_trajectories.append(traj)
                 finally:
                     # Always stop proxy & MLX BEFORE training to reclaim unified memory!
                     if proxy is not None:
                         await proxy.stop()
                     _stop_mlx_server(mlx_proc, mlx_log, args.infer_port)
 
-            if stop_event.is_set() or not collected_trajectories:
+            if stop_event.is_set():
+                for ref in collected_pixel_refs.values():
+                    cleanup_tensor_file(ref)
+                collected_pixel_refs.clear()
+                break
+            if not collected_trajectories:
+                for ref in collected_pixel_refs.values():
+                    cleanup_tensor_file(ref)
+                collected_pixel_refs.clear()
+                if is_live_mode:
+                    logger.warning(
+                        "Cycle attempt %d collected 0 trajectories; retrying in live "
+                        "mode without incrementing completed cycles",
+                        attempt_cycle,
+                    )
+                    await asyncio.sleep(1.0)
+                    continue
                 break
 
+            train_trajectories = subsample_trajectories(
+                collected_trajectories, max_trajs_per_step
+            )
+            if len(train_trajectories) < len(collected_trajectories):
+                logger.info(
+                    "Subsampled %d -> %d trajectories (--max-trajs-per-step=%d)",
+                    len(collected_trajectories),
+                    len(train_trajectories),
+                    max_trajs_per_step,
+                )
+
+            # Materialize pixel_values ONLY for the selected subsampled batch
+            selected_ids = {id(t) for t in train_trajectories}
+            try:
+                for traj in collected_trajectories:
+                    ref = collected_pixel_refs.pop(id(traj), None)
+                    if ref is None:
+                        continue
+                    if id(traj) in selected_ids and traj.pixel_values is None:
+                        traj.pixel_values = load_tensor_file(ref, unlink=True)
+                    else:
+                        cleanup_tensor_file(ref)
+            finally:
+                for ref in collected_pixel_refs.values():
+                    cleanup_tensor_file(ref)
+                collected_pixel_refs.clear()
+
             # Phase 2: Sequential bounded LoRA training update (inference is OFF)
+            logger.info(
+                "Starting %s training step %d (%d trajectories, placements=%s)",
+                args.algorithm,
+                training_step + 1,
+                len(train_trajectories),
+                cycle_placements,
+            )
             await telemetry.upsert_agent_status(
                 phase="training",
                 is_live=True,
@@ -683,7 +797,7 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
             next_version = policy_version + 1
             if args.mode == "dry-run" and args.dry_run_mock_url:
                 train_stats = run_dry_run_training_update(
-                    trajectories=collected_trajectories,
+                    trajectories=train_trajectories,
                     algorithm=args.algorithm,
                     kl_coef=args.kl_coef,
                     clip_eps=args.clip_eps,
@@ -691,7 +805,7 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 train_stats = run_bounded_lora_update(
                     train_model=Path(args.train_model),
-                    trajectories=collected_trajectories,
+                    trajectories=train_trajectories,
                     algorithm=args.algorithm,
                     lr=args.lr,
                     kl_coef=args.kl_coef,
@@ -704,6 +818,7 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 parent_peft_dir = Path(train_stats["peft_dir"])
 
             training_step += 1
+            completed_cycles += 1
             parent_label = f"v{policy_version}"
             policy_version = next_version
             new_label = f"v{policy_version}"
@@ -730,8 +845,19 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 duration_seconds=train_stats["duration_seconds"],
                 peak_memory_gb=train_stats["peak_memory_gb"],
             )
-            summary["cycles_completed"] = cycle
+            summary["cycles_completed"] = completed_cycles
             summary["training_steps"].append(step_row)
+            logger.info(
+                "Training step %d complete: policy=%s loss=%.4f avg_reward=%.4f "
+                "avg_placement=%s duration=%.1fs peak_mem=%.2fGB",
+                training_step,
+                new_label,
+                train_stats["policy_loss"],
+                train_stats["avg_reward"],
+                avg_place,
+                train_stats["duration_seconds"],
+                train_stats["peak_memory_gb"],
+            )
             print(
                 json.dumps({"event": "training_step_complete", **step_row}), flush=True
             )
@@ -779,6 +905,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--model-name", default="mlx-community/Qwen3-VL-4B-Instruct-4bit"
     )
     parser.add_argument("--update-every-matches", type=int, default=4)
+    parser.add_argument(
+        "--max-trajs-per-step",
+        type=int,
+        default=16,
+        help=(
+            "Cap trajectories per RL training step via even subsampling "
+            "(0 = unlimited, default 16 for fast multimodal M4 turnaround)"
+        ),
+    )
     parser.add_argument(
         "--max-cycles", type=int, default=0, help="0 = infinite 24/7 loop"
     )
@@ -858,10 +993,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     if args.update_every_matches < 1:
         parser.error("--update-every-matches must be >= 1")
+    logger.info(
+        "Starting Battlegrounds online RL runner: mode=%s algorithm=%s "
+        "duplex=%s multimodal_train=%s update_every_matches=%d max_cycles=%d",
+        args.mode,
+        args.algorithm,
+        args.duplex,
+        args.multimodal_train,
+        args.update_every_matches,
+        args.max_cycles,
+    )
     result = asyncio.run(run_online_rl(args))
     print(json.dumps(result, indent=2), flush=True)
     return 0

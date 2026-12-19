@@ -3319,3 +3319,2477 @@ def test_bg_executor_app_native_bridge_zero_warnings_and_codesign(tmp_path: Path
             assert verify.returncode == 0, verify.stderr
 
 
+def test_lobby_safety_guardrails_main_menu_collection_and_danger_zone():
+    from nano_areal.battlegrounds.duplex import (
+        BATTLEGROUNDS_MENU_COORDS,
+        DANGER_ZONE_MIN_Y,
+        SAFE_BACK_COORDS,
+        VISUAL_UI_SYSTEM_PROMPT,
+        apply_lobby_safety_guardrail,
+        build_duplex_telemetry,
+        build_visual_ui_prompt,
+        is_danger_zone,
+        parse_ui_action,
+        ui_action_to_overlay,
+    )
+
+    # Prompt includes <screen> schema and 1-shot example
+    assert "<screen>" in VISUAL_UI_SYSTEM_PROMPT
+    assert "MAIN_MENU" in VISUAL_UI_SYSTEM_PROMPT
+    assert "COLLECTION_OR_OTHER" in VISUAL_UI_SYSTEM_PROMPT
+    assert "Example:" in VISUAL_UI_SYSTEM_PROMPT
+    ui_msgs = build_visual_ui_prompt("data:image/jpeg;base64,AAAA", phase="lobby")
+    assert "MAIN_MENU" in ui_msgs[-1]["content"][-1]["text"]
+
+    # 1. MAIN_MENU misclick (0.49, 0.34) -> deterministic Battlegrounds (0.50, 0.375)
+    raw_main = parse_ui_action(
+        "<think>Main menu open, clicking Battlegrounds.</think>\n"
+        "<screen>MAIN_MENU</screen>\n"
+        "<ui_action>CLICK 0.49 0.34</ui_action>"
+    )
+    assert raw_main.valid is True
+    assert raw_main.screen == "MAIN_MENU"
+    guarded_main = apply_lobby_safety_guardrail(raw_main, phase="lobby")
+    assert guarded_main.valid is True
+    assert guarded_main.kind == "click"
+    assert (guarded_main.x1, guarded_main.y1) == BATTLEGROUNDS_MENU_COORDS
+    assert guarded_main.x1 == pytest.approx(0.50)
+    assert guarded_main.y1 == pytest.approx(0.375)
+    assert guarded_main.label == "NAV MAIN_MENU -> Battlegrounds (酒馆战棋)"
+    assert guarded_main.guardrail_applied is True
+    assert guarded_main.screen == "MAIN_MENU"
+
+    overlay_main = ui_action_to_overlay(guarded_main)
+    assert overlay_main is not None
+    assert overlay_main["guardrail_applied"] is True
+    assert overlay_main["screen"] == "MAIN_MENU"
+    assert overlay_main["label"] == "NAV MAIN_MENU -> Battlegrounds (酒馆战棋)"
+    tel_main = build_duplex_telemetry(
+        overlay=overlay_main, last_think=guarded_main.think_text
+    )
+    assert tel_main["overlay"]["guardrail_applied"] is True
+    assert tel_main["overlay"]["screen"] == "MAIN_MENU"
+    assert tel_main["last_think"] == guarded_main.think_text
+
+    # Inactive outside lobby / game_over
+    untouched = apply_lobby_safety_guardrail(raw_main, phase="recruiting")
+    assert untouched.x1 == pytest.approx(0.49)
+    assert untouched.y1 == pytest.approx(0.34)
+    assert untouched.guardrail_applied is False
+
+    # 2. COLLECTION_OR_OTHER -> deterministic safe escape Back (0.91, 0.92)
+    raw_coll = parse_ui_action(
+        "<think>Accidentally opened Tavern Brawl deck editor.</think>\n"
+        "<screen>COLLECTION_OR_OTHER</screen>\n"
+        "<ui_action>CLICK 0.32 0.85</ui_action>"
+    )
+    assert raw_coll.screen == "COLLECTION_OR_OTHER"
+    guarded_coll = apply_lobby_safety_guardrail(raw_coll, phase="game_over")
+    assert guarded_coll.valid is True
+    assert guarded_coll.kind == "click"
+    assert (guarded_coll.x1, guarded_coll.y1) == SAFE_BACK_COORDS
+    assert guarded_coll.x1 == pytest.approx(0.91)
+    assert guarded_coll.y1 == pytest.approx(0.92)
+    assert guarded_coll.label == "SAFE ESCAPE -> Back from Collection/Other"
+    assert guarded_coll.guardrail_applied is True
+
+    # 3. Danger-zone bottom strip (y >= 0.78) hard block -> WAIT
+    assert is_danger_zone(0.50, DANGER_ZONE_MIN_Y) is True
+    assert is_danger_zone(0.15, 0.88) is True
+    assert is_danger_zone(0.50, 0.779) is False
+
+    for screen_tag in ("<screen>IN_MATCH</screen>\n", ""):
+        danger_click = parse_ui_action(
+            f"<think>Clicking bottom icon.</think>\n{screen_tag}"
+            "<ui_action>CLICK 0.22 0.85</ui_action>"
+        )
+        blocked = apply_lobby_safety_guardrail(danger_click, phase="lobby")
+        assert blocked.valid is True
+        assert blocked.kind == "wait"
+        assert blocked.x1 is None and blocked.y1 is None
+        assert blocked.guardrail_applied is True
+        assert "Blocked danger-zone" in blocked.think_text
+        assert "WAIT" in blocked.think_text
+
+    # POPUP danger-zone clicks in lobby redirect to safe top dismiss area (0.50, 0.12)
+    popup_danger = parse_ui_action(
+        "<think>Clicking bottom icon on popup.</think>\n"
+        "<screen>POPUP</screen>\n"
+        "<ui_action>CLICK 0.22 0.85</ui_action>"
+    )
+    popup_redirected = apply_lobby_safety_guardrail(popup_danger, phase="lobby")
+    assert popup_redirected.valid is True
+    assert popup_redirected.kind == "click"
+    assert popup_redirected.x1 == pytest.approx(0.50)
+    assert popup_redirected.y1 == pytest.approx(0.12)
+    assert popup_redirected.guardrail_applied is True
+
+    # Bottom-bar Play button IS allowed on BG_LOBBY
+    bg_lobby_play = parse_ui_action(
+        "<think>Ready in Battlegrounds lobby; click Play.</think>\n"
+        "<screen>BG_LOBBY</screen>\n"
+        "<ui_action>CLICK 0.65 0.82</ui_action>"
+    )
+    allowed = apply_lobby_safety_guardrail(bg_lobby_play, phase="lobby")
+    assert allowed.kind == "click"
+    assert allowed.x1 == pytest.approx(0.65)
+    assert allowed.y1 == pytest.approx(0.82)
+    assert allowed.guardrail_applied is False
+
+
+def test_guaranteed_cot_think_text_fallback_and_duplex_last_think(tmp_path: Path):
+    from nano_areal.battlegrounds.agent import DryRunMatchSimulator
+    from nano_areal.battlegrounds.duplex import (
+        DuplexStreamController,
+        build_duplex_telemetry,
+        parse_ui_action,
+    )
+    from nano_areal.battlegrounds.state_prompt import SYSTEM_PROMPT
+
+    # SYSTEM_PROMPT includes 1-shot example
+    assert "Example:" in SYSTEM_PROMPT
+    assert "<think>" in SYSTEM_PROMPT and "<action>" in SYSTEM_PROMPT
+
+    sim = DryRunMatchSimulator(seed=7, max_turns=2)
+    actions = generate_legal_actions(sim.state)
+    first_action = actions[0]
+
+    # 1. parse_decision() fallback: prose before <action> (no <think> tags)
+    long_prose = "A" * 450
+    pre_tag_dec = parse_decision(f"{long_prose}\n<action>0</action>", actions)
+    assert pre_tag_dec.valid is True
+    assert pre_tag_dec.action_id == 0
+    assert len(pre_tag_dec.think_text) == 400
+    assert pre_tag_dec.think_text == "A" * 400
+
+    # 2. parse_decision() fallback: bare <action> tag only -> synthesized non-empty note
+    bare_dec = parse_decision("<action>0</action>", actions)
+    assert bare_dec.valid is True
+    assert bare_dec.think_text != ""
+    assert first_action.label in bare_dec.think_text
+
+    # Empty <think></think> also falls back to synthesized non-empty note
+    empty_think_dec = parse_decision("<think>   </think>\n<action>0</action>", actions)
+    assert empty_think_dec.valid is True
+    assert empty_think_dec.think_text != ""
+    assert first_action.label in empty_think_dec.think_text
+
+    # Even completely empty response yields non-empty think_text
+    empty_dec = parse_decision("", actions)
+    assert empty_dec.valid is False
+    assert empty_dec.think_text != ""
+
+    # 3. parse_ui_action() fallback: prose before <screen>/<ui_action> (no <think> tags)
+    ui_pre = parse_ui_action(
+        "I see the Play button in the Battlegrounds lobby.\n"
+        "<screen>BG_LOBBY</screen>\n"
+        "<ui_action>CLICK 0.65 0.72</ui_action>"
+    )
+    assert ui_pre.valid is True
+    assert ui_pre.screen == "BG_LOBBY"
+    assert ui_pre.think_text == "I see the Play button in the Battlegrounds lobby."
+
+    # Truncated to 400 chars when pre-tag prose is very long
+    ui_long = parse_ui_action(f"{'B' * 500}\n<ui_action>WAIT</ui_action>")
+    assert ui_long.valid is True
+    assert len(ui_long.think_text) == 400
+
+    # 4. parse_ui_action() fallback: bare tags only -> synthesized non-empty note
+    ui_bare = parse_ui_action(
+        "<screen>BG_LOBBY</screen>\n<ui_action>CLICK 0.65 0.72</ui_action>"
+    )
+    assert ui_bare.valid is True
+    assert ui_bare.think_text != ""
+    assert "BG_LOBBY" in ui_bare.think_text
+    assert "UI CLICK (0.65, 0.72)" in ui_bare.think_text
+
+    ui_empty = parse_ui_action("")
+    assert ui_empty.valid is False
+    assert ui_empty.think_text != ""
+
+    # 5. build_duplex_telemetry carries last_think
+    tel = build_duplex_telemetry(
+        visual_mode="visual",
+        last_think="Navigating MAIN_MENU -> Battlegrounds.",
+    )
+    assert tel["last_think"] == "Navigating MAIN_MENU -> Battlegrounds."
+
+    # 6. End-to-end: DuplexStreamController + BattlegroundsAgent populate last_think
+    #    on BOTH lobby visual UI steps (including guardrails) and in-match turns
+    class _BareOutputHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            user_content = body["messages"][-1]["content"]
+            user_text = (
+                "\n".join(b["text"] for b in user_content if b.get("type") == "text")
+                if isinstance(user_content, list)
+                else str(user_content)
+            )
+            if "Current UI phase:" in user_text:
+                # Omit <think> and misclick above Battlegrounds on MAIN_MENU
+                content = (
+                    "<screen>MAIN_MENU</screen>\n"
+                    "<ui_action>CLICK 0.49 0.34</ui_action>"
+                )
+            else:
+                # Omit <think> on in-match action
+                chosen_id = 0
+                for line in user_text.splitlines():
+                    if line.startswith("[") and "] END_TURN" in line:
+                        chosen_id = int(line.split("]")[0][1:])
+                        break
+                content = f"<action>{chosen_id}</action>"
+
+            payload = {
+                "id": f"chatcmpl-bare-{uuid.uuid4().hex[:8]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.get("model", "default"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                        "logprobs": {"content": []},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 40,
+                    "completion_tokens": 8,
+                    "total_tokens": 48,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _BareOutputHandler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+
+    status_payloads: list[dict[str, Any]] = []
+    turn_payloads: list[dict[str, Any]] = []
+
+    def _capture_transport(request: httpx.Request) -> httpx.Response:
+        table = request.url.path.rsplit("/", 1)[-1]
+        data = json.loads(request.content.decode("utf-8"))
+        if table == "bg_agent_status":
+            status_payloads.append(data)
+        elif table == "bg_turns" and request.method == "POST":
+            turn_payloads.append(data)
+        return httpx.Response(201)
+
+    log_file = tmp_path / "Power.log"
+    log_file.write_text("", encoding="utf-8")
+
+    class _GuardedLiveExecutor(DryRunExecutor):
+        def __init__(self, path: Path):
+            super().__init__()
+            self.path = path
+            self.click_pixels: list[tuple[float, float]] = []
+            self._in_match = False
+
+        async def click(self, x: float, y: float) -> Any:
+            res = await super().click(x, y)
+            if not self._in_match:
+                self.click_pixels.append((x, y))
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write("\n" + REALISTIC_POWER_LOG)
+            return res
+
+        async def execute_action(self, action: Any, state: Any) -> Any:
+            self._in_match = True
+            try:
+                res = await super().execute_action(action, state)
+            finally:
+                self._in_match = False
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write("\n" + REALISTIC_POWER_LOG_PHASE2)
+            return res
+
+    async def _run_guarded_flow() -> None:
+        mock_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(_capture_transport)
+        )
+        tel_client = SupabaseTelemetryClient(
+            tmp_path / "guarded_cot.sqlite3",
+            supabase_url="https://example.supabase.co",
+            service_role_key="test-key",
+            http_client=mock_http,
+        )
+        tailer = PowerLogTailer(log_file, poll_interval_s=0.01, from_end=True)
+        executor = _GuardedLiveExecutor(log_file)
+        ctrl = DuplexStreamController(executor, tailer=tailer, capture_hz=20.0)
+        agent = BattlegroundsAgent(
+            executor=executor,
+            tailer=tailer,
+            telemetry=tel_client,
+            duplex_enabled=True,
+            duplex_controller=ctrl,
+            visual_ui_grounding=True,
+            action_settle_s=0.02,
+        )
+        try:
+            await agent.run(
+                {"mode": "vm"},
+                base_url=f"http://127.0.0.1:{port}/v1",
+                api_key="test-key",
+            )
+            # Guardrail redirected MAIN_MENU click to normalized (0.50, 0.375)
+            assert len(executor.click_pixels) == 1
+            px, py = executor.click_pixels[0]
+            geom = executor.geometry
+            assert (px - geom.offset_x) / geom.width == pytest.approx(0.50, abs=0.01)
+            assert (py - geom.offset_y) / geom.height == pytest.approx(0.375, abs=0.01)
+        finally:
+            await tel_client.aclose()
+            await mock_http.aclose()
+
+    try:
+        asyncio.run(_run_guarded_flow())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
+
+    # Every bg_agent_status heartbeat carries non-empty last_think
+    visual_heartbeats = [
+        s["current_board"]["duplex"]
+        for s in status_payloads
+        if isinstance(s.get("current_board"), dict)
+        and isinstance(s["current_board"].get("duplex"), dict)
+        and s["current_board"]["duplex"].get("visual_mode") == "visual"
+    ]
+    hybrid_heartbeats = [
+        s["current_board"]["duplex"]
+        for s in status_payloads
+        if isinstance(s.get("current_board"), dict)
+        and isinstance(s["current_board"].get("duplex"), dict)
+        and s["current_board"]["duplex"].get("visual_mode") == "hybrid"
+    ]
+    assert len(visual_heartbeats) >= 1
+    assert len(hybrid_heartbeats) >= 1
+    for hb in visual_heartbeats:
+        assert isinstance(hb["last_think"], str) and len(hb["last_think"]) > 0
+        assert "MAIN_MENU" in hb["last_think"]
+        assert hb["overlay"]["guardrail_applied"] is True
+        assert hb["overlay"]["screen"] == "MAIN_MENU"
+        assert hb["overlay"]["label"] == "NAV MAIN_MENU -> Battlegrounds (酒馆战棋)"
+    for hb in hybrid_heartbeats:
+        assert isinstance(hb["last_think"], str) and len(hb["last_think"]) > 0
+
+    # bg_turns think_text is never empty even when model omitted <think>
+    assert len(turn_payloads) >= 1
+    for turn in turn_payloads:
+        assert isinstance(turn["think_text"], str) and len(turn["think_text"]) > 0
+
+
+def test_utm_guest_setup_script_syntax_and_log_config(tmp_path: Path):
+    import os
+    import subprocess
+
+    from nano_areal.battlegrounds.power_log import check_log_config
+
+    script_path = Path(__file__).resolve().parent / "bg_utm_guest_setup.sh"
+    assert script_path.is_file()
+    assert os.access(script_path, os.X_OK), "bg_utm_guest_setup.sh must be executable"
+
+    # 1. bash -n syntax check
+    syntax = subprocess.run(
+        ["bash", "-n", str(script_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # 2. Dry-run --remove-proxy --start-executor prints uninstall & host command
+    dry = subprocess.run(
+        [
+            "bash",
+            str(script_path),
+            "--dry-run",
+            "--remove-proxy",
+            "--start-executor",
+            "--token",
+            "tok-test-999",
+            "--shared-logs-dir",
+            "/Volumes/UTMShare/Logs",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dry.returncode == 0, dry.stderr
+    for expected in (
+        "io.sagernet.sing-box.plist",
+        "/usr/local/bin/sing-box",
+        "/usr/local/etc/sing-box",
+        "networksetup -setdnsservers Ethernet Empty",
+        "networksetup -setv6automatic Ethernet",
+        "--mode vm",
+        "--vm-token tok-test-999",
+        "--power-log /Volumes/UTMShare/Logs",
+        "--duplex",
+        "--multimodal-train",
+        "bg_vm_executor.py",
+        "--host 0.0.0.0",
+        "--port 8765",
+    ):
+        assert expected in dry.stdout, f"Missing {expected!r} in script output"
+
+    # 3. Writing log.config into an isolated temp path produces valid Power+Zone config
+    log_cfg = tmp_path / "Blizzard" / "Hearthstone" / "log.config"
+    write_res = subprocess.run(
+        [
+            "bash",
+            str(script_path),
+            "--log-config",
+            str(log_cfg),
+            "--token",
+            "tok-test-999",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert write_res.returncode == 0, write_res.stderr
+    assert log_cfg.is_file()
+    content = log_cfg.read_text(encoding="utf-8")
+    assert "[Power]" in content
+    assert "[Zone]" in content
+    assert "Verbose=true" in content
+    assert "FilePrinting=true" in content
+    diag = check_log_config(log_cfg)
+    assert diag["ready"] is True
+    assert diag["power_section"] is True
+    assert diag["file_printing"] is True
+
+
+def test_http_422_tool_call_fix_proxy_logging_and_live_resilience(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    from fastapi import HTTPException
+    from openai import AsyncOpenAI
+
+    from nano_areal.battlegrounds.duplex import DuplexStreamController
+    from nano_areal.engine.mlx_server import should_reject_unparsed_tool_call
+    from nano_areal.engine.proxy import OpenAIProxyServer, ProxySession
+
+    # 1. mlx_server must only reject <tool_call> when caller requested tools
+    sample_with_tool_tag = "<think>Looking at screen.</think><tool_call>foo</tool_call>"
+    assert should_reject_unparsed_tool_call(sample_with_tool_tag, tools=None) is False
+    assert should_reject_unparsed_tool_call(sample_with_tool_tag, tools=[]) is False
+    assert (
+        should_reject_unparsed_tool_call(
+            sample_with_tool_tag,
+            tools=[{"type": "function", "function": {"name": "click"}}],
+        )
+        is True
+    )
+    assert (
+        should_reject_unparsed_tool_call("<ui_action>WAIT</ui_action>", [{}]) is False
+    )
+
+    # 2. Proxy catches upstream 422 / 500, logs status + body, raises HTTPException
+    upstream_statuses = [422, 500]
+
+    class _UpstreamErrHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            code = upstream_statuses.pop(0) if upstream_statuses else 500
+            raw = json.dumps({"detail": f"synthetic upstream {code}"}).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    up_srv = ThreadingHTTPServer(("127.0.0.1", 0), _UpstreamErrHandler)
+    up_port = up_srv.server_address[1]
+    up_thread = threading.Thread(target=up_srv.serve_forever, daemon=True)
+    up_thread.start()
+
+    class _SimpleTok:
+        def apply_chat_template(self, messages: Any, **_kw: Any) -> list[int]:
+            return [1, 2, 3]
+
+        def encode(self, text: str, **_kw: Any) -> list[int]:
+            return [4, 5]
+
+    async def _check_proxy_errors() -> None:
+        proxy = OpenAIProxyServer(
+            vllm_base_url=f"http://127.0.0.1:{up_port}/v1",
+            tokenizer=_SimpleTok(),
+            model_name="test-model",
+        )
+        proxy._vllm = AsyncOpenAI(
+            base_url=proxy.vllm_base_url,
+            api_key="EMPTY",
+            max_retries=0,
+        )
+        try:
+            sess = ProxySession(session_id="s-err", api_key="test-k")
+            with pytest.raises(HTTPException) as exc422:
+                await proxy._handle_chat_completion(
+                    {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 16,
+                    },
+                    sess,
+                )
+            assert exc422.value.status_code == 422
+            assert "synthetic upstream 422" in str(exc422.value.detail)
+
+            with pytest.raises(HTTPException) as exc502:
+                await proxy._handle_chat_completion(
+                    {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 16,
+                    },
+                    sess,
+                )
+            assert exc502.value.status_code == 502
+            assert "synthetic upstream 500" in str(exc502.value.detail)
+        finally:
+            await proxy._vllm.close()
+
+    try:
+        with caplog.at_level("WARNING"):
+            asyncio.run(_check_proxy_errors())
+    finally:
+        up_srv.shutdown()
+        up_srv.server_close()
+        up_thread.join(timeout=5)
+    log_messages = [r.message for r in caplog.records]
+    assert any("Upstream inference error status=422" in m for m in log_messages)
+    assert any("Upstream inference error status=500" in m for m in log_messages)
+
+    # 3. Resilient step_visual_ui_grounding + _run_live survive transient 422/500
+    call_counts = {"visual": 0, "match": 0}
+
+    class _FlakyLiveHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            user_content = body["messages"][-1]["content"]
+            user_text = (
+                "\n".join(b["text"] for b in user_content if b.get("type") == "text")
+                if isinstance(user_content, list)
+                else str(user_content)
+            )
+            if "Current UI phase:" in user_text:
+                call_counts["visual"] += 1
+                if call_counts["visual"] == 1:
+                    raw = json.dumps({"detail": "transient 422"}).encode("utf-8")
+                    self.send_response(HTTPStatus.UNPROCESSABLE_ENTITY)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                content = (
+                    "<think>Bob intro screen detected; click Let's Go.</think>\n"
+                    "<screen>BG_INTRO</screen>\n"
+                    "<ui_action>CLICK 0.70 0.90</ui_action>"
+                )
+            else:
+                call_counts["match"] += 1
+                if call_counts["match"] == 1:
+                    raw = json.dumps({"detail": "transient 500"}).encode("utf-8")
+                    self.send_response(HTTPStatus.INTERNAL_SERVER_ERROR)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                chosen_id = 0
+                for line in user_text.splitlines():
+                    if line.startswith("[") and "] END_TURN" in line:
+                        chosen_id = int(line.split("]")[0][1:])
+                        break
+                content = f"<think>End turn.</think>\n<action>{chosen_id}</action>"
+
+            payload = {
+                "id": f"chatcmpl-flaky-{uuid.uuid4().hex[:8]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.get("model", "default"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                        "logprobs": {"content": []},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 40,
+                    "completion_tokens": 10,
+                    "total_tokens": 50,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    flaky_srv = ThreadingHTTPServer(("127.0.0.1", 0), _FlakyLiveHandler)
+    flaky_port = flaky_srv.server_address[1]
+    flaky_thread = threading.Thread(target=flaky_srv.serve_forever, daemon=True)
+    flaky_thread.start()
+
+    log_file = tmp_path / "Power.log"
+    log_file.write_text("", encoding="utf-8")
+
+    class _FlakyExecutor(DryRunExecutor):
+        def __init__(self, path: Path):
+            super().__init__()
+            self.path = path
+            self.ui_clicks = 0
+            self._in_match = False
+
+        async def click(self, x: float, y: float) -> Any:
+            res = await super().click(x, y)
+            if not self._in_match:
+                self.ui_clicks += 1
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write("\n" + REALISTIC_POWER_LOG)
+            return res
+
+        async def execute_action(self, action: Any, state: Any) -> Any:
+            self._in_match = True
+            try:
+                res = await super().execute_action(action, state)
+            finally:
+                self._in_match = False
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write("\n" + REALISTIC_POWER_LOG_PHASE2)
+            return res
+
+    async def _run_resilient() -> None:
+        tailer = PowerLogTailer(log_file, poll_interval_s=0.01, from_end=True)
+        ex = _FlakyExecutor(log_file)
+        ctrl = DuplexStreamController(ex, tailer=tailer, capture_hz=20.0)
+        # Direct step_visual_ui_grounding returns ok=False instead of raising on 422
+        direct_client = AsyncOpenAI(
+            base_url=f"http://127.0.0.1:{flaky_port}/v1",
+            api_key="test-key",
+            max_retries=0,
+        )
+        try:
+            err_res = await ctrl.step_visual_ui_grounding(
+                direct_client, "default", phase="lobby"
+            )
+            assert err_res["ok"] is False
+            assert "422" in str(err_res["error"])
+            assert "Visual UI error" in ctrl.last_think
+        finally:
+            await direct_client.close()
+
+        # Reset visual call count so _run_live itself hits both 422 and 500 and recovers
+        call_counts["visual"] = 0
+        call_counts["match"] = 0
+        agent = BattlegroundsAgent(
+            executor=ex,
+            tailer=tailer,
+            duplex_enabled=True,
+            duplex_controller=ctrl,
+            visual_ui_grounding=True,
+            action_settle_s=0.02,
+        )
+        await agent.run(
+            {"mode": "vm"},
+            base_url=f"http://127.0.0.1:{flaky_port}/v1",
+            api_key="test-key",
+        )
+        assert ex.ui_clicks == 1
+        assert call_counts["visual"] >= 2
+        assert call_counts["match"] >= 2
+
+    try:
+        asyncio.run(_run_resilient())
+    finally:
+        flaky_srv.shutdown()
+        flaky_srv.server_close()
+        flaky_thread.join(timeout=5)
+
+
+def test_bg_intro_tutorial_guardrails_scoped_danger_zone_and_stuck_loop(
+    tmp_path: Path,
+):
+    from openai import AsyncOpenAI
+
+    from nano_areal.battlegrounds.duplex import (
+        BG_INTRO_GO_COORDS,
+        BG_LOBBY_PLAY_COORDS,
+        TUTORIAL_OK_COORDS,
+        VISUAL_UI_SYSTEM_PROMPT,
+        DuplexStreamController,
+        FrameDiffGate,
+        apply_lobby_safety_guardrail,
+        is_danger_zone,
+        parse_ui_action,
+    )
+
+    # 1. Prompt distinguishes BG_INTRO / TUTORIAL_POPUP without (0.50, 0.375) bias
+    assert "BG_INTRO" in VISUAL_UI_SYSTEM_PROMPT
+    assert "TUTORIAL_POPUP" in VISUAL_UI_SYSTEM_PROMPT
+    assert "0.50 0.375" not in VISUAL_UI_SYSTEM_PROMPT
+
+    # 2. BG_INTRO -> deterministic 出发！ (0.70, 0.90)
+    raw_intro = parse_ui_action(
+        "<think>Bartender Bob splash screen with Let's Go button.</think>\n"
+        "<screen>BG_INTRO</screen>\n"
+        "<ui_action>CLICK 0.50 0.375</ui_action>"
+    )
+    assert raw_intro.screen == "BG_INTRO"
+    g_intro = apply_lobby_safety_guardrail(raw_intro, phase="lobby")
+    assert g_intro.valid is True
+    assert g_intro.kind == "click"
+    assert (g_intro.x1, g_intro.y1) == BG_INTRO_GO_COORDS
+    assert g_intro.label == "NAV BG_INTRO -> Let's Go (出发！)"
+    assert g_intro.guardrail_applied is True
+
+    # 3. TUTORIAL_POPUP -> deterministic 好！ (0.50, 0.72) in lobby AND recruiting
+    raw_tut = parse_ui_action(
+        "<think>Tutorial dialog with 好！ button blocking board.</think>\n"
+        "<screen>TUTORIAL_POPUP</screen>\n"
+        "<ui_action>CLICK 0.42 0.61</ui_action>"
+    )
+    assert raw_tut.screen == "TUTORIAL_POPUP"
+    for active_phase in ("lobby", "hero_select", "recruiting"):
+        g_tut = apply_lobby_safety_guardrail(raw_tut, phase=active_phase)
+        assert g_tut.kind == "click"
+        assert (g_tut.x1, g_tut.y1) == TUTORIAL_OK_COORDS
+        assert g_tut.label == "DISMISS TUTORIAL_POPUP -> OK (好！)"
+        assert g_tut.guardrail_applied is True
+
+    # 4. Scoped is_danger_zone(x, y, screen=...)
+    assert is_danger_zone(0.70, 0.90, screen="BG_INTRO") is False
+    assert is_danger_zone(0.805, 0.795, screen="BG_LOBBY") is False
+    assert is_danger_zone(0.50, 0.77, screen="HERO_SELECT") is False
+    assert is_danger_zone(0.20, 0.85, screen="MAIN_MENU") is True
+    assert is_danger_zone(0.30, 0.85, screen="COLLECTION_OR_OTHER") is True
+    assert is_danger_zone(0.20, 0.85, screen="POPUP") is True
+    assert is_danger_zone(0.20, 0.85, screen=None) is True
+
+    assert BG_LOBBY_PLAY_COORDS == (0.805, 0.795)
+    bg_play = parse_ui_action(
+        "<think>In Battlegrounds lobby; click Play.</think>\n"
+        "<screen>BG_LOBBY</screen>\n"
+        "<ui_action>CLICK 0.805 0.795</ui_action>"
+    )
+    g_play = apply_lobby_safety_guardrail(bg_play, phase="lobby")
+    assert g_play.kind == "click"
+    assert (g_play.x1, g_play.y1) == BG_LOBBY_PLAY_COORDS
+    assert g_play.guardrail_applied is False
+
+    # 5. Stuck-loop safeguard breaks >=3 repeated low-diff clicks on same coord
+    class _StuckLobbyHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            content = (
+                "<think>Clicking center button again.</think>\n"
+                "<screen>BG_LOBBY</screen>\n"
+                "<ui_action>CLICK 0.50 0.375</ui_action>"
+            )
+            payload = {
+                "id": f"chatcmpl-stuck-{uuid.uuid4().hex[:8]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.get("model", "default"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                        "logprobs": {"content": []},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 30,
+                    "completion_tokens": 10,
+                    "total_tokens": 40,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    stuck_srv = ThreadingHTTPServer(("127.0.0.1", 0), _StuckLobbyHandler)
+    stuck_port = stuck_srv.server_address[1]
+    stuck_thread = threading.Thread(target=stuck_srv.serve_forever, daemon=True)
+    stuck_thread.start()
+
+    static_jpeg = _solid_jpeg((45, 55, 65))
+
+    async def _run_stuck_sequence() -> list[dict[str, Any]]:
+        ex = DryRunExecutor(frame_provider=lambda _w, _h, _q, _s: static_jpeg)
+        ctrl = DuplexStreamController(
+            ex,
+            diff_gate=FrameDiffGate(
+                threshold=0.025, scene_cut_threshold=0.12, max_idle_interval_s=0.0
+            ),
+            stuck_click_threshold=3,
+        )
+        client = AsyncOpenAI(
+            base_url=f"http://127.0.0.1:{stuck_port}/v1",
+            api_key="test-key",
+            max_retries=0,
+        )
+        results: list[dict[str, Any]] = []
+        try:
+            for _ in range(3):
+                # Force-capture static frame (diff=1.0 on #1, diff=0.0 on #2 and #3)
+                await ctrl.perceive_once()
+                res = await ctrl.step_visual_ui_grounding(
+                    client, "default", phase="lobby"
+                )
+                results.append(res)
+        finally:
+            await client.close()
+        return results
+
+    try:
+        seq = asyncio.run(_run_stuck_sequence())
+    finally:
+        stuck_srv.shutdown()
+        stuck_srv.server_close()
+        stuck_thread.join(timeout=5)
+
+    assert seq[0]["stuck_recovery"] is False
+    assert (seq[0]["parsed"].x1, seq[0]["parsed"].y1) == (0.5, 0.375)
+    assert seq[1]["stuck_recovery"] is False
+    assert seq[2]["stuck_recovery"] is True
+    assert (seq[2]["parsed"].x1, seq[2]["parsed"].y1) == BG_LOBBY_PLAY_COORDS
+    assert "StuckGuard" in seq[2]["think_text"]
+
+    # 6. Stalled recruiting turn triggers in-match TUTORIAL_POPUP dismissal (好！)
+    log_file = tmp_path / "Power.log"
+    log_file.write_text(REALISTIC_POWER_LOG, encoding="utf-8")
+
+    class _TutorialModalHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            user_content = body["messages"][-1]["content"]
+            user_text = (
+                "\n".join(b["text"] for b in user_content if b.get("type") == "text")
+                if isinstance(user_content, list)
+                else str(user_content)
+            )
+            if "Current UI phase:" in user_text:
+                content = (
+                    "<think>Bob tutorial modal with 好！ is blocking board.</think>\n"
+                    "<screen>TUTORIAL_POPUP</screen>\n"
+                    "<ui_action>CLICK 0.50 0.72</ui_action>"
+                )
+            else:
+                content = "<think>Try action 0.</think>\n<action>0</action>"
+            payload = {
+                "id": f"chatcmpl-tut-{uuid.uuid4().hex[:8]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.get("model", "default"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                        "logprobs": {"content": []},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 40,
+                    "completion_tokens": 10,
+                    "total_tokens": 50,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    tut_srv = ThreadingHTTPServer(("127.0.0.1", 0), _TutorialModalHandler)
+    tut_port = tut_srv.server_address[1]
+    tut_thread = threading.Thread(target=tut_srv.serve_forever, daemon=True)
+    tut_thread.start()
+
+    class _ModalBlockedExecutor(DryRunExecutor):
+        def __init__(self, path: Path):
+            super().__init__()
+            self.path = path
+            self.modal_dismissed = False
+            self.dismiss_coords: list[tuple[float, float]] = []
+            self._in_match_exec = False
+
+        async def click(self, x: float, y: float) -> Any:
+            res = await super().click(x, y)
+            if not self._in_match_exec:
+                self.modal_dismissed = True
+                self.dismiss_coords.append((x, y))
+                # Dismissing modal unblocks the match and finishes it
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write("\n" + REALISTIC_POWER_LOG_PHASE2)
+            return res
+
+        async def execute_action(self, action: Any, state: Any) -> Any:
+            self._in_match_exec = True
+            try:
+                return await super().execute_action(action, state)
+            finally:
+                self._in_match_exec = False
+
+    async def _run_modal_recovery() -> None:
+        # PowerLogTailer resumes the active in-progress match automatically!
+        tailer = PowerLogTailer(log_file, poll_interval_s=0.01, from_end=True)
+        ex = _ModalBlockedExecutor(log_file)
+        ctrl = DuplexStreamController(ex, tailer=tailer, capture_hz=20.0)
+        agent = BattlegroundsAgent(
+            executor=ex,
+            tailer=tailer,
+            duplex_enabled=True,
+            duplex_controller=ctrl,
+            visual_ui_grounding=True,
+            action_settle_s=0.02,
+        )
+        await agent.run(
+            {"mode": "vm"},
+            base_url=f"http://127.0.0.1:{tut_port}/v1",
+            api_key="test-key",
+        )
+        assert ex.modal_dismissed is True
+        px, py = ex.dismiss_coords[0]
+        geom = ex.geometry
+        assert (px - geom.offset_x) / geom.width == pytest.approx(0.50, abs=0.01)
+        assert (py - geom.offset_y) / geom.height == pytest.approx(0.72, abs=0.01)
+
+    try:
+        asyncio.run(_run_modal_recovery())
+    finally:
+        tut_srv.shutdown()
+        tut_srv.server_close()
+        tut_thread.join(timeout=5)
+
+
+def test_power_log_tailer_active_game_resume_vs_completed_skip(tmp_path: Path):
+    # 1. Old completed game (STATE=COMPLETE) followed by active in-progress game:
+    #    from_end=True (resume_active_game=True) must skip old game & resume active!
+    old_finished_game = "\n".join(
+        [
+            _gs("CREATE_GAME"),
+            _gs("    GameEntity EntityID=1"),
+            _gs("        tag=CARDTYPE value=GAME"),
+            _gs("    Player EntityID=2 PlayerID=1 GameAccountId=[hi=1 lo=1]"),
+            _gs("    Player EntityID=3 PlayerID=2 GameAccountId=[hi=0 lo=0]"),
+            _gs("PlayerID=1, PlayerName=OldTutorialPlayer", "GameState.DebugPrintGame"),
+            _gs("FULL_ENTITY - Creating ID=64 CardID=TUTR_HERO_Jaina"),
+            _gs("    tag=CONTROLLER value=1"),
+            _gs("    tag=CARDTYPE value=HERO"),
+            _gs("    tag=ZONE value=PLAY"),
+            _gs("TAG_CHANGE Entity=GameEntity tag=STATE value=COMPLETE"),
+        ]
+    ) + "\n"
+
+    active_log = tmp_path / "active_Power.log"
+    active_log.write_text(old_finished_game + REALISTIC_POWER_LOG, encoding="utf-8")
+
+    resumed_tailer = PowerLogTailer(active_log, from_end=True)
+    assert resumed_tailer.resume_active_game is True
+    events = resumed_tailer.poll_once()
+    assert any(ev.kind == "game_started" for ev in events)
+    assert resumed_tailer.state.phase == "recruiting"
+    assert resumed_tailer.state.hero is not None
+    assert resumed_tailer.state.hero.name == "The Lich King"
+    assert len(resumed_tailer.state.shop) == 2
+
+    # 2. Old completed game with STATE=COMPLETE only -> seeks to EOF, no replay
+    completed_state_log = tmp_path / "completed_state_Power.log"
+    completed_state_log.write_text(old_finished_game, encoding="utf-8")
+    tailer_done_state = PowerLogTailer(completed_state_log, from_end=True)
+    assert tailer_done_state.poll_once() == []
+    assert tailer_done_state.state.phase == "lobby"
+
+    # 3. Old completed game ending with PLAYSTATE=LOST -> seeks to EOF, no replay
+    completed_playstate_log = tmp_path / "completed_playstate_Power.log"
+    completed_playstate_log.write_text(
+        REALISTIC_POWER_LOG + REALISTIC_POWER_LOG_PHASE2, encoding="utf-8"
+    )
+    tailer_done_ps = PowerLogTailer(completed_playstate_log, from_end=True)
+    assert tailer_done_ps.poll_once() == []
+    assert tailer_done_ps.state.phase == "lobby"
+
+    # 4. resume_active_game=False skips even an active game and starts at EOF
+    tailer_no_resume = PowerLogTailer(
+        active_log, from_end=True, resume_active_game=False
+    )
+    assert tailer_no_resume.poll_once() == []
+    assert tailer_no_resume.state.phase == "lobby"
+
+
+def test_mlx_grounded_sampling_rope_reset_and_visual_ui_params():
+    from types import SimpleNamespace
+
+    from openai import AsyncOpenAI
+
+    from nano_areal.battlegrounds.duplex import (
+        BG_LOBBY_PLAY_COORDS,
+        DuplexStreamController,
+        apply_lobby_safety_guardrail,
+        parse_ui_action,
+    )
+    from nano_areal.engine.mlx_server import (
+        reset_multimodal_rope_state,
+        resolve_sampling_params,
+    )
+
+    # 1. mlx_server sampling resolver supports grounded & RL sampling params
+    grounded = resolve_sampling_params(
+        {"temperature": 0.15, "top_p": 0.9, "repetition_penalty": 1.05, "top_k": -1}
+    )
+    assert grounded == {
+        "temperature": 0.15,
+        "top_p": 0.9,
+        "top_k": 0,
+        "min_p": 0.0,
+        "repetition_penalty": 1.05,
+    }
+    defaults = resolve_sampling_params({})
+    assert defaults["temperature"] == 1.0 and defaults["top_p"] == 1.0
+    assert resolve_sampling_params({"temperature": 0.0})["temperature"] == 0.0
+
+    for bad_body in (
+        {"temperature": -0.1},
+        {"temperature": 2.5},
+        {"top_p": 0.0},
+        {"top_p": 1.2},
+        {"repetition_penalty": 0.8},
+        {"min_p": 1.0},
+    ):
+        with pytest.raises(ValueError):
+            resolve_sampling_params(bad_body)
+
+    # 2. Stale mRoPE state is cleared cleanly before generation
+    fake_lm = SimpleNamespace(_position_ids=[1, 2, 3], _rope_deltas=[[-200]])
+    fake_model = SimpleNamespace(language_model=fake_lm)
+    reset_multimodal_rope_state(fake_model)
+    assert fake_lm._position_ids is None
+    assert fake_lm._rope_deltas is None
+
+    # 3. step_visual_ui_grounding sends grounded sampling (t=0.15, top_p=0.9)
+    seen_bodies: list[dict[str, Any]] = []
+
+    class _InspectBodyHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_bodies.append(body)
+            content = (
+                "<think>Battlegrounds lobby with 开始 button visible.</think>\n"
+                "<ui_action>CLICK 0.782 0.743</ui_action>"
+            )
+            payload = {
+                "id": f"chatcmpl-g-{uuid.uuid4().hex[:8]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.get("model", "default"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                        "logprobs": {"content": []},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 30,
+                    "completion_tokens": 12,
+                    "total_tokens": 42,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _InspectBodyHandler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+
+    async def _run_visual_step() -> dict[str, Any]:
+        ctrl = DuplexStreamController(DryRunExecutor())
+        client = AsyncOpenAI(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key="test-key",
+            max_retries=0,
+        )
+        try:
+            return await ctrl.step_visual_ui_grounding(client, "default", phase="lobby")
+        finally:
+            await client.close()
+
+    try:
+        res = asyncio.run(_run_visual_step())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
+
+    assert len(seen_bodies) == 1
+    assert seen_bodies[0]["temperature"] == pytest.approx(0.15)
+    assert seen_bodies[0]["top_p"] == pytest.approx(0.9)
+    assert seen_bodies[0]["repetition_penalty"] == pytest.approx(1.05)
+    # Inferred BG_LOBBY snaps cleanly to dead-center 开始 (0.805, 0.795)
+    assert res["ok"] is True
+    assert res["screen"] == "BG_LOBBY"
+    assert (res["parsed"].x1, res["parsed"].y1) == BG_LOBBY_PLAY_COORDS
+
+    # Mis-tagged BG_INTRO mentioning 开始 also redirects to BG_LOBBY (0.805, 0.795)
+    mistagged = parse_ui_action(
+        '<think>Shows a "开始" button.</think>\n'
+        "<screen>BG_INTRO</screen>\n"
+        "<ui_action>CLICK 0.78 0.72</ui_action>"
+    )
+    fixed = apply_lobby_safety_guardrail(mistagged, phase="lobby")
+    assert fixed.screen == "BG_LOBBY"
+    assert (fixed.x1, fixed.y1) == BG_LOBBY_PLAY_COORDS
+
+
+def test_auto_focus_hearthstone_and_hero_select_game_over_transitions(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from nano_areal.battlegrounds.duplex import (
+        GAME_OVER_CONTINUE_COORDS,
+        apply_lobby_safety_guardrail,
+        parse_ui_action,
+    )
+    from nano_areal.battlegrounds.executor import (
+        VMRemoteExecutor,
+        activate_hearthstone_app,
+        is_local_vm_url,
+    )
+    from nano_areal.battlegrounds.power_log import DiscoverOption
+
+    # 1. Local vs remote VM URL detection
+    assert is_local_vm_url("http://127.0.0.1:8765") is True
+    assert is_local_vm_url("http://localhost:8765") is True
+    assert is_local_vm_url("http://192.168.64.5:8765") is False
+    assert VMRemoteExecutor is VMHttpExecutor
+
+    # 2. activate_hearthstone_app runs non-blocking `open -a` when unfocused, skips
+    #    subprocess when Hearthstone is already frontmost
+    spawned_cmds: list[tuple[str, ...]] = []
+    frontmost_state = {"name": "Orca"}
+
+    class _FakeProc:
+        returncode = 0
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _fake_exec(*args: str, **_kwargs: Any) -> _FakeProc:
+        spawned_cmds.append(tuple(args))
+        return _FakeProc()
+
+    monkeypatch.setattr("nano_areal.battlegrounds.executor.sys.platform", "darwin")
+    monkeypatch.setattr(
+        "nano_areal.battlegrounds.executor.get_frontmost_app_name",
+        lambda: frontmost_state["name"],
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+    async def _test_focus() -> None:
+        ok = await activate_hearthstone_app(
+            app_paths=("/nonexistent/Hearthstone.app",), settle_s=0.0
+        )
+        assert ok is True
+        assert spawned_cmds == [("open", "-a", "Hearthstone")]
+
+        # Already frontmost -> no subprocess spawned
+        frontmost_state["name"] = "Hearthstone"
+        ok2 = await activate_hearthstone_app(settle_s=0.0)
+        assert ok2 is True
+        assert len(spawned_cmds) == 1
+
+        # VMHttpExecutor with auto_focus_hearthstone=True focuses before /click
+        frontmost_state["name"] = "Orca"
+
+        def _vm_transport(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"ok": True, "interrupted": False})
+
+        ex = VMHttpExecutor(
+            "http://127.0.0.1:8765",
+            auto_focus_hearthstone=True,
+            focus_throttle_s=3.0,
+        )
+        await ex.aclose()
+        ex._client = httpx.AsyncClient(
+            base_url="http://127.0.0.1:8765",
+            transport=httpx.MockTransport(_vm_transport),
+        )
+        try:
+            res = await ex.click(640.0, 360.0)
+            assert res.ok is True
+            assert len(spawned_cmds) == 2
+        finally:
+            await ex.aclose()
+
+        # Remote VM URL defaults to auto_focus_hearthstone=False
+        remote_ex = VMHttpExecutor("http://192.168.64.5:8765")
+        assert remote_ex.auto_focus_hearthstone is False
+        await remote_ex.aclose()
+
+    asyncio.run(_test_focus())
+
+    # 3. HERO_SELECT DISCOVER emits 2 clicks: hero portrait + Confirm (确认)
+    hero_state = BattlegroundsState(
+        turn=0,
+        phase="hero_select",
+        discover_options=[
+            DiscoverOption(101, "TB_BaconShop_HERO_22", "The Lich King", 0, "HERO"),
+            DiscoverOption(102, "TB_BaconShop_HERO_16", "A. F. Kay", 1, "HERO"),
+        ],
+    )
+    hero_actions = generate_legal_actions(hero_state)
+    geom = BoardGeometry()
+    cmds = action_to_commands(hero_actions[0], hero_state, geom)
+    assert len(cmds) == 2
+    assert cmds[0].kind == "click"
+    assert cmds[1].kind == "click"
+    assert cmds[1].x1 == pytest.approx(640.0)
+    assert cmds[1].y1 == pytest.approx(554.0)
+    assert "Confirm" in cmds[1].description
+
+    # 4. GAME_OVER banner & post-game POPUP click -> Click to Continue (0.50, 0.55)
+    go_raw = parse_ui_action(
+        "<think>Post-game placement banner showing 点击继续.</think>\n"
+        "<screen>GAME_OVER</screen>\n"
+        "<ui_action>CLICK 0.50 0.88</ui_action>"
+    )
+    go_guarded = apply_lobby_safety_guardrail(go_raw, phase="game_over")
+    assert go_guarded.kind == "click"
+    assert (go_guarded.x1, go_guarded.y1) == GAME_OVER_CONTINUE_COORDS
+    assert go_guarded.guardrail_applied is True
+
+    popup_post = parse_ui_action(
+        "<think>Click to continue banner at bottom.</think>\n"
+        "<screen>POPUP</screen>\n"
+        "<ui_action>CLICK 0.50 0.86</ui_action>"
+    )
+    popup_guarded = apply_lobby_safety_guardrail(popup_post, phase="game_over")
+    assert popup_guarded.kind == "click"
+    assert (popup_guarded.x1, popup_guarded.y1) == GAME_OVER_CONTINUE_COORDS
+    assert popup_guarded.guardrail_applied is True
+
+
+def test_visual_game_over_fallback_stale_resume_live_turns_and_buy_play(
+    tmp_path: Path,
+):
+    import os
+    import sqlite3
+
+    from nano_areal.battlegrounds.duplex import (
+        GAME_OVER_CONTINUE_COORDS,
+        DuplexStreamController,
+        extract_placement_from_text,
+    )
+
+    # 1. Placement extraction & CONCEDED game_over parsing
+    assert extract_placement_from_text("Desaturated crest shows 第七名 (+0).") == 7
+    assert extract_placement_from_text("Finished 1st place victory!") == 1
+    assert extract_placement_from_text("You placed #4 in Battlegrounds") == 4
+    assert extract_placement_from_text("Still recruiting in tavern") is None
+
+    parser = PowerLogParser()
+    parser.feed_lines(REALISTIC_POWER_LOG.splitlines())
+    evs = parser.feed_line(
+        _gs("TAG_CHANGE Entity=TestHero tag=PLAYSTATE value=CONCEDED")
+    )
+    assert any(ev.kind == "game_over" for ev in evs)
+    assert parser.state.phase == "game_over"
+
+    # 2. PowerLogTailer skips stale (>120s unmodified) unfinished games on startup
+    stale_log = tmp_path / "stale_Power.log"
+    stale_log.write_text(REALISTIC_POWER_LOG, encoding="utf-8")
+    old_mtime = time.time() - 300.0
+    os.utime(stale_log, (old_mtime, old_mtime))
+    stale_tailer = PowerLogTailer(stale_log, from_end=True, stale_game_seconds=120.0)
+    assert stale_tailer.poll_once() == []
+    assert stale_tailer.state.phase == "lobby"
+
+    # 3. Shop includes BATTLEGROUND_SPELL cards; BUY targets hero (0.50, 0.77) and
+    #    VMHttpExecutor uses reliable click-pickup + click-drop
+    spell_shop_log = "\n".join(
+        [
+            REALISTIC_POWER_LOG.rstrip("\n"),
+            _gs("FULL_ENTITY - Creating ID=80 CardID=BG28_500"),
+            _gs("    tag=CONTROLLER value=2"),
+            _gs("    tag=CARDTYPE value=BATTLEGROUND_SPELL"),
+            _gs("    tag=ZONE value=PLAY"),
+            _gs("    tag=ZONE_POSITION value=3"),
+            _gs("    tag=COST value=2"),
+        ]
+    )
+    sp_parser = PowerLogParser()
+    sp_parser.feed_lines(spell_shop_log.splitlines())
+    sp_state = sp_parser.state
+    assert len(sp_state.shop) == 3
+    assert sp_state.shop[2].card_type == "BATTLEGROUND_SPELL"
+
+    geom = BoardGeometry()
+    assert geom.hand_buy_drop_zone() == Point(640.0, 554.4)
+    buy_actions = [
+        a for a in generate_legal_actions(sp_state) if a.action_type == "BUY"
+    ]
+    assert len(buy_actions) == 3
+    assert buy_actions[0].params["shop_count"] == 3
+    buy_cmds = action_to_commands(buy_actions[0], sp_state, geom)
+    assert len(buy_cmds) == 1
+    assert (buy_cmds[0].x2, buy_cmds[0].y2) == (640.0, 554.4)
+    expected_slot0 = geom.shop_slot(0, 3)
+    assert (buy_cmds[0].x1, buy_cmds[0].y1) == (expected_slot0.x, expected_slot0.y)
+
+    # Verify VMHttpExecutor uses click-pickup + click-drop for BUY & PLAY
+    vm_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _pickup_transport(request: httpx.Request) -> httpx.Response:
+        vm_calls.append((request.url.path, json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(200, json={"ok": True, "interrupted": False})
+
+    async def _test_pickup_drop() -> None:
+        ex = VMHttpExecutor("http://127.0.0.1:8765", auto_focus_hearthstone=False)
+        ex.pickup_drop_delay_s = 0.0
+        await ex.aclose()
+        ex._client = httpx.AsyncClient(
+            base_url="http://127.0.0.1:8765",
+            transport=httpx.MockTransport(_pickup_transport),
+        )
+        try:
+            res = await ex.execute_action(buy_actions[0], sp_state)
+            assert res.ok is True
+            assert res.detail.get("pickup_drop") is True
+            assert [c[0] for c in vm_calls] == ["/click", "/click"]
+            assert (vm_calls[0][1]["x"], vm_calls[0][1]["y"]) == (
+                expected_slot0.x,
+                expected_slot0.y,
+            )
+            assert (vm_calls[1][1]["x"], vm_calls[1][1]["y"]) == (640.0, 554.4)
+        finally:
+            await ex.aclose()
+
+    asyncio.run(_test_pickup_drop())
+
+    # 4. Live end-to-end test:
+    #    - Starts with placeholder hero (Bartender Bob / TB_BaconShop_HERO_PH),
+    #      then resolves to Mr. Bigglesworth (TB_BaconShop_HERO_70) -> bg_matches!
+    #    - Persists bg_turns IMMEDIATELY during live recruiting turn!
+    #    - Enters combat and freezes Power.log (NO STATE=COMPLETE / NO PLAYSTATE=LOST)
+    #      with PLAYER_LEADERBOARD_PLACE=7 -> after power_idle_check_s, visual check
+    #      detects GAME_OVER ("第七名"), clicks (0.20, 0.50) twice, finalizes match with
+    #      placement=7 and hero="Mr. Bigglesworth", and returns trajectory rewards!
+    live_log = tmp_path / "live_elim_Power.log"
+    placeholder_start = "\n".join(
+        [
+            _gs("CREATE_GAME"),
+            _gs("    GameEntity EntityID=1"),
+            _gs("        tag=CARDTYPE value=GAME"),
+            _gs("        tag=TURN value=1"),
+            _gs("        tag=STEP value=MAIN_ACTION"),
+            _gs("    Player EntityID=2 PlayerID=1 GameAccountId=[hi=1 lo=1]"),
+            _gs("        tag=RESOURCES value=3"),
+            _gs("        tag=PLAYER_TECH_LEVEL value=1"),
+            _gs("    Player EntityID=3 PlayerID=2 GameAccountId=[hi=0 lo=0]"),
+            _gs("PlayerID=1, PlayerName=TestHero", "GameState.DebugPrintGame"),
+            _gs("PlayerID=2, PlayerName=Bartender Bob", "GameState.DebugPrintGame"),
+            _gs("FULL_ENTITY - Creating ID=64 CardID=TB_BaconShop_HERO_PH"),
+            _gs("    tag=CONTROLLER value=1"),
+            _gs("    tag=CARDTYPE value=HERO"),
+            _gs("    tag=HEALTH value=30"),
+            _gs("    tag=ZONE value=PLAY"),
+            _gs("FULL_ENTITY - Creating ID=70 CardID=CFM_315"),
+            _gs("    tag=CONTROLLER value=2"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs("    tag=ATK value=1"),
+            _gs("    tag=HEALTH value=1"),
+            _gs("    tag=COST value=3"),
+            _gs("    tag=ZONE value=PLAY"),
+            _gs("    tag=ZONE_POSITION value=1"),
+        ]
+    ) + "\n"
+    live_log.write_text(placeholder_start, encoding="utf-8")
+
+    class _EliminationMockHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            user_content = body["messages"][-1]["content"]
+            user_text = (
+                "\n".join(b["text"] for b in user_content if b.get("type") == "text")
+                if isinstance(user_content, list)
+                else str(user_content)
+            )
+            if "Current UI phase:" in user_text:
+                content = (
+                    "<think>End-of-match crest showing 第七名 and +0.</think>\n"
+                    "<screen>GAME_OVER</screen>\n"
+                    "<ui_action>CLICK 0.20 0.50</ui_action>"
+                )
+            else:
+                content = (
+                    "<think>Buy minion to build board.</think>\n<action>0</action>"
+                )
+            payload = {
+                "id": f"chatcmpl-elim-{uuid.uuid4().hex[:8]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.get("model", "default"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                        "logprobs": {"content": []},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 40,
+                    "completion_tokens": 10,
+                    "total_tokens": 50,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    elim_srv = ThreadingHTTPServer(("127.0.0.1", 0), _EliminationMockHandler)
+    elim_port = elim_srv.server_address[1]
+    elim_thread = threading.Thread(target=elim_srv.serve_forever, daemon=True)
+    elim_thread.start()
+
+    db_path = tmp_path / "live_elim.sqlite3"
+    remote_posts: list[tuple[str, str, dict[str, Any]]] = []
+    live_turn_count_before_finalize = {"count": 0}
+
+    def _remote_capture(request: httpx.Request) -> httpx.Response:
+        table = request.url.path.rsplit("/", 1)[-1]
+        remote_posts.append(
+            (request.method, table, json.loads(request.content.decode("utf-8")))
+        )
+        return httpx.Response(201)
+
+    class _ElimExecutor(DryRunExecutor):
+        def __init__(self, path: Path):
+            super().__init__()
+            self.path = path
+            self.dismiss_clicks: list[tuple[float, float]] = []
+            self._in_match = False
+
+        async def click(self, x: float, y: float) -> Any:
+            res = await super().click(x, y)
+            if not self._in_match:
+                self.dismiss_clicks.append((x, y))
+            return res
+
+        async def execute_action(self, action: Any, state: Any) -> Any:
+            self._in_match = True
+            try:
+                res = await super().execute_action(action, state)
+            finally:
+                self._in_match = False
+            # Resolve real hero + record 7th place + enter frozen fatal combat
+            # (NO STATE=COMPLETE and NO PLAYSTATE=LOST!)
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    "\n".join(
+                        [
+                            _gs(
+                                "FULL_ENTITY - Creating ID=103 "
+                                "CardID=TB_BaconShop_HERO_70"
+                            ),
+                            _gs("    tag=CONTROLLER value=1"),
+                            _gs("    tag=CARDTYPE value=HERO"),
+                            _gs("    tag=HEALTH value=30"),
+                            _gs("    tag=ZONE value=PLAY"),
+                            _gs("TAG_CHANGE Entity=TestHero tag=HERO_ENTITY value=103"),
+                            _gs(
+                                "TAG_CHANGE Entity=[entityName=Mr. Bigglesworth "
+                                "id=103 zone=PLAY zonePos=0 "
+                                "cardId=TB_BaconShop_HERO_70 player=1] "
+                                "tag=PLAYER_LEADERBOARD_PLACE value=7"
+                            ),
+                            _gs(
+                                "TAG_CHANGE Entity=TestHero tag=BACON_IN_COMBAT value=1"
+                            ),
+                        ]
+                    )
+                    + "\n"
+                )
+            return res
+
+    async def _run_elim_match() -> dict[str, float]:
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(_remote_capture))
+        tel = SupabaseTelemetryClient(
+            db_path,
+            supabase_url="https://example.supabase.co",
+            service_role_key="test-key",
+            http_client=mock_http,
+        )
+        tailer = PowerLogTailer(live_log, poll_interval_s=0.01, from_end=False)
+        ex = _ElimExecutor(live_log)
+        ctrl = DuplexStreamController(ex, tailer=tailer, capture_hz=20.0)
+        agent = BattlegroundsAgent(
+            executor=ex,
+            tailer=tailer,
+            telemetry=tel,
+            duplex_enabled=True,
+            duplex_controller=ctrl,
+            visual_ui_grounding=True,
+            action_settle_s=0.02,
+            power_idle_check_s=0.08,
+        )
+        # Spy on _finalize_match to verify bg_turns was ALREADY populated mid-match!
+        orig_finalize = agent._finalize_match
+
+        async def _spy_finalize(**kwargs: Any) -> dict[str, float]:
+            with sqlite3.connect(db_path) as conn:
+                live_turn_count_before_finalize["count"] = int(
+                    conn.execute("SELECT COUNT(*) FROM bg_turns").fetchone()[0]
+                )
+            return await orig_finalize(**kwargs)
+
+        agent._finalize_match = _spy_finalize  # type: ignore[method-assign]
+        try:
+            rewards = await agent.run(
+                {"mode": "vm"},
+                base_url=f"http://127.0.0.1:{elim_port}/v1",
+                api_key="test-key",
+            )
+            # Dismissed GAME_OVER crest with two clicks at (0.20, 0.50)
+            assert len(ex.dismiss_clicks) == 2
+            gx, gy = GAME_OVER_CONTINUE_COORDS
+            for cx, cy in ex.dismiss_clicks:
+                nx = (cx - ex.geometry.offset_x) / ex.geometry.width
+                ny = (cy - ex.geometry.offset_y) / ex.geometry.height
+                assert nx == pytest.approx(gx, abs=0.01)
+                assert ny == pytest.approx(gy, abs=0.01)
+            assert agent.last_match_summary is not None
+            assert agent.last_match_summary.placement == 7
+            assert agent.last_match_summary.hero_card_id == "TB_BaconShop_HERO_70"
+            return rewards
+        finally:
+            await tel.aclose()
+            await mock_http.aclose()
+
+    try:
+        rewards = asyncio.run(_run_elim_match())
+    finally:
+        elim_srv.shutdown()
+        elim_srv.server_close()
+        elim_thread.join(timeout=5)
+
+    assert len(rewards) == 1
+    assert live_turn_count_before_finalize["count"] == 1
+    # Verify SQLite has 1 non-duplicated bg_turns row and resolved hero in bg_matches
+    with sqlite3.connect(db_path) as conn:
+        turns_rows = conn.execute(
+            "SELECT think_text, step_reward FROM bg_turns"
+        ).fetchall()
+        assert len(turns_rows) == 1
+        assert "Buy minion" in turns_rows[0][0]
+        match_row = conn.execute(
+            "SELECT hero_card_id, placement, ended_at FROM bg_matches"
+        ).fetchone()
+        assert match_row is not None
+        assert match_row[0] == "TB_BaconShop_HERO_70"
+        assert match_row[1] == 7
+        assert match_row[2] is not None
+    # Verify Supabase received live POST bg_turns and PATCH bg_turns (no duplicate POST)
+    turn_posts = [p for p in remote_posts if p[0] == "POST" and p[1] == "bg_turns"]
+    turn_patches = [p for p in remote_posts if p[0] == "PATCH" and p[1] == "bg_turns"]
+    assert len(turn_posts) == 1
+    assert len(turn_patches) == 1
+    # Verify bg_matches was updated as soon as real hero resolved
+    match_posts = [p[2] for p in remote_posts if p[1] == "bg_matches"]
+    assert any(m.get("hero_card_id") == "TB_BaconShop_HERO_70" for m in match_posts)
+
+
+def test_multicycle_zero_traj_continue_2confirm_gameover_stuck_discover_and_subsample(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+
+    import torch
+
+    from nano_areal.archon.trainer import Trajectory
+    from nano_areal.battlegrounds.duplex import DuplexStreamController
+    from nano_areal.battlegrounds.power_log import DiscoverOption
+    from scripts.run_bg_online_rl import (
+        build_arg_parser,
+        run_online_rl,
+        subsample_trajectories,
+    )
+
+    # 1. --max-trajs-per-step CLI default & subsample_trajectories()
+    parser = build_arg_parser()
+    assert parser.parse_args([]).max_trajs_per_step == 16
+    assert parser.parse_args(["--max-trajs-per-step", "8"]).max_trajs_per_step == 8
+
+    def _mk_traj(idx: int, reward: float) -> Trajectory:
+        return Trajectory(
+            input_ids=torch.tensor([idx, idx + 1, idx + 2], dtype=torch.long),
+            response_mask=torch.tensor([0.0, 1.0, 1.0], dtype=torch.float32),
+            reward=reward,
+            policy_version=0,
+            group_id=f"g{idx // 10}",
+            old_log_probs=torch.tensor([0.0, -0.2, -0.3], dtype=torch.float32),
+        )
+
+    batch_40 = [_mk_traj(i, float(i) / 40.0) for i in range(40)]
+    sub_16 = subsample_trajectories(batch_40, 16)
+    assert len(sub_16) == 16
+    assert int(sub_16[0].input_ids[0].item()) == 0
+    assert int(sub_16[-1].input_ids[0].item()) == 39
+    # Unlimited (0) keeps all
+    assert len(subsample_trajectories(batch_40, 0)) == 40
+
+    # Reward-contrast preservation when only one interior trajectory differs
+    flat_with_spike = [_mk_traj(i, 0.0) for i in range(10)]
+    flat_with_spike[2] = _mk_traj(2, 1.0)
+    sub_4 = subsample_trajectories(flat_with_spike, 4)
+    assert len(sub_4) == 4
+    assert len({round(t.reward, 4) for t in sub_4}) > 1
+
+    # 2. Multi-cycle live runner continues cleanly on 0-trajectory stale episodes
+    #    (does NOT break early; completes all max_cycles=2 training steps)
+    episode_seq = [
+        # Cycle 1 Episode 1: 2 valid trajectories -> trains Step 1
+        [
+            SimpleNamespace(
+                input_ids=torch.tensor([1, 2, 3], dtype=torch.long),
+                response_mask=torch.tensor([0.0, 1.0, 1.0], dtype=torch.float32),
+                reward=0.4,
+                logprobs=torch.tensor([0.0, -0.2, -0.2], dtype=torch.float32),
+                truncated=False,
+                pixel_values=None,
+                image_grid_thw=None,
+            ),
+            SimpleNamespace(
+                input_ids=torch.tensor([4, 5, 6], dtype=torch.long),
+                response_mask=torch.tensor([0.0, 1.0, 1.0], dtype=torch.float32),
+                reward=0.8,
+                logprobs=torch.tensor([0.0, -0.2, -0.2], dtype=torch.float32),
+                truncated=False,
+                pixel_values=None,
+                image_grid_thw=None,
+            ),
+        ],
+        # Cycle 2 Episode 1: 0 trajectories (stale match ended during Step 1 training!)
+        [],
+        # Cycle 2 Episode 2: 2 valid trajectories -> trains Step 2
+        [
+            SimpleNamespace(
+                input_ids=torch.tensor([7, 8, 9], dtype=torch.long),
+                response_mask=torch.tensor([0.0, 1.0, 1.0], dtype=torch.float32),
+                reward=-0.2,
+                logprobs=torch.tensor([0.0, -0.2, -0.2], dtype=torch.float32),
+                truncated=False,
+                pixel_values=None,
+                image_grid_thw=None,
+            ),
+            SimpleNamespace(
+                input_ids=torch.tensor([10, 11, 12], dtype=torch.long),
+                response_mask=torch.tensor([0.0, 1.0, 1.0], dtype=torch.float32),
+                reward=0.6,
+                logprobs=torch.tensor([0.0, -0.2, -0.2], dtype=torch.float32),
+                truncated=False,
+                pixel_values=None,
+                image_grid_thw=None,
+            ),
+        ],
+    ]
+    seen_drain_flags: list[bool] = []
+    train_batch_sizes: list[int] = []
+
+    async def _fake_start_mlx(**_kw: Any) -> tuple[Any, Any]:
+        return (None, None)
+
+    def _fake_stop_mlx(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    class _FakeProxy:
+        def __init__(self, *_a: Any, **_kw: Any):
+            self.expected_policy_version = 0
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    class _FakeWorkflow:
+        def __init__(self, agent: Any, *_a: Any, **_kw: Any):
+            self.agent = agent
+
+        async def arun_episode(self, data: dict[str, Any]) -> list[Any]:
+            seen_drain_flags.append(bool(data.get("drain_stale_log")))
+            trajs = episode_seq.pop(0) if episode_seq else []
+            self.agent.last_match_summary = SimpleNamespace(
+                placement=3 if trajs else None,
+                step_turns=[1] * len(trajs),
+                response_ids=[f"r{i}" for i in range(len(trajs))],
+            )
+            return trajs
+
+    def _fake_lora_update(**kw: Any) -> dict[str, Any]:
+        train_batch_sizes.append(len(kw["trajectories"]))
+        out_peft = tmp_path / f"peft_v{kw['next_version']}"
+        out_peft.mkdir(parents=True, exist_ok=True)
+        return {
+            "peft_dir": str(out_peft),
+            "policy_loss": -0.01,
+            "kl_divergence": 0.001,
+            "avg_reward": 0.5,
+            "avg_advantage": 0.0,
+            "duration_seconds": 0.1,
+            "peak_memory_gb": 1.0,
+        }
+
+    orig_sleep = asyncio.sleep
+
+    async def _fast_sleep(_s: float) -> None:
+        await orig_sleep(0)
+
+    monkeypatch.setattr("scripts.run_bg_online_rl._start_mlx_server", _fake_start_mlx)
+    monkeypatch.setattr("scripts.run_bg_online_rl._stop_mlx_server", _fake_stop_mlx)
+    monkeypatch.setattr("scripts.run_bg_online_rl.OpenAIProxyServer", _FakeProxy)
+    monkeypatch.setattr("scripts.run_bg_online_rl.OpenAIProxyWorkflow", _FakeWorkflow)
+    monkeypatch.setattr(
+        "scripts.run_bg_online_rl.run_bounded_lora_update", _fake_lora_update
+    )
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained",
+        lambda *_a, **_kw: SimpleNamespace(),
+    )
+    monkeypatch.setattr("scripts.run_bg_online_rl.asyncio.sleep", _fast_sleep)
+
+    dummy_log = tmp_path / "runner_Power.log"
+    dummy_log.write_text("", encoding="utf-8")
+    run_args = parser.parse_args(
+        [
+            "--mode",
+            "vm",
+            "--power-log",
+            str(dummy_log),
+            "--update-every-matches",
+            "1",
+            "--max-cycles",
+            "2",
+            "--max-trajs-per-step",
+            "1",
+            "--output",
+            str(tmp_path / "run_out"),
+        ]
+    )
+    summary = asyncio.run(run_online_rl(run_args))
+    monkeypatch.undo()
+
+    assert summary["cycles_completed"] == 2
+    assert len(summary["training_steps"]) == 2
+    assert summary["matches_completed"] == 2
+    assert seen_drain_flags == [True, True, True]
+    assert train_batch_sizes == [1, 1]
+
+    # PowerLogTailer.drain_stale_if_ended drains leftover game_over appended on pause
+    pause_log = tmp_path / "pause_Power.log"
+    pause_log.write_text(REALISTIC_POWER_LOG, encoding="utf-8")
+    pause_tailer = PowerLogTailer(pause_log, from_end=True)
+    pause_tailer.poll_once()
+    assert pause_tailer.state.phase == "recruiting"
+    with pause_log.open("a", encoding="utf-8") as fh:
+        fh.write("\n" + REALISTIC_POWER_LOG_PHASE2)
+    assert pause_tailer.drain_stale_if_ended() is True
+    assert pause_tailer.state.phase == "game_over"
+    assert pause_tailer.poll_once() == []
+
+    # 3. 5+ discover slots + Stuck DISCOVER recovery (Confirm on #2, clear after #3)
+    geom = BoardGeometry()
+    pts_6 = [geom.discover_slot(i, 6) for i in range(6)]
+    assert all(pts_6[i].x < pts_6[i + 1].x for i in range(5))
+    assert pts_6[0].x >= 180.0 and pts_6[-1].x <= 1100.0
+
+    disc_log = tmp_path / "stuck_disc_Power.log"
+    stuck_disc_lines = "\n".join(
+        [
+            REALISTIC_POWER_LOG.rstrip("\n"),
+            _gs("FULL_ENTITY - Creating ID=201 CardID=BG31_001"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs("FULL_ENTITY - Creating ID=202 CardID=BG31_002"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs("FULL_ENTITY - Creating ID=203 CardID=BG31_003"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs("FULL_ENTITY - Creating ID=204 CardID=BG31_004"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs("FULL_ENTITY - Creating ID=205 CardID=BG31_005"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs(
+                "id=99 Player=TestHero TaskList=20 ChoiceType=GENERAL "
+                "CountMin=1 CountMax=1",
+                "GameState.DebugPrintEntityChoices",
+            ),
+            _gs(
+                "  Entities[0]=[entityName=Timewarped Elise id=201 "
+                "zone=SETASIDE zonePos=0 cardId=BG31_001 player=1]",
+                "GameState.DebugPrintEntityChoices",
+            ),
+            _gs(
+                "  Entities[1]=[entityName=Opt2 id=202 zone=SETASIDE "
+                "zonePos=0 cardId=BG31_002 player=1]",
+                "GameState.DebugPrintEntityChoices",
+            ),
+            _gs(
+                "  Entities[2]=[entityName=Opt3 id=203 zone=SETASIDE "
+                "zonePos=0 cardId=BG31_003 player=1]",
+                "GameState.DebugPrintEntityChoices",
+            ),
+            _gs(
+                "  Entities[3]=[entityName=Opt4 id=204 zone=SETASIDE "
+                "zonePos=0 cardId=BG31_004 player=1]",
+                "GameState.DebugPrintEntityChoices",
+            ),
+            _gs(
+                "  Entities[4]=[entityName=Opt5 id=205 zone=SETASIDE "
+                "zonePos=0 cardId=BG31_005 player=1]",
+                "GameState.DebugPrintEntityChoices",
+            ),
+        ]
+    ) + "\n"
+    disc_log.write_text(stuck_disc_lines, encoding="utf-8")
+
+    # 4. Visual GAME_OVER requires 2 consecutive confirmations (rejects 1st false pos)
+    visual_checks = {"count": 0}
+    actions_chosen: list[str] = []
+
+    class _DiscoverAndFalseGameOverHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            user_content = body["messages"][-1]["content"]
+            user_text = (
+                "\n".join(b["text"] for b in user_content if b.get("type") == "text")
+                if isinstance(user_content, list)
+                else str(user_content)
+            )
+            if "Current UI phase: game_over" in user_text:
+                visual_checks["count"] += 1
+                if visual_checks["count"] == 1:
+                    # Single transient false-positive GAME_OVER during dark animation!
+                    content = (
+                        "<think>Dark screen looks like 8th place.</think>\n"
+                        "<screen>GAME_OVER</screen>\n"
+                        "<ui_action>CLICK 0.20 0.50</ui_action>"
+                    )
+                else:
+                    # 2nd confirmation sees IN_MATCH -> must reject false positive!
+                    content = (
+                        "<think>Back to active board, still in match.</think>\n"
+                        "<screen>IN_MATCH</screen>\n"
+                        "<ui_action>WAIT</ui_action>"
+                    )
+            elif "Current UI phase:" in user_text:
+                content = (
+                    "<think>Active board, no popup.</think>\n"
+                    "<screen>IN_MATCH</screen>\n"
+                    "<ui_action>WAIT</ui_action>"
+                )
+            else:
+                chosen_id = 0
+                chosen_label = "0"
+                for line in user_text.splitlines():
+                    if line.startswith("[") and "] END_TURN" in line:
+                        chosen_id = int(line.split("]")[0][1:])
+                        chosen_label = "END_TURN"
+                        break
+                    if line.startswith("[0] DISCOVER"):
+                        chosen_id = 0
+                        chosen_label = "DISCOVER"
+                actions_chosen.append(chosen_label)
+                content = (
+                    f"<think>Pick {chosen_label}.</think>\n"
+                    f"<action>{chosen_id}</action>"
+                )
+
+            payload = {
+                "id": f"chatcmpl-disc-{uuid.uuid4().hex[:8]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.get("model", "default"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                        "logprobs": {"content": []},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 40,
+                    "completion_tokens": 10,
+                    "total_tokens": 50,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    disc_srv = ThreadingHTTPServer(("127.0.0.1", 0), _DiscoverAndFalseGameOverHandler)
+    disc_port = disc_srv.server_address[1]
+    disc_thread = threading.Thread(target=disc_srv.serve_forever, daemon=True)
+    disc_thread.start()
+
+    class _DiscoverAndCombatExecutor(DryRunExecutor):
+        def __init__(self, path: Path):
+            super().__init__()
+            self.path = path
+            self.confirm_clicks = 0
+            self._saw_end_turn = False
+
+        async def click(self, x: float, y: float) -> Any:
+            res = await super().click(x, y)
+            nx = (x - self.geometry.offset_x) / self.geometry.width
+            ny = (y - self.geometry.offset_y) / self.geometry.height
+            if abs(nx - 0.50) < 0.02 and abs(ny - 0.78) < 0.02:
+                self.confirm_clicks += 1
+            return res
+
+        async def execute_action(self, action: Any, state: Any) -> Any:
+            res = await super().execute_action(action, state)
+            if action.action_type == "END_TURN" and not self._saw_end_turn:
+                self._saw_end_turn = True
+                # Enter combat so Power.log goes idle and triggers visual checks
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write(
+                        _gs("TAG_CHANGE Entity=TestHero tag=BACON_IN_COMBAT value=1")
+                        + "\n"
+                    )
+            return res
+
+    async def _run_disc_and_false_go() -> None:
+        tailer = PowerLogTailer(disc_log, poll_interval_s=0.01, from_end=False)
+        ex = _DiscoverAndCombatExecutor(disc_log)
+        ctrl = DuplexStreamController(ex, tailer=tailer, capture_hz=20.0)
+        agent = BattlegroundsAgent(
+            executor=ex,
+            tailer=tailer,
+            duplex_enabled=True,
+            duplex_controller=ctrl,
+            visual_ui_grounding=True,
+            action_settle_s=0.02,
+            power_idle_check_s=0.06,
+            visual_gameover_confirm_delay_s=0.02,
+            visual_gameover_confirmations=2,
+        )
+
+        # Finish the match cleanly with 1st-place WON right after 2nd visual check
+        async def _finish_after_rejection() -> None:
+            while visual_checks["count"] < 2:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.03)
+            with disc_log.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    _gs("TAG_CHANGE Entity=TestHero tag=PLAYSTATE value=WON") + "\n"
+                )
+
+        finisher = asyncio.create_task(_finish_after_rejection())
+        try:
+            await agent.run(
+                {"mode": "vm"},
+                base_url=f"http://127.0.0.1:{disc_port}/v1",
+                api_key="test-key",
+            )
+        finally:
+            await finisher
+
+        # Stuck DISCOVER attempted 3 times (with Confirm click on #2), then cleared
+        # and proceeded to END_TURN!
+        assert actions_chosen.count("DISCOVER") == 3
+        assert "END_TURN" in actions_chosen
+        assert ex.confirm_clicks == 1
+        # Single transient GAME_OVER check was REJECTED (match won as 1st place!)
+        assert visual_checks["count"] >= 2
+        assert agent.last_match_summary is not None
+        assert agent.last_match_summary.placement == 1
+
+    try:
+        asyncio.run(_run_disc_and_false_go())
+    finally:
+        disc_srv.shutdown()
+        disc_srv.server_close()
+        disc_thread.join(timeout=5)
+    # Silence unused import check for DiscoverOption by checking 5-opt signature
+    assert DiscoverOption(201, "BG31_001", "Timewarped Elise", 0, "MINION").index == 0
+
+
+def test_compact_multimodal_proxy_80_turns_skip_rl_and_popup_auto_dismiss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import torch
+    from openai import AsyncOpenAI
+    from openai.types.chat import ChatCompletion
+
+    from nano_areal.battlegrounds.duplex import (
+        GAME_OVER_CONTINUE_COORDS,
+        POPUP_DISMISS_COORDS,
+        DuplexStreamController,
+        apply_lobby_safety_guardrail,
+        parse_ui_action,
+    )
+    from nano_areal.engine.proxy import (
+        ADMIN_KEY,
+        OpenAIProxyClient,
+        OpenAIProxyServer,
+        ProxySession,
+    )
+    from nano_areal.engine.types import (
+        InteractionRecord,
+        load_tensor_file,
+        save_tensor_file,
+    )
+    from scripts.run_bg_online_rl import build_arg_parser, run_online_rl
+
+    # 1. Auto-dismiss POPUP (Daily Quests 你的任务) on WAIT or danger-zone click
+    assert POPUP_DISMISS_COORDS == (0.50, 0.12)
+    quest_wait = parse_ui_action(
+        "<think>Daily quests overlay 你的任务 is shown.</think>\n"
+        "<screen>POPUP</screen>\n"
+        "<ui_action>WAIT</ui_action>"
+    )
+    for phase in ("lobby", "game_over", "recruiting"):
+        dismissed = apply_lobby_safety_guardrail(quest_wait, phase=phase)
+        assert dismissed.valid is True
+        assert dismissed.kind == "click"
+        assert (dismissed.x1, dismissed.y1) == POPUP_DISMISS_COORDS
+        assert dismissed.screen == "POPUP"
+        assert dismissed.guardrail_applied is True
+
+    # Safe explicit non-danger click on POPUP passes through untouched
+    safe_popup_click = parse_ui_action(
+        "<think>Click centered claim button.</think>\n"
+        "<screen>POPUP</screen>\n"
+        "<ui_action>CLICK 0.50 0.50</ui_action>"
+    )
+    passthrough = apply_lobby_safety_guardrail(safe_popup_click, phase="lobby")
+    assert passthrough.kind == "click"
+    assert (passthrough.x1, passthrough.y1) == (0.50, 0.50)
+    assert passthrough.guardrail_applied is False
+
+    # Post-game POPUP danger-zone click still redirects to GAME_OVER_CONTINUE_COORDS
+    post_popup = parse_ui_action(
+        "<think>Bottom banner.</think>\n"
+        "<screen>POPUP</screen>\n"
+        "<ui_action>CLICK 0.50 0.88</ui_action>"
+    )
+    post_guarded = apply_lobby_safety_guardrail(post_popup, phase="game_over")
+    assert (post_guarded.x1, post_guarded.y1) == GAME_OVER_CONTINUE_COORDS
+
+    # 2. Stress test: 80 realistic (960, 1536) float32 multimodal interactions
+    #    /rl/end_session + /export_trajectories must finish < 1s & payload < 10 MB!
+    async def _run_80_multimodal_stress() -> None:
+        server = OpenAIProxyServer("http://localhost/v1", None)
+        session = ProxySession("stress-80", "stress-key")
+        server._sessions[session.session_id] = session
+        server._key_to_session[session.api_key] = session.session_id
+
+        sample_px = torch.linspace(-1.0, 1.0, 960 * 1536, dtype=torch.float32).reshape(
+            960, 1536
+        )
+        grid = torch.tensor([[1, 24, 40]], dtype=torch.long)
+        sdir = server._session_tensor_dir(session.session_id)
+        spilled_paths: list[Path] = []
+        for idx in range(80):
+            ref = save_tensor_file(sample_px, sdir, stem=f"pv_{idx}")
+            spilled_paths.append(Path(ref["path"]))
+            rid = f"turn-{idx}"
+            session.interactions[rid] = InteractionRecord(
+                response_id=rid,
+                input_ids=list(range(1200)),
+                response_mask=[0] * 1140 + [1] * 60,
+                token_logprobs=[-0.15] * 60,
+                reward=0.1 * (idx % 5),
+                finish_reason="stop",
+                pixel_values=None,
+                pixel_values_ref=ref,
+                image_grid_thw=grid,
+            )
+            session.requests.append(
+                {
+                    "session_id": session.session_id,
+                    "status": "response-ready",
+                    "response_id": rid,
+                }
+            )
+            session._last_id = rid
+
+        # Measure raw HTTP payload sizes & elapsed time for end_session + export
+        t0 = time.perf_counter()
+        async with httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=server.app),
+        ) as http:
+            end_resp = await http.post(
+                "/rl/end_session",
+                headers={"Authorization": f"Bearer {session.api_key}"},
+            )
+            assert end_resp.status_code == 200
+            assert len(end_resp.content) < 100_000
+            end_json = end_resp.json()
+            assert end_json["ok"] is True
+            assert end_json["interaction_count"] == 80
+
+            exp_resp = await http.post(
+                "/export_trajectories",
+                headers={"Authorization": f"Bearer {ADMIN_KEY}"},
+                json={"session_id": session.session_id, "discount": 0.0},
+            )
+            assert exp_resp.status_code == 200
+            elapsed_s = time.perf_counter() - t0
+            export_bytes = len(exp_resp.content)
+            assert elapsed_s < 1.0, f"Export took {elapsed_s:.3f}s (>= 1.0s)"
+            assert export_bytes < 10 * 1024 * 1024, (
+                f"Export payload was {export_bytes} bytes (>= 10 MB)"
+            )
+            items = exp_resp.json()
+            assert len(items) == 80
+            assert items[0]["pixel_values"] is None
+            assert items[0]["pixel_values_ref"] is not None
+
+            # Verify exact bit-for-bit tensor reconstruction + cleanup
+            t_load0 = time.perf_counter()
+            first_loaded = load_tensor_file(items[0]["pixel_values_ref"], unlink=True)
+            assert torch.equal(first_loaded, sample_px)
+            assert not spilled_paths[0].exists()
+            for item in items[1:]:
+                loaded = load_tensor_file(item["pixel_values_ref"], unlink=True)
+                assert tuple(loaded.shape) == (960, 1536)
+            assert (time.perf_counter() - t_load0) < 1.0
+            assert all(not p.exists() for p in spilled_paths)
+
+    asyncio.run(_run_80_multimodal_stress())
+
+    # 3. X-Skip-RL-Record: 1 skips prepare_single_image & RL recording on lobby UI
+    async def _run_skip_rl_record() -> None:
+        processor_calls = {"count": 0}
+
+        def _proc_call(*_a: Any, **_kw: Any) -> dict[str, torch.Tensor]:
+            processor_calls["count"] += 1
+            return {
+                "input_ids": torch.tensor([[1, 2, 3]]),
+                "pixel_values": torch.ones((4, 24), dtype=torch.float32),
+                "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+            }
+
+        server = OpenAIProxyServer(
+            "http://localhost/v1",
+            None,
+            processor=SimpleNamespace(apply_chat_template=_proc_call),
+        )
+        call_idx = {"n": 0}
+
+        async def _fake_vllm_create(**_kw: Any) -> ChatCompletion:
+            call_idx["n"] += 1
+            if call_idx["n"] == 1:
+                # Lobby visual UI call (no nano_areal exact logprobs needed!)
+                payload = {
+                    "id": "lobby-ui-1",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "test",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": (
+                                    "<think>Daily quests popup.</think>\n"
+                                    "<screen>POPUP</screen>\n"
+                                    "<ui_action>WAIT</ui_action>"
+                                ),
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+            else:
+                # Real in-match decision with exact token IDs + logprobs
+                payload = {
+                    "id": "match-turn-1",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "test",
+                    "prompt_token_ids": [1, 2, 3],
+                    "usage": {
+                        "prompt_tokens": 3,
+                        "completion_tokens": 2,
+                        "total_tokens": 5,
+                    },
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "<think>Buy.</think>\n<action>0</action>",
+                            },
+                            "finish_reason": "stop",
+                            "token_ids": [4, 5],
+                            "logprobs": {
+                                "content": [
+                                    {
+                                        "token": "a",
+                                        "logprob": -0.1,
+                                        "top_logprobs": [],
+                                    },
+                                    {
+                                        "token": "b",
+                                        "logprob": -0.2,
+                                        "top_logprobs": [],
+                                    },
+                                ]
+                            },
+                        }
+                    ],
+                }
+            return ChatCompletion.model_validate(payload)
+
+        server._vllm = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=AsyncMock(side_effect=_fake_vllm_create)
+                )
+            )
+        )
+        server._tokenize_text = lambda _text: []
+
+        session = ProxySession("skip-rl-sess", "skip-rl-key")
+        server._sessions[session.session_id] = session
+        server._key_to_session[session.api_key] = session.session_id
+
+        asgi_http = httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=server.app),
+        )
+        openai_client = AsyncOpenAI(
+            base_url="http://localhost/v1",
+            api_key=session.api_key,
+            http_client=asgi_http,
+            max_retries=0,
+        )
+        try:
+            # Lobby visual UI grounding -> sends X-Skip-RL-Record: 1 -> auto-dismisses
+            ex = DryRunExecutor()
+            ctrl = DuplexStreamController(ex, capture_hz=10.0)
+            ui_res = await ctrl.step_visual_ui_grounding(
+                openai_client, "default", phase="lobby"
+            )
+            assert ui_res["ok"] is True
+            assert ui_res["parsed"].kind == "click"
+            assert (ui_res["parsed"].x1, ui_res["parsed"].y1) == POPUP_DISMISS_COORDS
+            assert processor_calls["count"] == 0
+            assert len(session.interactions) == 0
+
+            # Real in-match multimodal turn -> recorded for RL!
+            frame = await ctrl.ensure_latest_frame(force=True)
+            assert frame is not None
+            await openai_client.chat.completions.create(
+                model="default",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": frame.frame.data_url},
+                            },
+                            {"type": "text", "text": "Choose action."},
+                        ],
+                    }
+                ],
+            )
+            assert processor_calls["count"] == 1
+            assert list(session.interactions.keys()) == ["match-turn-1"]
+
+            # Export via OpenAIProxyClient (eager load & unlink)
+            proxy_client = OpenAIProxyClient("http://localhost")
+            proxy_client.session_id = session.session_id
+            proxy_client.api_key = session.api_key
+            proxy_client._http = httpx.AsyncClient(
+                base_url="http://localhost",
+                transport=httpx.ASGITransport(app=server.app),
+            )
+            await proxy_client.__aexit__(None, None, None)
+            assert len(proxy_client.trajectories) == 1
+            torch.testing.assert_close(
+                proxy_client.trajectories[0].pixel_values,
+                torch.ones((4, 24), dtype=torch.float32),
+            )
+            assert proxy_client.trajectories[0].pixel_values_ref is None
+        finally:
+            await openai_client.close()
+
+    asyncio.run(_run_skip_rl_record())
+
+    # 4. run_bg_online_rl lazy_pixels + subsample materializes only selected & cleans up
+    spill_dir = tmp_path / "lazy_spill"
+    spill_refs = [
+        save_tensor_file(torch.full((4, 24), float(i)), spill_dir, stem=f"pv_{i}")
+        for i in range(6)
+    ]
+    lazy_trajs = [
+        SimpleNamespace(
+            input_ids=torch.tensor([i, i + 1, i + 2], dtype=torch.long),
+            response_mask=torch.tensor([0.0, 1.0, 1.0], dtype=torch.float32),
+            reward=float(i) / 6.0,
+            logprobs=torch.tensor([0.0, -0.2, -0.2], dtype=torch.float32),
+            truncated=False,
+            pixel_values=None,
+            pixel_values_ref=spill_refs[i],
+            image_grid_thw=torch.tensor([[1, 2, 2]], dtype=torch.long),
+        )
+        for i in range(6)
+    ]
+    seen_lazy_flag: list[bool] = []
+    trained_px_shapes: list[tuple[int, ...]] = []
+
+    async def _fake_start_mlx(**_kw: Any) -> tuple[Any, Any]:
+        return (None, None)
+
+    def _fake_stop_mlx(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    class _LazyFakeProxy:
+        def __init__(self, *_a: Any, **_kw: Any):
+            self.expected_policy_version = 0
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    class _LazyFakeWorkflow:
+        def __init__(self, agent: Any, *_a: Any, **kw: Any):
+            self.agent = agent
+            seen_lazy_flag.append(bool(kw.get("lazy_pixels")))
+
+        async def arun_episode(self, _data: dict[str, Any]) -> list[Any]:
+            self.agent.last_match_summary = SimpleNamespace(
+                placement=2,
+                step_turns=[1] * len(lazy_trajs),
+                response_ids=[f"r{i}" for i in range(len(lazy_trajs))],
+            )
+            return lazy_trajs
+
+    def _fake_lora(**kw: Any) -> dict[str, Any]:
+        for t in kw["trajectories"]:
+            assert t.pixel_values is not None
+            trained_px_shapes.append(tuple(t.pixel_values.shape))
+        out_peft = tmp_path / f"lazy_peft_v{kw['next_version']}"
+        out_peft.mkdir(parents=True, exist_ok=True)
+        return {
+            "peft_dir": str(out_peft),
+            "policy_loss": -0.01,
+            "kl_divergence": 0.001,
+            "avg_reward": 0.5,
+            "avg_advantage": 0.0,
+            "duration_seconds": 0.1,
+            "peak_memory_gb": 1.0,
+        }
+
+    monkeypatch.setattr("scripts.run_bg_online_rl._start_mlx_server", _fake_start_mlx)
+    monkeypatch.setattr("scripts.run_bg_online_rl._stop_mlx_server", _fake_stop_mlx)
+    monkeypatch.setattr("scripts.run_bg_online_rl.OpenAIProxyServer", _LazyFakeProxy)
+    monkeypatch.setattr(
+        "scripts.run_bg_online_rl.OpenAIProxyWorkflow", _LazyFakeWorkflow
+    )
+    monkeypatch.setattr(
+        "scripts.run_bg_online_rl.run_bounded_lora_update", _fake_lora
+    )
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained",
+        lambda *_a, **_kw: SimpleNamespace(),
+    )
+    dummy_log = tmp_path / "lazy_Power.log"
+    dummy_log.write_text("", encoding="utf-8")
+    parser = build_arg_parser()
+    run_args = parser.parse_args(
+        [
+            "--mode",
+            "vm",
+            "--power-log",
+            str(dummy_log),
+            "--update-every-matches",
+            "1",
+            "--max-cycles",
+            "1",
+            "--max-trajs-per-step",
+            "2",
+            "--output",
+            str(tmp_path / "lazy_out"),
+        ]
+    )
+    asyncio.run(run_online_rl(run_args))
+    monkeypatch.undo()
+
+    assert seen_lazy_flag == [True]
+    assert trained_px_shapes == [(4, 24), (4, 24)]
+    assert all(not Path(ref["path"]).exists() for ref in spill_refs)
+

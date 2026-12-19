@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import time
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
@@ -965,10 +966,15 @@ class PowerLogParser:
                 ):
                     events.extend(self._leave_combat())
             elif tag == "PLAYER_LEADERBOARD_PLACE":
-                place = _as_int(value, 0)
-                if 1 <= place <= 8:
-                    self._placement = place
-            elif tag == "PLAYSTATE" and value in ("WON", "LOST", "TIED"):
+                if (
+                    entity_id == local_player_eid
+                    or entity_id == self._local_hero_entity_id()
+                    or ent.card_type in ("HERO", "PLAYER", "")
+                ):
+                    place = _as_int(value, 0)
+                    if 1 <= place <= 8:
+                        self._placement = place
+            elif tag == "PLAYSTATE" and value in ("WON", "LOST", "TIED", "CONCEDED"):
                 if value == "WON" and self._placement is None:
                     self._placement = 1
                 events.extend(self._mark_game_over())
@@ -1142,7 +1148,7 @@ class PowerLogParser:
         info = self.card_db.resolve(ent.card_id, fallback_name=ent.name)
         card_type = ent.card_type or info.card_type or "MINION"
         text_lower = info.text.lower()
-        needs_target = card_type == "SPELL" and (
+        needs_target = card_type in ("SPELL", "BATTLEGROUND_SPELL") and (
             "give a" in text_lower
             or "choose a" in text_lower
             or ent.card_id == "BG20_GEM"
@@ -1208,7 +1214,7 @@ class PowerLogParser:
             for ent in self.entities.values()
             if ent.controller == self.local_player_id
             and ent.zone == "HAND"
-            and ent.card_type in ("MINION", "SPELL", "WEAPON", "")
+            and ent.card_type in ("MINION", "SPELL", "BATTLEGROUND_SPELL", "WEAPON", "")
         ]
         hand_ents.sort(key=lambda e: (e.zone_position or 99, e.entity_id))
         hand = [self._to_hand_card(e) for e in hand_ents]
@@ -1219,7 +1225,7 @@ class PowerLogParser:
             for ent in self.entities.values()
             if ent.controller == self.bob_player_id
             and ent.zone == "PLAY"
-            and ent.card_type in ("MINION", "SPELL")
+            and ent.card_type in ("MINION", "SPELL", "BATTLEGROUND_SPELL")
         ]
         shop_ents.sort(key=lambda e: (e.zone_position or 99, e.entity_id))
         shop = [
@@ -1252,6 +1258,13 @@ class PowerLogParser:
             raw_place = _as_int(player_ent.tags.get("PLAYER_LEADERBOARD_PLACE"), 0)
             if 1 <= raw_place <= 8:
                 placement = raw_place
+        if placement is None:
+            hid = self._local_hero_entity_id()
+            hero_ent = self.entities.get(hid) if hid is not None else None
+            if hero_ent is not None:
+                raw_place = _as_int(hero_ent.tags.get("PLAYER_LEADERBOARD_PLACE"), 0)
+                if 1 <= raw_place <= 8:
+                    placement = raw_place
 
         return BattlegroundsState(
             game_id=self._game_id,
@@ -1286,6 +1299,8 @@ class PowerLogTailer:
         parser: PowerLogParser | None = None,
         poll_interval_s: float = 0.2,
         from_end: bool = False,
+        resume_active_game: bool = True,
+        stale_game_seconds: float = 120.0,
     ):
         self.watch_path: Path | None = (
             Path(watch_path).expanduser() if watch_path is not None else None
@@ -1293,10 +1308,13 @@ class PowerLogTailer:
         self.parser = parser or PowerLogParser()
         self.poll_interval_s = poll_interval_s
         self.from_end = from_end
+        self.resume_active_game = bool(resume_active_game)
+        self.stale_game_seconds = max(0.0, float(stale_game_seconds))
         self._active_file: Path | None = None
         self._active_inode: int | None = None
         self._offset: int = 0
         self._partial: str = ""
+        self.last_data_ts: float = time.monotonic()
 
     @property
     def state(self) -> BattlegroundsState:
@@ -1306,6 +1324,53 @@ class PowerLogTailer:
         if self.watch_path is None:
             return discover_default_power_log()
         return discover_latest_power_log(self.watch_path)
+
+    @staticmethod
+    def _find_active_game_offset(log_file: Path, file_size: int) -> int:
+        """Return byte offset of an active in-progress `CREATE_GAME`, or EOF."""
+        last_create_offset: int | None = None
+        saw_complete = False
+        try:
+            with log_file.open("rb") as fh:
+                while True:
+                    line_start = fh.tell()
+                    raw_bytes = fh.readline()
+                    if not raw_bytes:
+                        break
+                    line = raw_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if not line.strip():
+                        continue
+                    m = _POWER_PREFIX_RE.match(line)
+                    if m:
+                        if m.group("source").startswith("PowerTaskList"):
+                            continue
+                        stripped = m.group("body").strip()
+                    else:
+                        stripped = line.strip()
+                    if stripped == "CREATE_GAME":
+                        last_create_offset = line_start
+                        saw_complete = False
+                    elif (
+                        last_create_offset is not None
+                        and "tag=STATE value=COMPLETE" in stripped
+                    ):
+                        saw_complete = True
+
+                if last_create_offset is None or saw_complete:
+                    return file_size
+
+                # Probe the candidate active game to verify it has not already
+                # ended via PLAYSTATE=WON/LOST/TIED without a STATE=COMPLETE line.
+                fh.seek(last_create_offset)
+                tail_text = fh.read().decode("utf-8", errors="replace")
+        except OSError:
+            return file_size
+
+        probe = PowerLogParser()
+        probe.feed_lines(tail_text.splitlines())
+        if probe.state.phase == "game_over":
+            return file_size
+        return last_create_offset
 
     def _switch_file_if_needed(self) -> Path | None:
         latest = self._discover_log()
@@ -1325,7 +1390,17 @@ class PowerLogTailer:
             self._active_file = latest
             self._active_inode = inode
             self._partial = ""
-            self._offset = st.st_size if (first_attach and self.from_end) else 0
+            if first_attach and self.from_end:
+                is_stale = (
+                    self.stale_game_seconds > 0.0
+                    and (time.time() - st.st_mtime) > self.stale_game_seconds
+                )
+                if self.resume_active_game and not is_stale:
+                    self._offset = self._find_active_game_offset(latest, st.st_size)
+                else:
+                    self._offset = st.st_size
+            else:
+                self._offset = 0
         return self._active_file
 
     def poll_once(self) -> list[LogEvent]:
@@ -1342,6 +1417,7 @@ class PowerLogTailer:
             return []
         if not chunk:
             return []
+        self.last_data_ts = time.monotonic()
 
         data = self._partial + chunk
         lines = data.splitlines(keepends=True)
@@ -1366,6 +1442,30 @@ class PowerLogTailer:
                     yield event, snap
             else:
                 await asyncio.sleep(self.poll_interval_s)
+
+    def drain_stale_if_ended(self) -> bool:
+        """Drain lines accumulated during a pause; return True if old game ended.
+
+        When an episode starts after a multi-minute training pause, Hearthstone
+        may have finished the previous match in the background. Draining those
+        leftover lines beforehand keeps `_run_live()` from exiting immediately
+        with 0 trajectories on stale `game_over` events.
+        """
+        if self._active_file is None:
+            return False
+        events = self.poll_once()
+        ended = any(ev.kind == "game_over" for ev in events) or (
+            self.state.phase == "game_over"
+        )
+        if not ended and self.stale_game_seconds > 0.0:
+            try:
+                age = time.time() - self._active_file.stat().st_mtime
+            except OSError:
+                age = 0.0
+            if age > self.stale_game_seconds:
+                self.parser._phase = "game_over"
+                ended = True
+        return ended
 
     def current_log_path(self) -> Path | None:
         return self._active_file or self._discover_log()
