@@ -59,9 +59,33 @@ def _render_objc_cocoa_host(
     return f'''#import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <errno.h>
 #import <fcntl.h>
+#import <math.h>
 #import <signal.h>
+#import <string.h>
+#import <sys/socket.h>
+#import <sys/stat.h>
+#import <sys/un.h>
 #import <unistd.h>
+
+static BOOL bg_write_all(int fd, const uint8_t *bytes, size_t len) {{
+    size_t sent = 0;
+    while (sent < len) {{
+        ssize_t n = write(fd, bytes + sent, len - sent);
+        if (n < 0) {{
+            if (errno == EINTR) {{
+                continue;
+            }}
+            return NO;
+        }}
+        if (n == 0) {{
+            return NO;
+        }}
+        sent += (size_t)n;
+    }}
+    return YES;
+}}
 
 @interface BGExecutorAppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property (nonatomic, copy) NSString *pythonPath;
@@ -70,6 +94,11 @@ def _render_objc_cocoa_host(
 @property (nonatomic, copy) NSString *host;
 @property (nonatomic, copy) NSString *port;
 @property (nonatomic, copy) NSString *logPath;
+@property (nonatomic, copy) NSString *nativeSocketPath;
+@property (nonatomic, assign) int nativeServerFd;
+@property (nonatomic, assign) BOOL nativeServerRunning;
+@property (nonatomic, strong) dispatch_queue_t nativeAcceptQueue;
+@property (nonatomic, strong) dispatch_queue_t nativeClientQueue;
 @property (nonatomic, strong) NSArray<NSString *> *extraArgs;
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSMenuItem *statusHeaderItem;
@@ -95,6 +124,8 @@ def _render_objc_cocoa_host(
         _host = @"{_c_escape(default_host)}";
         _port = @"{int(default_port)}";
         _logPath = @"{_c_escape(log_path)}";
+        _nativeServerFd = -1;
+        _nativeServerRunning = NO;
 
         NSMutableArray<NSString *> *extra = [NSMutableArray array];
         for (int i = 1; i < argc; ++i) {{
@@ -240,8 +271,250 @@ def _render_objc_cocoa_host(
     self.logFileHandle = nil;
 }}
 
+- (NSDictionary *)handleNativeBridgeRequestData:(NSData *)lineData {{
+    NSError *jsonErr = nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:lineData
+                                             options:0
+                                               error:&jsonErr];
+    if (jsonErr != nil || ![obj isKindOfClass:[NSDictionary class]]) {{
+        return @{{@"ok": @NO, @"error": @"invalid json"}};
+    }}
+    NSDictionary *req = (NSDictionary *)obj;
+    id opObj = req[@"op"];
+    if (![opObj isKindOfClass:[NSString class]]) {{
+        return @{{@"ok": @NO, @"error": @"missing op"}};
+    }}
+    NSString *op = (NSString *)opObj;
+    if ([op isEqualToString:@"health"]) {{
+        BOOL axTrusted = AXIsProcessTrusted() ? YES : NO;
+        BOOL screenTrusted = CGPreflightScreenCaptureAccess() ? YES : NO;
+        return @{{
+            @"ok": @YES,
+            @"accessibility_trusted": @(axTrusted),
+            @"screen_recording_ready": @(screenTrusted),
+        }};
+    }}
+    if ([op isEqualToString:@"post"]) {{
+        id eventObj = req[@"event"];
+        id xObj = req[@"x"];
+        id yObj = req[@"y"];
+        if (![eventObj isKindOfClass:[NSString class]]
+            || ![xObj isKindOfClass:[NSNumber class]]
+            || ![yObj isKindOfClass:[NSNumber class]]) {{
+            return @{{@"ok": @NO, @"error": @"post requires event, x, y"}};
+        }}
+        NSString *eventName = (NSString *)eventObj;
+        CGEventType cgType = kCGEventNull;
+        if ([eventName isEqualToString:@"move"]) {{
+            cgType = kCGEventMouseMoved;
+        }} else if ([eventName isEqualToString:@"down"]) {{
+            cgType = kCGEventLeftMouseDown;
+        }} else if ([eventName isEqualToString:@"drag"]) {{
+            cgType = kCGEventLeftMouseDragged;
+        }} else if ([eventName isEqualToString:@"up"]) {{
+            cgType = kCGEventLeftMouseUp;
+        }} else {{
+            return @{{@"ok": @NO, @"error": @"unknown event"}};
+        }}
+        double x = [(NSNumber *)xObj doubleValue];
+        double y = [(NSNumber *)yObj doubleValue];
+        if (!isfinite(x) || !isfinite(y)) {{
+            return @{{@"ok": @NO, @"error": @"non-finite coordinates"}};
+        }}
+        CGEventRef ev = CGEventCreateMouseEvent(
+            NULL,
+            cgType,
+            CGPointMake((CGFloat)x, (CGFloat)y),
+            kCGMouseButtonLeft
+        );
+        if (ev == NULL) {{
+            return @{{@"ok": @NO, @"error": @"CGEventCreateMouseEvent failed"}};
+        }}
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+        return @{{@"ok": @YES}};
+    }}
+    return @{{@"ok": @NO, @"error": @"unknown op"}};
+}}
+
+- (void)handleNativeClientFd:(int)clientFd {{
+    int one = 1;
+    (void)setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
+    (void)fcntl(clientFd, F_SETFD, FD_CLOEXEC);
+
+    NSMutableData *buffer = [NSMutableData data];
+    uint8_t chunk[4096];
+    const uint8_t newline = '\\n';
+
+    while (YES) {{
+        ssize_t n = read(clientFd, chunk, sizeof(chunk));
+        if (n < 0) {{
+            if (errno == EINTR) {{
+                continue;
+            }}
+            break;
+        }}
+        if (n == 0) {{
+            break;
+        }}
+        [buffer appendBytes:chunk length:(NSUInteger)n];
+        if (buffer.length > 65536) {{
+            break;
+        }}
+
+        while (YES) {{
+            const uint8_t *rawBytes = (const uint8_t *)buffer.bytes;
+            const void *nlPtr = memchr(rawBytes, '\\n', buffer.length);
+            if (nlPtr == NULL) {{
+                break;
+            }}
+            NSUInteger lineLen = (NSUInteger)((const uint8_t *)nlPtr - rawBytes);
+            NSData *lineData = [NSData dataWithBytes:rawBytes length:lineLen];
+            [buffer replaceBytesInRange:NSMakeRange(0, lineLen + 1)
+                              withBytes:NULL
+                                 length:0];
+            if (lineLen == 0) {{
+                continue;
+            }}
+            BOOL writeOk = NO;
+            @autoreleasepool {{
+                NSDictionary *resp = [self handleNativeBridgeRequestData:lineData];
+                NSError *serErr = nil;
+                NSData *jsonData = [NSJSONSerialization dataWithJSONObject:resp
+                                                                   options:0
+                                                                     error:&serErr];
+                if (jsonData == nil || serErr != nil) {{
+                    const char *fallback =
+                        "{{\\"ok\\":false,\\"error\\":\\"serialize\\"}}\\n";
+                    writeOk = bg_write_all(
+                        clientFd,
+                        (const uint8_t *)fallback,
+                        strlen(fallback)
+                    );
+                }} else {{
+                    NSMutableData *outData = [NSMutableData dataWithData:jsonData];
+                    [outData appendBytes:&newline length:1];
+                    writeOk = bg_write_all(
+                        clientFd,
+                        (const uint8_t *)outData.bytes,
+                        outData.length
+                    );
+                }}
+            }}
+            if (!writeOk) {{
+                close(clientFd);
+                return;
+            }}
+        }}
+    }}
+    close(clientFd);
+}}
+
+- (BOOL)startNativeBridgeServer {{
+    if (self.nativeServerFd >= 0 && self.nativeServerRunning) {{
+        return YES;
+    }}
+    NSString *sockPath = [NSString stringWithFormat:
+        @"/tmp/bg-executor-native-%d.sock", (int)getpid()];
+    const char *sockPathC = [sockPath fileSystemRepresentation];
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (sockPathC == NULL || strlen(sockPathC) >= sizeof(addr.sun_path)) {{
+        NSLog(@"BGExecutor native bridge socket path too long: %@", sockPath);
+        return NO;
+    }}
+    unlink(sockPathC);
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {{
+        NSLog(@"BGExecutor native bridge socket() failed: %s", strerror(errno));
+        return NO;
+    }}
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+    addr.sun_family = AF_UNIX;
+    strlcpy(addr.sun_path, sockPathC, sizeof(addr.sun_path));
+    if (bind(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {{
+        NSLog(@"BGExecutor native bridge bind() failed: %s", strerror(errno));
+        close(fd);
+        return NO;
+    }}
+    if (chmod(sockPathC, 0600) != 0) {{
+        NSLog(@"BGExecutor native bridge chmod(0600) failed: %s", strerror(errno));
+        close(fd);
+        unlink(sockPathC);
+        return NO;
+    }}
+    if (listen(fd, 16) != 0) {{
+        NSLog(@"BGExecutor native bridge listen() failed: %s", strerror(errno));
+        close(fd);
+        unlink(sockPathC);
+        return NO;
+    }}
+
+    self.nativeSocketPath = sockPath;
+    self.nativeServerFd = fd;
+    self.nativeServerRunning = YES;
+    if (self.nativeAcceptQueue == nil) {{
+        self.nativeAcceptQueue = dispatch_queue_create(
+            "tech.cormick.bg-executor.native-accept", DISPATCH_QUEUE_SERIAL);
+    }}
+    if (self.nativeClientQueue == nil) {{
+        self.nativeClientQueue = dispatch_queue_create(
+            "tech.cormick.bg-executor.native-client", DISPATCH_QUEUE_CONCURRENT);
+    }}
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(self.nativeAcceptQueue, ^{{
+        while (YES) {{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil || !strongSelf.nativeServerRunning) {{
+                break;
+            }}
+            int serverFd = strongSelf.nativeServerFd;
+            if (serverFd < 0) {{
+                break;
+            }}
+            int clientFd = accept(serverFd, NULL, NULL);
+            if (clientFd < 0) {{
+                if (errno == EINTR) {{
+                    continue;
+                }}
+                if (!strongSelf.nativeServerRunning) {{
+                    break;
+                }}
+                usleep(20000);
+                continue;
+            }}
+            dispatch_async(strongSelf.nativeClientQueue, ^{{
+                @autoreleasepool {{
+                    [strongSelf handleNativeClientFd:clientFd];
+                }}
+            }});
+        }}
+    }});
+    return YES;
+}}
+
+- (void)stopNativeBridgeServer {{
+    self.nativeServerRunning = NO;
+    int fd = self.nativeServerFd;
+    self.nativeServerFd = -1;
+    if (fd >= 0) {{
+        shutdown(fd, SHUT_RDWR);
+        close(fd);
+    }}
+    if (self.nativeSocketPath.length > 0) {{
+        unlink([self.nativeSocketPath fileSystemRepresentation]);
+        self.nativeSocketPath = nil;
+    }}
+}}
+
 - (void)launchExecutorTask {{
     [self stopExecutorTask];
+    if (self.nativeServerFd < 0 || !self.nativeServerRunning) {{
+        [self startNativeBridgeServer];
+    }}
 
     int fd = open([self.logPath fileSystemRepresentation],
                   O_WRONLY | O_CREAT | O_APPEND, 0644);
@@ -276,6 +549,9 @@ def _render_objc_cocoa_host(
         env[@"PYTHONPATH"] = self.repoRoot;
     }}
     env[@"PYTHONUNBUFFERED"] = @"1";
+    if (self.nativeSocketPath.length > 0 && self.nativeServerFd >= 0) {{
+        env[@"BG_NATIVE_POINTER_SOCK"] = self.nativeSocketPath;
+    }}
     task.environment = env;
 
     if (self.logFileHandle != nil) {{
@@ -318,6 +594,7 @@ def _render_objc_cocoa_host(
 }}
 
 - (void)installSignalHandlers {{
+    signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, SIG_IGN);
     signal(SIGINT, SIG_IGN);
 
@@ -327,6 +604,7 @@ def _render_objc_cocoa_host(
     dispatch_source_set_event_handler(self.sigtermSource, ^{{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         [strongSelf stopExecutorTask];
+        [strongSelf stopNativeBridgeServer];
         [NSApp terminate:nil];
     }});
     dispatch_resume(self.sigtermSource);
@@ -336,6 +614,7 @@ def _render_objc_cocoa_host(
     dispatch_source_set_event_handler(self.sigintSource, ^{{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         [strongSelf stopExecutorTask];
+        [strongSelf stopNativeBridgeServer];
         [NSApp terminate:nil];
     }});
     dispatch_resume(self.sigintSource);
@@ -345,6 +624,7 @@ def _render_objc_cocoa_host(
     (void)notification;
     [self installSignalHandlers];
     [self setupStatusBarMenu];
+    [self startNativeBridgeServer];
     [self launchExecutorTask];
     self.refreshTimer = [NSTimer scheduledTimerWithTimeInterval:5.0
                                                          target:self
@@ -366,6 +646,7 @@ def _render_objc_cocoa_host(
     [self.refreshTimer invalidate];
     self.refreshTimer = nil;
     [self stopExecutorTask];
+    [self stopNativeBridgeServer];
 }}
 
 - (void)menuWillOpen:(NSMenu *)menu {{
@@ -398,6 +679,7 @@ def _render_objc_cocoa_host(
 - (void)quitApp:(id)sender {{
     (void)sender;
     [self stopExecutorTask];
+    [self stopNativeBridgeServer];
     [NSApp terminate:nil];
 }}
 

@@ -773,9 +773,15 @@ class BattlegroundsAgent(AgentBase):
         last_turn = -1
 
         # Wait for game to enter an active phase
-        match_id = str(config.get("match_id") or self.tailer.state.game_id)
+        initial_game_id = self.tailer.state.game_id
+        explicit_match_id = bool(config.get("match_id"))
+        match_id = str(config.get("match_id") or initial_game_id)
+        match_active = bool(
+            explicit_match_id
+            or self.tailer.state.phase in ("hero_select", "recruiting", "combat")
+        )
         registered_match_ids: set[str] = set()
-        if config.get("match_id") or self.tailer.state.phase != "lobby":
+        if explicit_match_id or self.tailer.state.phase not in ("lobby", "game_over"):
             await self._upsert_match_start(
                 match_id=match_id,
                 started_at=started_at,
@@ -796,9 +802,12 @@ class BattlegroundsAgent(AgentBase):
                     break
                 events = self.tailer.poll_once()
                 state = self.tailer.state
+                saw_game_over_event = False
                 for ev in events:
                     if ev.kind == "game_started":
-                        match_id = state.game_id
+                        match_active = True
+                        if not explicit_match_id:
+                            match_id = state.game_id
                         if match_id not in registered_match_ids:
                             await self._upsert_match_start(
                                 match_id=match_id,
@@ -810,9 +819,33 @@ class BattlegroundsAgent(AgentBase):
                         turn_combat_deltas[ev.turn] = int(
                             ev.detail.get("combat_hp_delta", 0)
                         )
+                    elif ev.kind == "game_over":
+                        saw_game_over_event = True
+
+                # Handle state transitions polled concurrently by DuplexStreamController
+                if not explicit_match_id and state.game_id != initial_game_id:
+                    match_active = True
+                    match_id = state.game_id
+                    if match_id not in registered_match_ids:
+                        await self._upsert_match_start(
+                            match_id=match_id,
+                            started_at=started_at,
+                            state=state,
+                        )
+                        registered_match_ids.add(match_id)
+                if state.phase in ("hero_select", "recruiting", "combat"):
+                    match_active = True
+                    if not explicit_match_id:
+                        match_id = state.game_id
 
                 if state.phase == "game_over":
-                    break
+                    if (
+                        match_active
+                        or saw_game_over_event
+                        or controller is None
+                        or not self.visual_ui_grounding
+                    ):
+                        break
 
                 if (
                     state.phase in ("recruiting", "hero_select")
@@ -859,20 +892,30 @@ class BattlegroundsAgent(AgentBase):
                             await asyncio.sleep(self.action_settle_s)
                             continue
 
-                # Visual UI Grounding mode: lobby / hero_select / tutorial / modal popup
+                # Visual UI Grounding mode: lobby / game_over / hero_select / popups
                 if (
                     controller is not None
                     and self.visual_ui_grounding
-                    and state.phase in ("lobby", "hero_select")
+                    and state.phase in ("lobby", "game_over", "hero_select")
                 ):
                     latest = controller.frame_buffer.latest()
+                    if latest is None:
+                        latest = await controller.ensure_latest_frame()
                     if latest is not None and latest.seq > last_ui_frame_seq:
                         last_ui_frame_seq = latest.seq
+                        ui_hint = (
+                            "Navigate Hearthstone menus (Battlegrounds / 酒馆战棋, "
+                            "Play / 开始, or dismiss post-game/popup dialogs) to start "
+                            "a Battlegrounds match."
+                            if state.phase in ("lobby", "game_over")
+                            else "Select a Battlegrounds hero or dismiss popup dialogs."
+                        )
                         ui_res = await controller.step_visual_ui_grounding(
                             client,
                             self.model_name,
                             max_tokens=min(self.max_output_tokens, 120),
                             phase=state.phase,
+                            context_hint=ui_hint,
                         )
                         if self.telemetry is not None:
                             current_board = self._attach_duplex_snapshot(
@@ -885,7 +928,7 @@ class BattlegroundsAgent(AgentBase):
                                 match_id if match_id in registered_match_ids else None
                             )
                             await self.telemetry.upsert_agent_status(
-                                phase=state.phase,
+                                phase="matching",
                                 is_live=True,
                                 stream_youtube_id=self.stream_youtube_id,
                                 policy_version=self.policy_version,
