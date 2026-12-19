@@ -85,6 +85,7 @@ BG_INTRO_GO_COORDS: tuple[float, float] = (0.70, 0.90)
 BG_LOBBY_PLAY_COORDS: tuple[float, float] = (0.805, 0.795)
 HERO_CONFIRM_COORDS: tuple[float, float] = (0.50, 0.77)
 GAME_OVER_CONTINUE_COORDS: tuple[float, float] = (0.20, 0.50)
+POPUP_DISMISS_COORDS: tuple[float, float] = (0.50, 0.12)
 TUTORIAL_OK_COORDS: tuple[float, float] = (0.50, 0.72)
 SAFE_BACK_COORDS: tuple[float, float] = (0.91, 0.92)
 DANGER_ZONE_MIN_Y: float = 0.78
@@ -126,10 +127,10 @@ VISUAL_UI_SYSTEM_PROMPT = (
     "or <ui_action>DRAG x1 y1 x2 y2</ui_action>\n"
     "or <ui_action>WAIT</ui_action>\n\n"
     "Example:\n"
-    "<think>A menu transition animation is currently playing, so wait briefly "
-    "for the next screen to finish loading.</think>\n"
+    "<think>A Daily Quests or reward popup overlay is blocking the screen, so "
+    "click the safe top dark area outside the cards to dismiss it.</think>\n"
     "<screen>POPUP</screen>\n"
-    "<ui_action>WAIT</ui_action>"
+    "<ui_action>CLICK 0.50 0.12</ui_action>"
 )
 
 _CN_PLACEMENTS: dict[str, int] = {
@@ -665,6 +666,30 @@ def apply_lobby_safety_guardrail(
             label_override="DISMISS TUTORIAL_POPUP -> OK (好！)",
         )
 
+    # Login / Daily Quests / reward POPUP overlays stall forever if the VLM
+    # outputs WAIT; click the safe top dark area outside cards & bottom bar.
+    if action.screen == "POPUP" and action.kind == "wait":
+        tx, ty = POPUP_DISMISS_COORDS
+        note = (
+            f"[Guardrail] POPUP WAIT -> safe dismiss click at "
+            f"({tx:.2f}, {ty:.2f})."
+        )
+        think_text = f"{base_think} | {note}" if base_think else note
+        return ParsedUIAction(
+            kind="click",
+            x1=tx,
+            y1=ty,
+            x2=tx,
+            y2=ty,
+            think_text=think_text,
+            valid=True,
+            raw_action=f"CLICK {tx:.2f} {ty:.2f}",
+            error=None,
+            screen="POPUP",
+            guardrail_applied=True,
+            label_override="DISMISS POPUP -> Safe top area",
+        )
+
     if phase not in ("lobby", "game_over"):
         return action
 
@@ -855,6 +880,29 @@ def apply_lobby_safety_guardrail(
                 screen="GAME_OVER",
                 guardrail_applied=True,
                 label_override="DISMISS GAME_OVER -> Click to Continue (点击继续)",
+            )
+        if action.screen == "POPUP":
+            tx, ty = POPUP_DISMISS_COORDS
+            bx, by = blocked_coords
+            note = (
+                f"[Guardrail] POPUP danger-zone {action.kind.upper()} at "
+                f"({bx:.2f}, {by:.2f}) redirected to safe dismiss click "
+                f"({tx:.2f}, {ty:.2f})."
+            )
+            think_text = f"{base_think} | {note}" if base_think else note
+            return ParsedUIAction(
+                kind="click",
+                x1=tx,
+                y1=ty,
+                x2=tx,
+                y2=ty,
+                think_text=think_text,
+                valid=True,
+                raw_action=f"CLICK {tx:.2f} {ty:.2f}",
+                error=None,
+                screen="POPUP",
+                guardrail_applied=True,
+                label_override="DISMISS POPUP -> Safe top area",
             )
         bx, by = blocked_coords
         screen_name = action.screen or "UNKNOWN"
@@ -1432,7 +1480,25 @@ class DuplexStreamController:
                 ),
                 (None, "STUCK RECOVERY -> WAIT", screen),
             ]
-        elif screen in ("GAME_OVER", "POPUP"):
+        elif screen == "POPUP":
+            candidates = [
+                (
+                    POPUP_DISMISS_COORDS,
+                    "STUCK RECOVERY -> Dismiss POPUP (safe top area)",
+                    "POPUP",
+                ),
+                (
+                    GAME_OVER_CONTINUE_COORDS,
+                    "STUCK RECOVERY -> Click to Continue (点击继续)",
+                    "GAME_OVER",
+                ),
+                (
+                    TUTORIAL_OK_COORDS,
+                    "STUCK RECOVERY -> Dismiss Popup (好！)",
+                    "TUTORIAL_POPUP",
+                ),
+            ]
+        elif screen == "GAME_OVER":
             candidates = [
                 (
                     GAME_OVER_CONTINUE_COORDS,
@@ -1566,6 +1632,7 @@ class DuplexStreamController:
         repetition_penalty: float = 1.05,
         force: bool = False,
         execute: bool = True,
+        skip_rl_record: bool = True,
     ) -> dict[str, Any]:
         """Run one Visual UI Grounding step using the latest 640x360 keyframe."""
         buffered = await self.ensure_latest_frame(force=force)
@@ -1577,15 +1644,18 @@ class DuplexStreamController:
             context_hint=context_hint,
         )
         t0 = time.monotonic()
+        create_kwargs: dict[str, Any] = {
+            "model": model_name,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "extra_body": {"repetition_penalty": repetition_penalty},
+        }
+        if skip_rl_record:
+            create_kwargs["extra_headers"] = {"X-Skip-RL-Record": "1"}
         try:
-            response = await client.chat.completions.create(
-                model=model_name,
-                messages=messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                extra_body={"repetition_penalty": repetition_penalty},
-            )
+            response = await client.chat.completions.create(**create_kwargs)
         except Exception as exc:
             latency_ms = (time.monotonic() - t0) * 1000.0
             err_msg = f"{type(exc).__name__}: {exc}"

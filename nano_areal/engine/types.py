@@ -4,9 +4,72 @@ Mirrors AReaL's InteractionWithTokenLogpReward.
 """
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 import torch
+
+
+def save_tensor_file(
+    tensor: torch.Tensor, directory: Path, stem: str | None = None
+) -> dict[str, Any]:
+    """Persist a tensor as raw contiguous bytes and return compact metadata."""
+    directory.mkdir(parents=True, exist_ok=True)
+    cpu_t = tensor.detach().cpu().contiguous()
+    dtype_name = str(cpu_t.dtype).removeprefix("torch.")
+    file_name = f"{stem or uuid.uuid4().hex}.bin"
+    path = directory / file_name
+    raw = (
+        cpu_t.view(torch.uint8).reshape(-1).numpy().tobytes()
+        if cpu_t.numel() > 0
+        else b""
+    )
+    path.write_bytes(raw)
+    return {
+        "path": str(path),
+        "shape": list(cpu_t.shape),
+        "dtype": dtype_name,
+    }
+
+
+def cleanup_tensor_file(ref: dict[str, Any] | None) -> None:
+    """Remove a spilled tensor file and its parent directory if empty."""
+    if not ref or not isinstance(ref, dict):
+        return
+    raw_path = ref.get("path")
+    if not raw_path:
+        return
+    path = Path(str(raw_path))
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        return
+    try:
+        parent = path.parent
+        if parent.is_dir() and not any(parent.iterdir()):
+            parent.rmdir()
+    except OSError:
+        pass
+
+
+def load_tensor_file(ref: dict[str, Any], *, unlink: bool = False) -> torch.Tensor:
+    """Load a tensor previously persisted by `save_tensor_file`."""
+    path = Path(str(ref["path"]))
+    shape = [int(dim) for dim in ref["shape"]]
+    dtype_name = str(ref["dtype"]).removeprefix("torch.")
+    dtype = getattr(torch, dtype_name, None)
+    if not isinstance(dtype, torch.dtype):
+        raise ValueError(f"Unsupported spilled tensor dtype: {ref['dtype']!r}")
+    try:
+        raw = path.read_bytes()
+    finally:
+        if unlink:
+            cleanup_tensor_file(ref)
+    if not raw:
+        return torch.empty(shape, dtype=dtype)
+    return torch.frombuffer(bytearray(raw), dtype=dtype).reshape(shape)
 
 
 @dataclass
@@ -44,11 +107,12 @@ class InteractionRecord:
     # vLLM finish_reason. "length" is a truncated generation.
     finish_reason: str | None = None
     pixel_values: torch.Tensor | None = None
+    pixel_values_ref: dict[str, Any] | None = None
     image_grid_thw: torch.Tensor | None = None
     policy_model: str | None = None
     policy_version: int | None = None
 
-    def to_trajectory(self) -> "TrajectoryTensors":
+    def to_trajectory(self, *, load_pixels: bool = True) -> "TrajectoryTensors":
         """Convert to tensor format for the trainer."""
         T = len(self.input_ids)
         input_ids = torch.tensor(self.input_ids, dtype=torch.long)
@@ -67,15 +131,23 @@ class InteractionRecord:
                 logprobs_tensor[pos] = lp
 
         truncated = self.finish_reason in {"length", "max_tokens"}
-        if (self.pixel_values is None) != (self.image_grid_thw is None):
+        has_pixels = (
+            self.pixel_values is not None or self.pixel_values_ref is not None
+        )
+        if has_pixels != (self.image_grid_thw is not None):
             raise ValueError("Pixels and image grid must be supplied together")
+        pixels = self.pixel_values
+        pixel_ref = self.pixel_values_ref
+        if load_pixels and pixels is None and pixel_ref is not None:
+            pixels = load_tensor_file(pixel_ref, unlink=False)
         return TrajectoryTensors(
             input_ids=input_ids,
             response_mask=response_mask,
             logprobs=logprobs_tensor,
             reward=0.0 if truncated else (self.reward or 0.0),
             truncated=truncated,
-            pixel_values=self.pixel_values,
+            pixel_values=pixels,
+            pixel_values_ref=(None if pixels is not None else pixel_ref),
             image_grid_thw=self.image_grid_thw,
             policy_model=self.policy_model,
             policy_version=self.policy_version,
@@ -91,6 +163,7 @@ class TrajectoryTensors:
     reward: float
     truncated: bool = False
     pixel_values: torch.Tensor | None = None
+    pixel_values_ref: dict[str, Any] | None = None
     image_grid_thw: torch.Tensor | None = None
     policy_model: str | None = None
     policy_version: int | None = None

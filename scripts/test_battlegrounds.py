@@ -3398,7 +3398,7 @@ def test_lobby_safety_guardrails_main_menu_collection_and_danger_zone():
     assert is_danger_zone(0.15, 0.88) is True
     assert is_danger_zone(0.50, 0.779) is False
 
-    for screen_tag in ("<screen>POPUP</screen>\n", ""):
+    for screen_tag in ("<screen>IN_MATCH</screen>\n", ""):
         danger_click = parse_ui_action(
             f"<think>Clicking bottom icon.</think>\n{screen_tag}"
             "<ui_action>CLICK 0.22 0.85</ui_action>"
@@ -3410,6 +3410,19 @@ def test_lobby_safety_guardrails_main_menu_collection_and_danger_zone():
         assert blocked.guardrail_applied is True
         assert "Blocked danger-zone" in blocked.think_text
         assert "WAIT" in blocked.think_text
+
+    # POPUP danger-zone clicks in lobby redirect to safe top dismiss area (0.50, 0.12)
+    popup_danger = parse_ui_action(
+        "<think>Clicking bottom icon on popup.</think>\n"
+        "<screen>POPUP</screen>\n"
+        "<ui_action>CLICK 0.22 0.85</ui_action>"
+    )
+    popup_redirected = apply_lobby_safety_guardrail(popup_danger, phase="lobby")
+    assert popup_redirected.valid is True
+    assert popup_redirected.kind == "click"
+    assert popup_redirected.x1 == pytest.approx(0.50)
+    assert popup_redirected.y1 == pytest.approx(0.12)
+    assert popup_redirected.guardrail_applied is True
 
     # Bottom-bar Play button IS allowed on BG_LOBBY
     bg_lobby_play = parse_ui_action(
@@ -5362,4 +5375,421 @@ def test_multicycle_zero_traj_continue_2confirm_gameover_stuck_discover_and_subs
         disc_thread.join(timeout=5)
     # Silence unused import check for DiscoverOption by checking 5-opt signature
     assert DiscoverOption(201, "BG31_001", "Timewarped Elise", 0, "MINION").index == 0
+
+
+def test_compact_multimodal_proxy_80_turns_skip_rl_and_popup_auto_dismiss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import torch
+    from openai import AsyncOpenAI
+    from openai.types.chat import ChatCompletion
+
+    from nano_areal.battlegrounds.duplex import (
+        GAME_OVER_CONTINUE_COORDS,
+        POPUP_DISMISS_COORDS,
+        DuplexStreamController,
+        apply_lobby_safety_guardrail,
+        parse_ui_action,
+    )
+    from nano_areal.engine.proxy import (
+        ADMIN_KEY,
+        OpenAIProxyClient,
+        OpenAIProxyServer,
+        ProxySession,
+    )
+    from nano_areal.engine.types import (
+        InteractionRecord,
+        load_tensor_file,
+        save_tensor_file,
+    )
+    from scripts.run_bg_online_rl import build_arg_parser, run_online_rl
+
+    # 1. Auto-dismiss POPUP (Daily Quests 你的任务) on WAIT or danger-zone click
+    assert POPUP_DISMISS_COORDS == (0.50, 0.12)
+    quest_wait = parse_ui_action(
+        "<think>Daily quests overlay 你的任务 is shown.</think>\n"
+        "<screen>POPUP</screen>\n"
+        "<ui_action>WAIT</ui_action>"
+    )
+    for phase in ("lobby", "game_over", "recruiting"):
+        dismissed = apply_lobby_safety_guardrail(quest_wait, phase=phase)
+        assert dismissed.valid is True
+        assert dismissed.kind == "click"
+        assert (dismissed.x1, dismissed.y1) == POPUP_DISMISS_COORDS
+        assert dismissed.screen == "POPUP"
+        assert dismissed.guardrail_applied is True
+
+    # Safe explicit non-danger click on POPUP passes through untouched
+    safe_popup_click = parse_ui_action(
+        "<think>Click centered claim button.</think>\n"
+        "<screen>POPUP</screen>\n"
+        "<ui_action>CLICK 0.50 0.50</ui_action>"
+    )
+    passthrough = apply_lobby_safety_guardrail(safe_popup_click, phase="lobby")
+    assert passthrough.kind == "click"
+    assert (passthrough.x1, passthrough.y1) == (0.50, 0.50)
+    assert passthrough.guardrail_applied is False
+
+    # Post-game POPUP danger-zone click still redirects to GAME_OVER_CONTINUE_COORDS
+    post_popup = parse_ui_action(
+        "<think>Bottom banner.</think>\n"
+        "<screen>POPUP</screen>\n"
+        "<ui_action>CLICK 0.50 0.88</ui_action>"
+    )
+    post_guarded = apply_lobby_safety_guardrail(post_popup, phase="game_over")
+    assert (post_guarded.x1, post_guarded.y1) == GAME_OVER_CONTINUE_COORDS
+
+    # 2. Stress test: 80 realistic (960, 1536) float32 multimodal interactions
+    #    /rl/end_session + /export_trajectories must finish < 1s & payload < 10 MB!
+    async def _run_80_multimodal_stress() -> None:
+        server = OpenAIProxyServer("http://localhost/v1", None)
+        session = ProxySession("stress-80", "stress-key")
+        server._sessions[session.session_id] = session
+        server._key_to_session[session.api_key] = session.session_id
+
+        sample_px = torch.linspace(-1.0, 1.0, 960 * 1536, dtype=torch.float32).reshape(
+            960, 1536
+        )
+        grid = torch.tensor([[1, 24, 40]], dtype=torch.long)
+        sdir = server._session_tensor_dir(session.session_id)
+        spilled_paths: list[Path] = []
+        for idx in range(80):
+            ref = save_tensor_file(sample_px, sdir, stem=f"pv_{idx}")
+            spilled_paths.append(Path(ref["path"]))
+            rid = f"turn-{idx}"
+            session.interactions[rid] = InteractionRecord(
+                response_id=rid,
+                input_ids=list(range(1200)),
+                response_mask=[0] * 1140 + [1] * 60,
+                token_logprobs=[-0.15] * 60,
+                reward=0.1 * (idx % 5),
+                finish_reason="stop",
+                pixel_values=None,
+                pixel_values_ref=ref,
+                image_grid_thw=grid,
+            )
+            session.requests.append(
+                {
+                    "session_id": session.session_id,
+                    "status": "response-ready",
+                    "response_id": rid,
+                }
+            )
+            session._last_id = rid
+
+        # Measure raw HTTP payload sizes & elapsed time for end_session + export
+        t0 = time.perf_counter()
+        async with httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=server.app),
+        ) as http:
+            end_resp = await http.post(
+                "/rl/end_session",
+                headers={"Authorization": f"Bearer {session.api_key}"},
+            )
+            assert end_resp.status_code == 200
+            assert len(end_resp.content) < 100_000
+            end_json = end_resp.json()
+            assert end_json["ok"] is True
+            assert end_json["interaction_count"] == 80
+
+            exp_resp = await http.post(
+                "/export_trajectories",
+                headers={"Authorization": f"Bearer {ADMIN_KEY}"},
+                json={"session_id": session.session_id, "discount": 0.0},
+            )
+            assert exp_resp.status_code == 200
+            elapsed_s = time.perf_counter() - t0
+            export_bytes = len(exp_resp.content)
+            assert elapsed_s < 1.0, f"Export took {elapsed_s:.3f}s (>= 1.0s)"
+            assert export_bytes < 10 * 1024 * 1024, (
+                f"Export payload was {export_bytes} bytes (>= 10 MB)"
+            )
+            items = exp_resp.json()
+            assert len(items) == 80
+            assert items[0]["pixel_values"] is None
+            assert items[0]["pixel_values_ref"] is not None
+
+            # Verify exact bit-for-bit tensor reconstruction + cleanup
+            t_load0 = time.perf_counter()
+            first_loaded = load_tensor_file(items[0]["pixel_values_ref"], unlink=True)
+            assert torch.equal(first_loaded, sample_px)
+            assert not spilled_paths[0].exists()
+            for item in items[1:]:
+                loaded = load_tensor_file(item["pixel_values_ref"], unlink=True)
+                assert tuple(loaded.shape) == (960, 1536)
+            assert (time.perf_counter() - t_load0) < 1.0
+            assert all(not p.exists() for p in spilled_paths)
+
+    asyncio.run(_run_80_multimodal_stress())
+
+    # 3. X-Skip-RL-Record: 1 skips prepare_single_image & RL recording on lobby UI
+    async def _run_skip_rl_record() -> None:
+        processor_calls = {"count": 0}
+
+        def _proc_call(*_a: Any, **_kw: Any) -> dict[str, torch.Tensor]:
+            processor_calls["count"] += 1
+            return {
+                "input_ids": torch.tensor([[1, 2, 3]]),
+                "pixel_values": torch.ones((4, 24), dtype=torch.float32),
+                "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+            }
+
+        server = OpenAIProxyServer(
+            "http://localhost/v1",
+            None,
+            processor=SimpleNamespace(apply_chat_template=_proc_call),
+        )
+        call_idx = {"n": 0}
+
+        async def _fake_vllm_create(**_kw: Any) -> ChatCompletion:
+            call_idx["n"] += 1
+            if call_idx["n"] == 1:
+                # Lobby visual UI call (no nano_areal exact logprobs needed!)
+                payload = {
+                    "id": "lobby-ui-1",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "test",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": (
+                                    "<think>Daily quests popup.</think>\n"
+                                    "<screen>POPUP</screen>\n"
+                                    "<ui_action>WAIT</ui_action>"
+                                ),
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+            else:
+                # Real in-match decision with exact token IDs + logprobs
+                payload = {
+                    "id": "match-turn-1",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "test",
+                    "prompt_token_ids": [1, 2, 3],
+                    "usage": {
+                        "prompt_tokens": 3,
+                        "completion_tokens": 2,
+                        "total_tokens": 5,
+                    },
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "<think>Buy.</think>\n<action>0</action>",
+                            },
+                            "finish_reason": "stop",
+                            "token_ids": [4, 5],
+                            "logprobs": {
+                                "content": [
+                                    {
+                                        "token": "a",
+                                        "logprob": -0.1,
+                                        "top_logprobs": [],
+                                    },
+                                    {
+                                        "token": "b",
+                                        "logprob": -0.2,
+                                        "top_logprobs": [],
+                                    },
+                                ]
+                            },
+                        }
+                    ],
+                }
+            return ChatCompletion.model_validate(payload)
+
+        server._vllm = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=AsyncMock(side_effect=_fake_vllm_create)
+                )
+            )
+        )
+        server._tokenize_text = lambda _text: []
+
+        session = ProxySession("skip-rl-sess", "skip-rl-key")
+        server._sessions[session.session_id] = session
+        server._key_to_session[session.api_key] = session.session_id
+
+        asgi_http = httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=server.app),
+        )
+        openai_client = AsyncOpenAI(
+            base_url="http://localhost/v1",
+            api_key=session.api_key,
+            http_client=asgi_http,
+            max_retries=0,
+        )
+        try:
+            # Lobby visual UI grounding -> sends X-Skip-RL-Record: 1 -> auto-dismisses
+            ex = DryRunExecutor()
+            ctrl = DuplexStreamController(ex, capture_hz=10.0)
+            ui_res = await ctrl.step_visual_ui_grounding(
+                openai_client, "default", phase="lobby"
+            )
+            assert ui_res["ok"] is True
+            assert ui_res["parsed"].kind == "click"
+            assert (ui_res["parsed"].x1, ui_res["parsed"].y1) == POPUP_DISMISS_COORDS
+            assert processor_calls["count"] == 0
+            assert len(session.interactions) == 0
+
+            # Real in-match multimodal turn -> recorded for RL!
+            frame = await ctrl.ensure_latest_frame(force=True)
+            assert frame is not None
+            await openai_client.chat.completions.create(
+                model="default",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": frame.frame.data_url},
+                            },
+                            {"type": "text", "text": "Choose action."},
+                        ],
+                    }
+                ],
+            )
+            assert processor_calls["count"] == 1
+            assert list(session.interactions.keys()) == ["match-turn-1"]
+
+            # Export via OpenAIProxyClient (eager load & unlink)
+            proxy_client = OpenAIProxyClient("http://localhost")
+            proxy_client.session_id = session.session_id
+            proxy_client.api_key = session.api_key
+            proxy_client._http = httpx.AsyncClient(
+                base_url="http://localhost",
+                transport=httpx.ASGITransport(app=server.app),
+            )
+            await proxy_client.__aexit__(None, None, None)
+            assert len(proxy_client.trajectories) == 1
+            torch.testing.assert_close(
+                proxy_client.trajectories[0].pixel_values,
+                torch.ones((4, 24), dtype=torch.float32),
+            )
+            assert proxy_client.trajectories[0].pixel_values_ref is None
+        finally:
+            await openai_client.close()
+
+    asyncio.run(_run_skip_rl_record())
+
+    # 4. run_bg_online_rl lazy_pixels + subsample materializes only selected & cleans up
+    spill_dir = tmp_path / "lazy_spill"
+    spill_refs = [
+        save_tensor_file(torch.full((4, 24), float(i)), spill_dir, stem=f"pv_{i}")
+        for i in range(6)
+    ]
+    lazy_trajs = [
+        SimpleNamespace(
+            input_ids=torch.tensor([i, i + 1, i + 2], dtype=torch.long),
+            response_mask=torch.tensor([0.0, 1.0, 1.0], dtype=torch.float32),
+            reward=float(i) / 6.0,
+            logprobs=torch.tensor([0.0, -0.2, -0.2], dtype=torch.float32),
+            truncated=False,
+            pixel_values=None,
+            pixel_values_ref=spill_refs[i],
+            image_grid_thw=torch.tensor([[1, 2, 2]], dtype=torch.long),
+        )
+        for i in range(6)
+    ]
+    seen_lazy_flag: list[bool] = []
+    trained_px_shapes: list[tuple[int, ...]] = []
+
+    async def _fake_start_mlx(**_kw: Any) -> tuple[Any, Any]:
+        return (None, None)
+
+    def _fake_stop_mlx(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    class _LazyFakeProxy:
+        def __init__(self, *_a: Any, **_kw: Any):
+            self.expected_policy_version = 0
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    class _LazyFakeWorkflow:
+        def __init__(self, agent: Any, *_a: Any, **kw: Any):
+            self.agent = agent
+            seen_lazy_flag.append(bool(kw.get("lazy_pixels")))
+
+        async def arun_episode(self, _data: dict[str, Any]) -> list[Any]:
+            self.agent.last_match_summary = SimpleNamespace(
+                placement=2,
+                step_turns=[1] * len(lazy_trajs),
+                response_ids=[f"r{i}" for i in range(len(lazy_trajs))],
+            )
+            return lazy_trajs
+
+    def _fake_lora(**kw: Any) -> dict[str, Any]:
+        for t in kw["trajectories"]:
+            assert t.pixel_values is not None
+            trained_px_shapes.append(tuple(t.pixel_values.shape))
+        out_peft = tmp_path / f"lazy_peft_v{kw['next_version']}"
+        out_peft.mkdir(parents=True, exist_ok=True)
+        return {
+            "peft_dir": str(out_peft),
+            "policy_loss": -0.01,
+            "kl_divergence": 0.001,
+            "avg_reward": 0.5,
+            "avg_advantage": 0.0,
+            "duration_seconds": 0.1,
+            "peak_memory_gb": 1.0,
+        }
+
+    monkeypatch.setattr("scripts.run_bg_online_rl._start_mlx_server", _fake_start_mlx)
+    monkeypatch.setattr("scripts.run_bg_online_rl._stop_mlx_server", _fake_stop_mlx)
+    monkeypatch.setattr("scripts.run_bg_online_rl.OpenAIProxyServer", _LazyFakeProxy)
+    monkeypatch.setattr(
+        "scripts.run_bg_online_rl.OpenAIProxyWorkflow", _LazyFakeWorkflow
+    )
+    monkeypatch.setattr(
+        "scripts.run_bg_online_rl.run_bounded_lora_update", _fake_lora
+    )
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained",
+        lambda *_a, **_kw: SimpleNamespace(),
+    )
+    dummy_log = tmp_path / "lazy_Power.log"
+    dummy_log.write_text("", encoding="utf-8")
+    parser = build_arg_parser()
+    run_args = parser.parse_args(
+        [
+            "--mode",
+            "vm",
+            "--power-log",
+            str(dummy_log),
+            "--update-every-matches",
+            "1",
+            "--max-cycles",
+            "1",
+            "--max-trajs-per-step",
+            "2",
+            "--output",
+            str(tmp_path / "lazy_out"),
+        ]
+    )
+    asyncio.run(run_online_rl(run_args))
+    monkeypatch.undo()
+
+    assert seen_lazy_flag == [True]
+    assert trained_px_shapes == [(4, 24), (4, 24)]
+    assert all(not Path(ref["path"]).exists() for ref in spill_refs)
 

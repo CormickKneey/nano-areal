@@ -46,6 +46,7 @@ from nano_areal.battlegrounds.telemetry import (
     normalize_telemetry_algorithm,
 )
 from nano_areal.engine.proxy import OpenAIProxyServer, OpenAIProxyWorkflow
+from nano_areal.engine.types import cleanup_tensor_file, load_tensor_file
 
 logger = logging.getLogger(__name__)
 
@@ -525,6 +526,7 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
             )
 
             collected_trajectories: list[Trajectory] = []
+            collected_pixel_refs: dict[int, dict[str, Any]] = {}
             cycle_placements: list[int] = []
             cycle_turns = 0
 
@@ -660,7 +662,9 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                         max_idle_interval_s=max_idle_interval_s,
                         visual_ui_grounding=visual_ui_grounding,
                     )
-                    workflow = OpenAIProxyWorkflow(agent, proxy, turn_discount=0.0)
+                    workflow = OpenAIProxyWorkflow(
+                        agent, proxy, turn_discount=0.0, lazy_pixels=True
+                    )
 
                     matches_in_cycle = 0
                     episode_attempt = 0
@@ -704,19 +708,21 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                         )
                         group_ids = build_turn_group_ids(turns_for_trajs)
                         for item, gid in zip(trajs, group_ids):
-                            collected_trajectories.append(
-                                Trajectory(
-                                    input_ids=item.input_ids,
-                                    response_mask=item.response_mask,
-                                    reward=item.reward,
-                                    old_log_probs=item.logprobs,
-                                    policy_version=policy_version,
-                                    group_id=gid,
-                                    truncated=item.truncated,
-                                    pixel_values=item.pixel_values,
-                                    image_grid_thw=item.image_grid_thw,
-                                )
+                            traj = Trajectory(
+                                input_ids=item.input_ids,
+                                response_mask=item.response_mask,
+                                reward=item.reward,
+                                old_log_probs=item.logprobs,
+                                policy_version=policy_version,
+                                group_id=gid,
+                                truncated=item.truncated,
+                                pixel_values=item.pixel_values,
+                                image_grid_thw=item.image_grid_thw,
                             )
+                            pv_ref = getattr(item, "pixel_values_ref", None)
+                            if pv_ref is not None and traj.pixel_values is None:
+                                collected_pixel_refs[id(traj)] = pv_ref
+                            collected_trajectories.append(traj)
                 finally:
                     # Always stop proxy & MLX BEFORE training to reclaim unified memory!
                     if proxy is not None:
@@ -724,8 +730,14 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                     _stop_mlx_server(mlx_proc, mlx_log, args.infer_port)
 
             if stop_event.is_set():
+                for ref in collected_pixel_refs.values():
+                    cleanup_tensor_file(ref)
+                collected_pixel_refs.clear()
                 break
             if not collected_trajectories:
+                for ref in collected_pixel_refs.values():
+                    cleanup_tensor_file(ref)
+                collected_pixel_refs.clear()
                 if is_live_mode:
                     logger.warning(
                         "Cycle attempt %d collected 0 trajectories; retrying in live "
@@ -746,6 +758,22 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                     len(train_trajectories),
                     max_trajs_per_step,
                 )
+
+            # Materialize pixel_values ONLY for the selected subsampled batch
+            selected_ids = {id(t) for t in train_trajectories}
+            try:
+                for traj in collected_trajectories:
+                    ref = collected_pixel_refs.pop(id(traj), None)
+                    if ref is None:
+                        continue
+                    if id(traj) in selected_ids and traj.pixel_values is None:
+                        traj.pixel_values = load_tensor_file(ref, unlink=True)
+                    else:
+                        cleanup_tensor_file(ref)
+            finally:
+                for ref in collected_pixel_refs.values():
+                    cleanup_tensor_file(ref)
+                collected_pixel_refs.clear()
 
             # Phase 2: Sequential bounded LoRA training update (inference is OFF)
             logger.info(
