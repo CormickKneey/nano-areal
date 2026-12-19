@@ -398,6 +398,10 @@ class BattlegroundsAgent(AgentBase):
         power_idle_check_s: float = 45.0,
         visual_gameover_confirm_delay_s: float | None = None,
         visual_gameover_confirmations: int = 2,
+        relaunch_throttle_s: float = 90.0,
+        relaunch_wait_s: float = 20.0,
+        missing_window_relaunch_s: float = 30.0,
+        frame_failure_relaunch_threshold: int = 5,
     ):
         self.executor = executor or DryRunExecutor()
         self.tailer = tailer
@@ -444,8 +448,75 @@ class BattlegroundsAgent(AgentBase):
             else max(0.0, float(visual_gameover_confirm_delay_s))
         )
         self.visual_gameover_confirmations = max(1, int(visual_gameover_confirmations))
+        self.relaunch_throttle_s = max(0.0, float(relaunch_throttle_s))
+        self.relaunch_wait_s = max(0.0, float(relaunch_wait_s))
+        self.missing_window_relaunch_s = max(0.0, float(missing_window_relaunch_s))
+        self.frame_failure_relaunch_threshold = max(
+            1, int(frame_failure_relaunch_threshold)
+        )
+        self._last_relaunch_ts: float = 0.0
         self._last_think: str = ""
         self.last_match_summary: MatchSummary | None = None
+
+    async def _maybe_relaunch_hearthstone(
+        self,
+        *,
+        force_restart: bool,
+        reason: str,
+        stop_event: asyncio.Event | None = None,
+    ) -> bool:
+        """Throttled self-healing Hearthstone launch/restart (max once per 90s)."""
+        now = time.monotonic()
+        if (
+            self._last_relaunch_ts > 0.0
+            and (now - self._last_relaunch_ts) < self.relaunch_throttle_s
+        ):
+            logger.info(
+                "Skipping Hearthstone relaunch (reason=%s, force_restart=%s); "
+                "throttled (%.1fs < %.1fs)",
+                reason,
+                force_restart,
+                now - self._last_relaunch_ts,
+                self.relaunch_throttle_s,
+            )
+            return False
+
+        logger.warning(
+            "Triggering self-healing Hearthstone relaunch "
+            "(reason=%s, force_restart=%s)",
+            reason,
+            force_restart,
+        )
+        try:
+            ok = await self.executor.launch_hearthstone(force_restart=force_restart)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Hearthstone relaunch failed (reason=%s): %s: %s",
+                reason,
+                type(exc).__name__,
+                exc,
+            )
+            ok = False
+
+        self._last_relaunch_ts = time.monotonic()
+        if self.relaunch_wait_s > 0.0:
+            logger.info(
+                "Waiting %.1fs for Hearthstone to initialize after relaunch (ok=%s)",
+                self.relaunch_wait_s,
+                ok,
+            )
+            if stop_event is not None:
+                try:
+                    await asyncio.wait_for(
+                        stop_event.wait(), timeout=self.relaunch_wait_s
+                    )
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(self.relaunch_wait_s)
+        return ok
 
     def _get_or_create_controller(self) -> DuplexStreamController | None:
         if not self.duplex_enabled:
@@ -559,12 +630,22 @@ class BattlegroundsAgent(AgentBase):
         )
         if self.attach_frames:
             frame = None
-            if controller is not None:
-                buffered = await controller.ensure_latest_frame()
-                if buffered is not None:
-                    frame = buffered.frame
-            else:
-                frame = await self.executor.capture_frame(width=640, height=360)
+            try:
+                if controller is not None:
+                    buffered = await controller.ensure_latest_frame()
+                    if buffered is not None:
+                        frame = buffered.frame
+                else:
+                    frame = await self.executor.capture_frame(width=640, height=360)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "In-match frame capture failed (continuing text-only): %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+                frame = None
             if frame is not None:
                 messages = build_hybrid_multimodal_prompt(messages, frame.data_url)
 
@@ -930,6 +1011,9 @@ class BattlegroundsAgent(AgentBase):
             started_controller = True
         last_ui_frame_seq = 0
         consecutive_errors = 0
+        consecutive_frame_failures = 0
+        missing_window_since: float | None = None
+        last_health_check_ts = 0.0
         last_recruit_state_key: tuple[Any, ...] | None = None
         stalled_recruit_steps = 0
         last_power_event_ts = time.monotonic()
@@ -1284,6 +1368,13 @@ class BattlegroundsAgent(AgentBase):
                         )
                         if idle_think:
                             self._last_think = idle_think
+                        if idle_screen == "DISCONNECT_POPUP":
+                            await self._maybe_relaunch_hearthstone(
+                                force_restart=True,
+                                reason="DISCONNECT_POPUP (in-match idle)",
+                                stop_event=stop_event,
+                            )
+                            break
                         if idle_screen in ("GAME_OVER", "BG_LOBBY", "MAIN_MENU"):
                             visual_gameover_confirm_count += 1
                             if (
@@ -1363,10 +1454,115 @@ class BattlegroundsAgent(AgentBase):
                     and self.visual_ui_grounding
                     and state.phase in ("lobby", "game_over", "hero_select")
                 ):
+                    frame_retry_backoff = (
+                        1.5
+                        if self.action_settle_s >= 0.25
+                        else max(self.action_settle_s, 0.02)
+                    )
+                    # Periodically check /health for missing Hearthstone window (>=30s)
+                    now_h = time.monotonic()
+                    health_poll_interval = (
+                        min(5.0, max(self.missing_window_relaunch_s / 3.0, 0.02))
+                        if self.missing_window_relaunch_s > 0.0
+                        else 5.0
+                    )
+                    if (
+                        self.missing_window_relaunch_s > 0.0
+                        and (now_h - last_health_check_ts) >= health_poll_interval
+                    ):
+                        last_health_check_ts = now_h
+                        try:
+                            health_info = await self.executor.health()
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            logger.warning(
+                                "Lobby /health check failed: %s: %s",
+                                type(exc).__name__,
+                                exc,
+                            )
+                            health_info = None
+                        if isinstance(health_info, dict) and health_info.get("ok"):
+                            if "hearthstone_window" in health_info:
+                                if health_info.get("hearthstone_window") is None:
+                                    if missing_window_since is None:
+                                        missing_window_since = now_h
+                                    elif (
+                                        now_h - missing_window_since
+                                    ) >= self.missing_window_relaunch_s:
+                                        missing_dur = now_h - missing_window_since
+                                        missing_window_since = None
+                                        await self._maybe_relaunch_hearthstone(
+                                            force_restart=False,
+                                            reason=(
+                                                "hearthstone_window missing for "
+                                                f"{missing_dur:.1f}s"
+                                            ),
+                                            stop_event=stop_event,
+                                        )
+                                        continue
+                                else:
+                                    missing_window_since = None
+
                     latest = controller.frame_buffer.latest()
                     if latest is None:
-                        latest = await controller.ensure_latest_frame()
-                    if latest is not None and latest.seq > last_ui_frame_seq:
+                        try:
+                            latest = await controller.ensure_latest_frame()
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            consecutive_frame_failures += 1
+                            err_note = f"[Frame error] {type(exc).__name__}: {exc}"
+                            logger.warning(
+                                "Lobby ensure_latest_frame failed "
+                                "(phase=%s, frame_errs=%d): %s",
+                                state.phase,
+                                consecutive_frame_failures,
+                                err_note,
+                            )
+                            self._last_think = err_note[:240]
+                            controller.last_think = self._last_think
+                            if (
+                                consecutive_frame_failures
+                                >= self.frame_failure_relaunch_threshold
+                            ):
+                                streak = consecutive_frame_failures
+                                consecutive_frame_failures = 0
+                                await self._maybe_relaunch_hearthstone(
+                                    force_restart=False,
+                                    reason=f"{streak} consecutive /frame failures",
+                                    stop_event=stop_event,
+                                )
+                            else:
+                                await asyncio.sleep(frame_retry_backoff)
+                            continue
+
+                    if latest is None:
+                        consecutive_frame_failures += 1
+                        logger.warning(
+                            "No frame available from /frame "
+                            "(phase=%s, frame_errs=%d); backing off %.2fs",
+                            state.phase,
+                            consecutive_frame_failures,
+                            frame_retry_backoff,
+                        )
+                        if (
+                            consecutive_frame_failures
+                            >= self.frame_failure_relaunch_threshold
+                        ):
+                            streak = consecutive_frame_failures
+                            consecutive_frame_failures = 0
+                            await self._maybe_relaunch_hearthstone(
+                                force_restart=False,
+                                reason=f"{streak} consecutive /frame failures",
+                                stop_event=stop_event,
+                            )
+                        else:
+                            await asyncio.sleep(frame_retry_backoff)
+                        continue
+
+                    consecutive_frame_failures = 0
+                    if latest.seq > last_ui_frame_seq:
                         if state.phase == "game_over":
                             ui_hint = (
                                 "A Battlegrounds match just ended. Dismiss any "
@@ -1379,7 +1575,9 @@ class BattlegroundsAgent(AgentBase):
                                 "Navigate Hearthstone menus (MAIN_MENU 酒馆战棋, "
                                 "BG_INTRO 出发！, BG_LOBBY 开始/Play, or dismiss "
                                 "TUTORIAL_POPUP 好！/GAME_OVER banners) to enter "
-                                "and start a Battlegrounds match."
+                                "and start a Battlegrounds match. If an idle "
+                                "disconnect/closed dialog (关闭/游戏连接中断/"
+                                "Disconnected) is shown, output DISCONNECT_POPUP."
                             )
                         else:
                             ui_hint = (
@@ -1395,6 +1593,8 @@ class BattlegroundsAgent(AgentBase):
                                 phase=state.phase,
                                 context_hint=ui_hint,
                             )
+                        except asyncio.CancelledError:
+                            raise
                         except Exception as exc:
                             consecutive_errors += 1
                             err_note = f"[Visual UI error] {type(exc).__name__}: {exc}"
@@ -1446,11 +1646,32 @@ class BattlegroundsAgent(AgentBase):
                                 consecutive_errors,
                                 ui_res.get("error"),
                             )
+                            if ui_res.get("frame_error"):
+                                consecutive_frame_failures += 1
+                                if (
+                                    consecutive_frame_failures
+                                    >= self.frame_failure_relaunch_threshold
+                                ):
+                                    streak = consecutive_frame_failures
+                                    consecutive_frame_failures = 0
+                                    await self._maybe_relaunch_hearthstone(
+                                        force_restart=False,
+                                        reason=f"{streak} consecutive /frame failures",
+                                        stop_event=stop_event,
+                                    )
+                                    continue
                             await asyncio.sleep(_error_backoff_s(consecutive_errors))
                             continue
 
                         consecutive_errors = 0
                         last_ui_frame_seq = latest.seq
+                        if ui_res.get("screen") == "DISCONNECT_POPUP":
+                            await self._maybe_relaunch_hearthstone(
+                                force_restart=True,
+                                reason="DISCONNECT_POPUP",
+                                stop_event=stop_event,
+                            )
+                            continue
                         await asyncio.sleep(self.action_settle_s)
                         continue
 

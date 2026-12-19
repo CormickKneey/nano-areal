@@ -93,20 +93,22 @@ def select_newest_hearthstone_dir(dir_names: Sequence[str]) -> str | None:
 
 
 def build_remote_probe_command(remote_logs_dir: str) -> str:
-    """Build a POSIX shell command listing candidate remote Power.log files.
+    """Build a zsh/sh-safe remote command listing candidate Power.log files.
 
+    Uses `find` (no shell glob expansion) so missing directories or zero matches
+    always return empty stdout with exit code 0 on zsh, bash, and POSIX sh.
     Outputs one line per discovered file: `<mtime_epoch> <size_bytes> <full_path>`.
-    Supports both BSD/macOS `stat -f` and GNU/Linux `stat -c`.
     """
     quoted_dir = shlex.quote(remote_logs_dir.rstrip("/") or "/")
     return (
         f"REMOTE_DIR={quoted_dir}; "
-        'for f in "$REMOTE_DIR"/Hearthstone_*/Power.log "$REMOTE_DIR"/Power.log; do '
-        'if [ -f "$f" ]; then '
+        '[ -d "$REMOTE_DIR" ] || exit 0; '
+        'find "$REMOTE_DIR" -maxdepth 2 -name Power.log -type f 2>/dev/null '
+        "| while IFS= read -r f; do "
         "stat -f '%m %z %N' \"$f\" 2>/dev/null "
         "|| stat -c '%Y %s %n' \"$f\" 2>/dev/null; "
-        "fi; "
-        "done"
+        "done; "
+        "exit 0"
     )
 
 
@@ -297,7 +299,7 @@ class PowerLogMirrorDaemon:
         ssh_target: str = DEFAULT_SSH_TARGET,
         remote_logs_dir: str = DEFAULT_REMOTE_LOGS_DIR,
         local_logs_dir: Path | str = DEFAULT_LOCAL_LOGS_DIR,
-        scan_interval_s: float = 3.0,
+        scan_interval_s: float = 5.0,
         connect_timeout_s: int = 5,
         backoff_base_s: float = 1.0,
         backoff_max_s: float = 30.0,
@@ -473,6 +475,7 @@ class PowerLogMirrorDaemon:
         stop = stop_event or threading.Event()
         self.local_logs_dir.mkdir(parents=True, exist_ok=True)
         attempt = 0
+        logged_waiting = False
 
         while not stop.is_set():
             try:
@@ -492,15 +495,20 @@ class PowerLogMirrorDaemon:
                 continue
 
             if newest is None:
-                logger.info(
-                    "No Power.log found yet under %s:%s; re-checking in %.1fs",
-                    self.ssh_target,
-                    self.remote_logs_dir,
-                    self.scan_interval_s,
-                )
+                if not logged_waiting:
+                    logger.info(
+                        "No Power.log found yet under %s:%s; polling cleanly every "
+                        "%.1fs until Match 1 creates Power.log",
+                        self.ssh_target,
+                        self.remote_logs_dir,
+                        self.scan_interval_s,
+                    )
+                    logged_waiting = True
                 attempt = 0
                 stop.wait(self.scan_interval_s)
                 continue
+
+            logged_waiting = False
 
             reason, lived_s = self._mirror_single_entry(newest, stop_event=stop)
             if reason == "stopped" or stop.is_set():
@@ -550,7 +558,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--scan-interval",
         type=float,
-        default=3.0,
+        default=5.0,
         help="Seconds between remote checks for a newer Hearthstone_* directory",
     )
     parser.add_argument("--connect-timeout", type=int, default=5)

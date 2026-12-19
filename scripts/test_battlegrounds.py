@@ -6390,3 +6390,540 @@ def test_bg_vm_executor_server_side_hearthstone_focus_before_click_and_drag(
     frontmost["name"] = "Battle.net"
     res5 = prod_backend.click(960.0, 450.0, step_delay_ms=0.0)
     assert res5["ok"] is True
+
+
+def test_live_frame_500_resilience_and_episode_error_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import base64
+    from types import SimpleNamespace
+
+    from nano_areal.battlegrounds.duplex import DuplexStreamController
+    from nano_areal.battlegrounds.executor import make_synthetic_jpeg_frame
+    from scripts.run_bg_online_rl import build_arg_parser, run_online_rl
+
+    # 1. Transient /frame 500s do NOT crash DuplexStreamController or _run_live
+    frame_calls = {"count": 0}
+    valid_jpeg = make_synthetic_jpeg_frame(width=160, height=90, quality=70, step=1)
+
+    def _flaky_frame_transport(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/frame":
+            frame_calls["count"] += 1
+            if frame_calls["count"] <= 3:
+                return httpx.Response(500, json={"error": "window initializing"})
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "width": 160,
+                    "height": 90,
+                    "image_b64": base64.b64encode(valid_jpeg).decode("ascii"),
+                    "window_bounds": {
+                        "width": 1280.0,
+                        "height": 720.0,
+                        "offset_x": 0.0,
+                        "offset_y": 0.0,
+                    },
+                },
+            )
+        if request.url.path == "/health":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "hearthstone_window": {
+                        "width": 1280.0,
+                        "height": 720.0,
+                        "offset_x": 0.0,
+                        "offset_y": 0.0,
+                    },
+                },
+            )
+        if request.url.path in ("/click", "/drag", "/interrupt"):
+            return httpx.Response(200, json={"ok": True, "interrupted": False})
+        return httpx.Response(404, json={"error": "not found"})
+
+    log_file = tmp_path / "Power.log"
+    log_file.write_text("", encoding="utf-8")
+    tailer = PowerLogTailer(log_file, poll_interval_s=0.01, from_end=False)
+
+    vm_exec = VMHttpExecutor("http://192.168.64.2:8765")
+    stop_evt = asyncio.Event()
+
+    class _LobbyThenStopHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            stop_evt.set()
+            payload = {
+                "id": "chatcmpl-resilience-1",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": "mock-vlm",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": (
+                                "<think>On BG lobby, clicking Play.</think>\n"
+                                "<screen>BG_LOBBY</screen>\n"
+                                "<ui_action>CLICK 0.805 0.795</ui_action>"
+                            ),
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _LobbyThenStopHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    async def _run_flaky_live() -> None:
+        await vm_exec.aclose()
+        vm_exec._client = httpx.AsyncClient(
+            base_url="http://192.168.64.2:8765",
+            transport=httpx.MockTransport(_flaky_frame_transport),
+        )
+        try:
+            ctrl = DuplexStreamController(
+                vm_exec,
+                tailer=tailer,
+                capture_hz=40.0,
+            )
+            # First direct ensure_latest_frame hits HTTP 500 -> returns None, no crash
+            assert await ctrl.ensure_latest_frame() is None
+            assert ctrl.consecutive_frame_failures == 1
+
+            agent = BattlegroundsAgent(
+                executor=vm_exec,
+                tailer=tailer,
+                duplex_enabled=True,
+                duplex_controller=ctrl,
+                visual_ui_grounding=True,
+                action_settle_s=0.02,
+                frame_failure_relaunch_threshold=10,
+                missing_window_relaunch_s=0.0,
+            )
+            rewards = await agent.run(
+                {"mode": "vm", "stop_event": stop_evt},
+                base_url=f"http://127.0.0.1:{port}/v1",
+                api_key="test-key",
+            )
+            assert isinstance(rewards, dict)
+            assert frame_calls["count"] >= 4
+            assert stop_evt.is_set()
+        finally:
+            await vm_exec.aclose()
+
+    try:
+        asyncio.run(_run_flaky_live())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2.0)
+
+    # 2. run_online_rl catches unexpected arun_episode exceptions in live/vm mode
+    #    and retries cleanly on the next cycle instead of crashing the 7x24 daemon.
+    ep_attempts = {"n": 0}
+    dummy_traj = SimpleNamespace(
+        input_ids=torch.tensor([1, 2, 3, 4], dtype=torch.long),
+        response_mask=torch.tensor([0, 0, 1, 1], dtype=torch.float32),
+        reward=0.5,
+        logprobs=torch.tensor([0.0, 0.0, -0.3, -0.2], dtype=torch.float32),
+        truncated=False,
+        pixel_values=None,
+        image_grid_thw=None,
+        pixel_values_ref=None,
+    )
+
+    async def _fake_start_mlx(**_kw: Any) -> tuple[Any, Any]:
+        return None, None
+
+    def _fake_stop_mlx(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    class _FakeProxy:
+        def __init__(self, *_a: Any, **_kw: Any):
+            self.expected_policy_version = 0
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    class _FlakyEpisodeWorkflow:
+        def __init__(self, agent: Any, *_a: Any, **_kw: Any):
+            self.agent = agent
+
+        async def arun_episode(self, _data: dict[str, Any]) -> list[Any]:
+            ep_attempts["n"] += 1
+            if ep_attempts["n"] == 1:
+                raise RuntimeError("transient 500 during VM startup")
+            self.agent.last_match_summary = SimpleNamespace(
+                placement=3,
+                step_turns=[1],
+                response_ids=["r0"],
+            )
+            return [dummy_traj]
+
+    def _fake_lora(**kw: Any) -> dict[str, Any]:
+        out_peft = tmp_path / f"res_peft_v{kw['next_version']}"
+        out_peft.mkdir(parents=True, exist_ok=True)
+        return {
+            "peft_dir": str(out_peft),
+            "policy_loss": -0.01,
+            "kl_divergence": 0.001,
+            "avg_reward": 0.5,
+            "avg_advantage": 0.0,
+            "duration_seconds": 0.05,
+            "peak_memory_gb": 1.0,
+        }
+
+    monkeypatch.setattr("scripts.run_bg_online_rl._start_mlx_server", _fake_start_mlx)
+    monkeypatch.setattr("scripts.run_bg_online_rl._stop_mlx_server", _fake_stop_mlx)
+    monkeypatch.setattr("scripts.run_bg_online_rl.OpenAIProxyServer", _FakeProxy)
+    monkeypatch.setattr(
+        "scripts.run_bg_online_rl.OpenAIProxyWorkflow", _FlakyEpisodeWorkflow
+    )
+    monkeypatch.setattr(
+        "scripts.run_bg_online_rl.run_bounded_lora_update", _fake_lora
+    )
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained",
+        lambda *_a, **_kw: SimpleNamespace(),
+    )
+
+    parser = build_arg_parser()
+    run_args = parser.parse_args(
+        [
+            "--mode",
+            "vm",
+            "--power-log",
+            str(log_file),
+            "--update-every-matches",
+            "1",
+            "--max-cycles",
+            "1",
+            "--output",
+            str(tmp_path / "resilient_out"),
+        ]
+    )
+    run_args.live_error_retry_s = 0.01
+    summary = asyncio.run(run_online_rl(run_args))
+    assert ep_attempts["n"] == 2
+    assert summary["cycles_completed"] == 1
+    assert summary["matches_completed"] == 1
+
+
+def test_launch_hearthstone_endpoint_and_disconnect_popup_auto_relaunch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from types import SimpleNamespace
+
+    from nano_areal.battlegrounds.duplex import (
+        VALID_UI_SCREENS,
+        DuplexStreamController,
+        apply_lobby_safety_guardrail,
+        parse_ui_action,
+    )
+    from scripts import bg_vm_executor as bg_vm
+
+    # 1. DISCONNECT_POPUP screen parsing & safety guardrail
+    assert "DISCONNECT_POPUP" in VALID_UI_SCREENS
+    parsed_disc = parse_ui_action(
+        "<think>游戏连接中断 / Closed popup shown.</think>\n"
+        "<screen>DISCONNECT_POPUP</screen>\n"
+        "<ui_action>CLICK 0.50 0.55</ui_action>"
+    )
+    assert parsed_disc.screen == "DISCONNECT_POPUP"
+    guarded_disc = apply_lobby_safety_guardrail(parsed_disc, phase="lobby")
+    assert guarded_disc.screen == "DISCONNECT_POPUP"
+    assert guarded_disc.kind == "wait"
+    assert guarded_disc.guardrail_applied is True
+
+    alias_disc = parse_ui_action(
+        "<think>Server closed dialog.</think>\n"
+        "<screen>CLOSED</screen>\n"
+        "<ui_action>WAIT</ui_action>"
+    )
+    assert alias_disc.screen == "DISCONNECT_POPUP"
+
+    # 2. POST /launch-hearthstone on bg_vm_executor.py (force_restart=False & True)
+    fake_bnet = tmp_path / "Battle.net"
+    fake_bnet.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    run_cmds: list[list[str]] = []
+    popen_cmds: list[list[str]] = []
+    hs_running = {"value": False}
+
+    def _fake_subproc_run(cmd: list[str], **_kw: Any) -> SimpleNamespace:
+        run_cmds.append(list(cmd))
+        return SimpleNamespace(returncode=0)
+
+    def _fake_popen(cmd: list[str], **_kw: Any) -> SimpleNamespace:
+        popen_cmds.append(list(cmd))
+        return SimpleNamespace(pid=4242)
+
+    monkeypatch.setattr(bg_vm, "BATTLE_NET_BIN_PATHS", (str(fake_bnet),))
+    monkeypatch.setattr(bg_vm, "is_hearthstone_running", lambda: hs_running["value"])
+    monkeypatch.setattr(bg_vm.subprocess, "run", _fake_subproc_run)
+    monkeypatch.setattr(bg_vm.subprocess, "Popen", _fake_popen)
+
+    backend = bg_vm.PointerBackend(
+        mock=False,
+        native_bridge=SimpleNamespace(  # type: ignore[arg-type]
+            post=lambda *_a: {"ok": True},
+            health=lambda: {"accessibility_trusted": True},
+            close=lambda: None,
+        ),
+        restart_wait_s=0.0,
+        focus_settle_s=0.0,
+    )
+    srv = bg_vm.VMExecutorHTTPServer(("127.0.0.1", 0), token="tok123", backend=backend)
+    port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+
+    async def _call_launch_endpoint() -> None:
+        ex = VMHttpExecutor(f"http://127.0.0.1:{port}", token="tok123")
+        try:
+            # Not running -> spawns Battle.net --exec=launch WTCG without pkill
+            ok1 = await ex.launch_hearthstone(force_restart=False)
+            assert ok1 is True
+            assert run_cmds == []
+            assert popen_cmds == [[str(fake_bnet), "--exec=launch WTCG"]]
+
+            # force_restart=True -> pkill -x Hearthstone + spawns Battle.net launcher
+            ok2 = await ex.launch_hearthstone(force_restart=True)
+            assert ok2 is True
+            assert run_cmds == [["pkill", "-x", "Hearthstone"]]
+            assert len(popen_cmds) == 2
+        finally:
+            await ex.aclose()
+
+    try:
+        asyncio.run(_call_launch_endpoint())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        srv_thread.join(timeout=2.0)
+
+    # 3. BattlegroundsAgent._run_live triggers force_restart=True on DISCONNECT_POPUP
+    #    and throttles repeat relaunches within 90s
+    disconnect_calls = {"n": 0}
+    stop_evt = asyncio.Event()
+
+    class _DisconnectVLMHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            disconnect_calls["n"] += 1
+            if disconnect_calls["n"] >= 2:
+                stop_evt.set()
+            payload = {
+                "id": f"chatcmpl-disc-{disconnect_calls['n']}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": "mock-vlm",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": (
+                                "<think>关闭: 游戏连接中断 dialog visible.</think>\n"
+                                "<screen>DISCONNECT_POPUP</screen>\n"
+                                "<ui_action>WAIT</ui_action>"
+                            ),
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    vlm_srv = ThreadingHTTPServer(("127.0.0.1", 0), _DisconnectVLMHandler)
+    vlm_port = vlm_srv.server_address[1]
+    vlm_thread = threading.Thread(target=vlm_srv.serve_forever, daemon=True)
+    vlm_thread.start()
+
+    log_file = tmp_path / "disc_Power.log"
+    log_file.write_text("", encoding="utf-8")
+    tailer = PowerLogTailer(log_file, poll_interval_s=0.01, from_end=False)
+    dry_exec = DryRunExecutor()
+    ctrl = DuplexStreamController(dry_exec, tailer=tailer, capture_hz=40.0)
+    agent = BattlegroundsAgent(
+        executor=dry_exec,
+        tailer=tailer,
+        duplex_enabled=True,
+        duplex_controller=ctrl,
+        visual_ui_grounding=True,
+        action_settle_s=0.02,
+        relaunch_throttle_s=90.0,
+        relaunch_wait_s=0.0,
+        missing_window_relaunch_s=0.0,
+    )
+    try:
+        asyncio.run(
+            agent.run(
+                {"mode": "vm", "stop_event": stop_evt},
+                base_url=f"http://127.0.0.1:{vlm_port}/v1",
+                api_key="test-key",
+            )
+        )
+    finally:
+        vlm_srv.shutdown()
+        vlm_srv.server_close()
+        vlm_thread.join(timeout=2.0)
+
+    # Two DISCONNECT_POPUP frames within 90s -> relaunched exactly once (throttled!)
+    assert disconnect_calls["n"] >= 2
+    assert dry_exec.launch_history == [True]
+
+    # 4. 5 consecutive /frame failures while idle triggers launch_hearthstone(False)
+    fail_stop = asyncio.Event()
+    fail_launches: list[bool] = []
+
+    class _NoFrameExecutor(DryRunExecutor):
+        async def capture_frame(
+            self, width: int = 640, height: int = 360, quality: int = 70
+        ) -> Any:
+            return None
+
+        async def launch_hearthstone(self, *, force_restart: bool = False) -> bool:
+            fail_launches.append(bool(force_restart))
+            fail_stop.set()
+            return True
+
+    nf_exec = _NoFrameExecutor()
+    nf_tailer = PowerLogTailer(log_file, poll_interval_s=0.01, from_end=False)
+    nf_ctrl = DuplexStreamController(nf_exec, tailer=nf_tailer, capture_hz=20.0)
+    nf_agent = BattlegroundsAgent(
+        executor=nf_exec,
+        tailer=nf_tailer,
+        duplex_enabled=True,
+        duplex_controller=nf_ctrl,
+        visual_ui_grounding=True,
+        action_settle_s=0.01,
+        relaunch_throttle_s=90.0,
+        relaunch_wait_s=0.0,
+        missing_window_relaunch_s=0.0,
+        frame_failure_relaunch_threshold=5,
+    )
+    asyncio.run(
+        nf_agent.run(
+            {"mode": "vm", "stop_event": fail_stop},
+            base_url="http://127.0.0.1:9/v1",
+            api_key="test-key",
+        )
+    )
+    assert fail_launches == [False]
+
+
+def test_bg_vm_powerlog_mirror_clean_find_probe_without_powerlog(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+):
+    import logging
+    import shutil
+    import subprocess
+
+    from scripts import bg_vm_powerlog_mirror as mirror_mod
+
+    shell_bin = shutil.which("zsh") or shutil.which("sh")
+    assert shell_bin is not None
+
+    # 1. Missing directory -> exit 0, empty stdout, zero "no matches found" stderr
+    missing_dir = tmp_path / "does_not_exist"
+    probe_missing = mirror_mod.build_remote_probe_command(str(missing_dir))
+    assert "find " in probe_missing
+    res_missing = subprocess.run(
+        [shell_bin, "-c", probe_missing],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_missing.returncode == 0
+    assert res_missing.stdout.strip() == ""
+    assert "no matches found" not in res_missing.stderr.lower()
+
+    # 2. Existing Logs dir with NO Power.log yet -> exit 0, empty stdout, no zsh error
+    empty_logs = tmp_path / "Logs"
+    (empty_logs / "Hearthstone_2026_12_19_22_00_00").mkdir(parents=True)
+    probe_empty = mirror_mod.build_remote_probe_command(str(empty_logs))
+    res_empty = subprocess.run(
+        [shell_bin, "-c", probe_empty],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_empty.returncode == 0
+    assert res_empty.stdout.strip() == ""
+    assert "no matches found" not in res_empty.stderr.lower()
+    assert mirror_mod.parse_remote_probe_output(res_empty.stdout, str(empty_logs)) == []
+
+    # 3. Once Match 1 creates Power.log, find probe returns it cleanly
+    power_log = empty_logs / "Hearthstone_2026_12_19_22_00_00" / "Power.log"
+    power_log.write_text("CREATE_GAME\n", encoding="utf-8")
+    res_found = subprocess.run(
+        [shell_bin, "-c", probe_empty],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_found.returncode == 0
+    entries = mirror_mod.parse_remote_probe_output(res_found.stdout, str(empty_logs))
+    assert len(entries) == 1
+    assert entries[0].subdir_name == "Hearthstone_2026_12_19_22_00_00"
+
+    # 4. Daemon logs INFO once (no spam) while polling cleanly with no Power.log yet
+    daemon = mirror_mod.PowerLogMirrorDaemon(
+        ssh_target="x@192.168.64.2",
+        remote_logs_dir=str(empty_logs),
+        local_logs_dir=tmp_path / "mirror-local",
+        scan_interval_s=0.5,
+    )
+    stop_evt = threading.Event()
+    probes = {"count": 0}
+
+    def _empty_probe() -> Any:
+        probes["count"] += 1
+        if probes["count"] >= 3:
+            stop_evt.set()
+        return None
+
+    daemon.probe_newest = _empty_probe  # type: ignore[method-assign]
+    daemon.scan_interval_s = 0.01
+    with caplog.at_level(logging.INFO, logger="bg_vm_powerlog_mirror"):
+        rc = daemon.run_forever(stop_event=stop_evt)
+    assert rc == 0
+    assert probes["count"] == 3
+    waiting_msgs = [
+        rec.message
+        for rec in caplog.records
+        if "No Power.log found yet" in rec.message
+    ]
+    assert len(waiting_msgs) == 1

@@ -50,6 +50,7 @@ VALID_UI_SCREENS: tuple[str, ...] = (
     "BG_LOBBY",
     "HERO_SELECT",
     "TUTORIAL_POPUP",
+    "DISCONNECT_POPUP",
     "GAME_OVER",
     "POPUP",
     "COLLECTION_OR_OTHER",
@@ -65,6 +66,11 @@ _SCREEN_ALIASES: dict[str, str] = {
     "TUTORIAL": "TUTORIAL_POPUP",
     "TUTORIAL_DIALOG": "TUTORIAL_POPUP",
     "TUTORIAL_MODAL": "TUTORIAL_POPUP",
+    "DISCONNECT": "DISCONNECT_POPUP",
+    "DISCONNECTED": "DISCONNECT_POPUP",
+    "CLOSED": "DISCONNECT_POPUP",
+    "CONNECTION_LOST": "DISCONNECT_POPUP",
+    "IDLE_DISCONNECT": "DISCONNECT_POPUP",
     "POST_GAME": "GAME_OVER",
     "MATCH_END": "GAME_OVER",
     "VICTORY": "GAME_OVER",
@@ -111,6 +117,9 @@ VISUAL_UI_SYSTEM_PROMPT = (
     "State the placement number in <think> if visible.\n"
     "- TUTORIAL_POPUP: Modal Battlegrounds tutorial dialog box with a centered "
     "好！ / OK / 继续 button.\n"
+    "- DISCONNECT_POPUP: Hearthstone idle-disconnect or server-closed dialog "
+    "showing 关闭 / 游戏连接中断 / 与炉石传说的连接已断开 / Closed / Disconnected / "
+    "Playful Sprites.\n"
     "- POPUP: Other modal dialog, reconnect banner, or reward claim overlay.\n"
     "- COLLECTION_OR_OTHER: Wrong menu such as Collection (我的收藏), "
     "Tavern Brawl (乱斗模式), Deck Editor (套牌), Shop (商店), Journal (日志), "
@@ -122,7 +131,7 @@ VISUAL_UI_SYSTEM_PROMPT = (
     "Respond strictly in this format:\n"
     "<think>concise visual reasoning (1-2 sentences)</think>\n"
     "<screen>BG_LOBBY|BG_INTRO|MAIN_MENU|HERO_SELECT|GAME_OVER|TUTORIAL_POPUP|"
-    "POPUP|COLLECTION_OR_OTHER|IN_MATCH</screen>\n"
+    "DISCONNECT_POPUP|POPUP|COLLECTION_OR_OTHER|IN_MATCH</screen>\n"
     "<ui_action>CLICK x y</ui_action>\n"
     "or <ui_action>DRAG x1 y1 x2 y2</ui_action>\n"
     "or <ui_action>WAIT</ui_action>\n\n"
@@ -664,6 +673,23 @@ def apply_lobby_safety_guardrail(
             screen="TUTORIAL_POPUP",
             guardrail_applied=True,
             label_override="DISMISS TUTORIAL_POPUP -> OK (好！)",
+        )
+
+    if action.screen == "DISCONNECT_POPUP":
+        note = (
+            "[Guardrail] DISCONNECT_POPUP detected (关闭/游戏连接中断/Disconnected) "
+            "-> pausing click for Hearthstone relaunch."
+        )
+        think_text = f"{base_think} | {note}" if base_think else note
+        return ParsedUIAction(
+            kind="wait",
+            think_text=think_text,
+            valid=True,
+            raw_action="WAIT",
+            error=None,
+            screen="DISCONNECT_POPUP",
+            guardrail_applied=True,
+            label_override="DISCONNECT_POPUP -> Relaunch Hearthstone",
         )
 
     # Login / Daily Quests / reward POPUP overlays stall forever if the VLM
@@ -1213,6 +1239,7 @@ class DuplexStreamController:
         self.frames_captured = 0
         self.frames_accepted = 0
         self.frames_skipped = 0
+        self.consecutive_frame_failures = 0
         self.interrupt_count = 0
         self.last_frame_diff = 0.0
         self.last_vision_latency_ms = 0.0
@@ -1306,11 +1333,27 @@ class DuplexStreamController:
             self._last_phase = current_phase
             self._last_discover_count = discover_count
 
-        frame = await self.executor.capture_frame(
-            width=self.frame_width,
-            height=self.frame_height,
-            quality=self.jpeg_quality,
-        )
+        try:
+            frame = await self.executor.capture_frame(
+                width=self.frame_width,
+                height=self.frame_height,
+                quality=self.jpeg_quality,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.consecutive_frame_failures += 1
+            if self.consecutive_frame_failures in (1, 5, 20) or (
+                self.consecutive_frame_failures % 50 == 0
+            ):
+                logger.warning(
+                    "Frame capture failed in perceive_once (#%d): %s: %s",
+                    self.consecutive_frame_failures,
+                    type(exc).__name__,
+                    exc,
+                )
+            frame = None
+
         if frame is None:
             if phase_barge_reason and self._action_in_flight:
                 await self.trigger_barge_in(
@@ -1320,6 +1363,7 @@ class DuplexStreamController:
                 )
             return None
 
+        self.consecutive_frame_failures = 0
         self.frames_captured += 1
         self.last_vision_latency_ms = float(frame.latency_ms)
         diff_res = self.diff_gate.evaluate(frame.jpeg_bytes)
@@ -1388,14 +1432,31 @@ class DuplexStreamController:
                     pass
 
     async def ensure_latest_frame(self, *, force: bool = False) -> BufferedFrame | None:
-        """Return latest buffered keyframe, capturing immediately if empty or forced."""
+        """Return latest buffered keyframe, capturing immediately if empty or forced.
+
+        Never raises on transient `/frame` HTTP/network errors; returns the
+        last buffered frame (or `None` if none exists yet).
+        """
         if force:
-            frame = await self.executor.capture_frame(
-                width=self.frame_width,
-                height=self.frame_height,
-                quality=self.jpeg_quality,
-            )
+            try:
+                frame = await self.executor.capture_frame(
+                    width=self.frame_width,
+                    height=self.frame_height,
+                    quality=self.jpeg_quality,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.consecutive_frame_failures += 1
+                logger.warning(
+                    "Forced frame capture failed (#%d): %s: %s",
+                    self.consecutive_frame_failures,
+                    type(exc).__name__,
+                    exc,
+                )
+                frame = None
             if frame is not None:
+                self.consecutive_frame_failures = 0
                 self.frames_captured += 1
                 self.frames_accepted += 1
                 self.last_vision_latency_ms = float(frame.latency_ms)
@@ -1407,7 +1468,19 @@ class DuplexStreamController:
         latest = self.frame_buffer.latest()
         if latest is not None:
             return latest
-        return await self.perceive_once()
+        try:
+            return await self.perceive_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.consecutive_frame_failures += 1
+            logger.warning(
+                "ensure_latest_frame perceive_once failed (#%d): %s: %s",
+                self.consecutive_frame_failures,
+                type(exc).__name__,
+                exc,
+            )
+            return None
 
     async def execute_ui_action(self, action: ParsedUIAction) -> ExecutionResult:
         """Execute a normalized Visual UI Grounding CLICK or DRAG interruptibly."""
@@ -1698,9 +1771,37 @@ class DuplexStreamController:
         skip_rl_record: bool = True,
     ) -> dict[str, Any]:
         """Run one Visual UI Grounding step using the latest 640x360 keyframe."""
-        buffered = await self.ensure_latest_frame(force=force)
+        try:
+            buffered = await self.ensure_latest_frame(force=force)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            err_msg = f"Frame capture error: {type(exc).__name__}: {exc}"
+            logger.warning(
+                "Visual UI grounding frame capture failed (phase=%s): %s",
+                phase,
+                err_msg,
+            )
+            return {
+                "ok": False,
+                "error": err_msg,
+                "frame_error": True,
+                "parsed": None,
+                "execution": None,
+                "overlay": None,
+                "think_text": self.last_think,
+                "screen": None,
+                "guardrail_applied": False,
+                "stuck_recovery": False,
+                "latency_ms": 0.0,
+                "visual_mode": "visual",
+            }
         if buffered is None:
-            return {"ok": False, "error": "No frame available for visual UI grounding"}
+            return {
+                "ok": False,
+                "error": "No frame available for visual UI grounding",
+                "frame_error": True,
+            }
         messages = build_visual_ui_prompt(
             buffered.frame.data_url,
             phase=phase,

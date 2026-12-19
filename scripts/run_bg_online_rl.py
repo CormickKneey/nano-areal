@@ -701,7 +701,31 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                                 and not bool(getattr(args, "from_beginning", False))
                             ),
                         }
-                        trajs = await workflow.arun_episode(episode_data)
+                        try:
+                            trajs = await workflow.arun_episode(episode_data)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            if not is_live_mode:
+                                raise
+                            retry_delay_s = float(
+                                getattr(args, "live_error_retry_s", 10.0)
+                            )
+                            logger.exception(
+                                "Live episode #%d in cycle %d raised an unexpected "
+                                "error; sleeping %.1fs before retrying next cycle",
+                                episode_attempt,
+                                completed_cycles + 1,
+                                retry_delay_s,
+                            )
+                            if retry_delay_s > 0.0:
+                                try:
+                                    await asyncio.wait_for(
+                                        stop_event.wait(), timeout=retry_delay_s
+                                    )
+                                except asyncio.TimeoutError:
+                                    pass
+                            break
                         if not trajs:
                             logger.warning(
                                 "Episode #%d in cycle %d yielded 0 trajectories "
