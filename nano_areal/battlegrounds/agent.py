@@ -381,6 +381,7 @@ class BattlegroundsAgent(AgentBase):
         self.visual_ui_grounding = bool(visual_ui_grounding)
         self.duplex_controller = duplex_controller
         self._active_controller: DuplexStreamController | None = duplex_controller
+        self._last_think: str = ""
         self.last_match_summary: MatchSummary | None = None
 
     def _get_or_create_controller(self) -> DuplexStreamController | None:
@@ -407,6 +408,7 @@ class BattlegroundsAgent(AgentBase):
         controller: DuplexStreamController | None,
         visual_mode: str = "hybrid",
         overlay: dict[str, Any] | None = None,
+        last_think: str | None = None,
     ) -> dict[str, Any]:
         if controller is None:
             return snapshot
@@ -414,10 +416,16 @@ class BattlegroundsAgent(AgentBase):
         mode: Any = (
             visual_mode if visual_mode in ("hybrid", "visual", "text") else "hybrid"
         )
+        effective_think = (
+            last_think
+            if last_think is not None
+            else (controller.last_think or self._last_think)
+        )
         enriched["duplex"] = controller.telemetry_dict(
             multimodal_train=self.multimodal_train,
             visual_mode=mode,
             overlay=overlay,
+            last_think=effective_think,
         )
         return enriched
 
@@ -500,6 +508,9 @@ class BattlegroundsAgent(AgentBase):
         finish_reason = getattr(choice, "finish_reason", None)
         truncated = finish_reason in ("length", "max_tokens")
         parsed = parse_decision(content, legal_actions)
+        self._last_think = parsed.think_text
+        if controller is not None:
+            controller.last_think = parsed.think_text
 
         action_probs: dict[str, float] = {}
         if choice.logprobs and choice.logprobs.content:
@@ -551,6 +562,7 @@ class BattlegroundsAgent(AgentBase):
             controller=controller,
             visual_mode=visual_mode,
             overlay=overlay,
+            last_think=parsed.think_text,
         )
 
         unspent_gold = state.gold if chosen.action_type == "END_TURN" else 0
@@ -727,6 +739,7 @@ class BattlegroundsAgent(AgentBase):
                         sim.state.snapshot(),
                         controller=controller,
                         visual_mode="hybrid",
+                        last_think=record["think_text"],
                     )
                     await self.telemetry.upsert_agent_status(
                         phase=status_phase,
@@ -876,6 +889,7 @@ class BattlegroundsAgent(AgentBase):
                                     state.snapshot(),
                                     controller=controller,
                                     visual_mode="hybrid",
+                                    last_think=record["think_text"],
                                 )
                                 await self.telemetry.upsert_agent_status(
                                     phase=state.phase,
@@ -917,12 +931,18 @@ class BattlegroundsAgent(AgentBase):
                             phase=state.phase,
                             context_hint=ui_hint,
                         )
+                        ui_think = str(
+                            ui_res.get("think_text") or controller.last_think or ""
+                        )
+                        if ui_think:
+                            self._last_think = ui_think
                         if self.telemetry is not None:
                             current_board = self._attach_duplex_snapshot(
                                 state.snapshot(),
                                 controller=controller,
                                 visual_mode="visual",
                                 overlay=ui_res.get("overlay"),
+                                last_think=ui_think,
                             )
                             active_mid = (
                                 match_id if match_id in registered_match_ids else None
@@ -1040,6 +1060,10 @@ class BattlegroundsAgent(AgentBase):
                 final_state.snapshot(),
                 controller=controller,
                 visual_mode="hybrid",
+                last_think=(
+                    self._last_think
+                    or (controller.last_think if controller is not None else "")
+                ),
             )
             await self.telemetry.upsert_agent_status(
                 phase="matching",

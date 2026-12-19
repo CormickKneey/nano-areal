@@ -3319,3 +3319,446 @@ def test_bg_executor_app_native_bridge_zero_warnings_and_codesign(tmp_path: Path
             assert verify.returncode == 0, verify.stderr
 
 
+def test_lobby_safety_guardrails_main_menu_collection_and_danger_zone():
+    from nano_areal.battlegrounds.duplex import (
+        BATTLEGROUNDS_MENU_COORDS,
+        DANGER_ZONE_MIN_Y,
+        SAFE_BACK_COORDS,
+        VISUAL_UI_SYSTEM_PROMPT,
+        apply_lobby_safety_guardrail,
+        build_duplex_telemetry,
+        build_visual_ui_prompt,
+        is_danger_zone,
+        parse_ui_action,
+        ui_action_to_overlay,
+    )
+
+    # Prompt includes <screen> schema and 1-shot example
+    assert "<screen>" in VISUAL_UI_SYSTEM_PROMPT
+    assert "MAIN_MENU" in VISUAL_UI_SYSTEM_PROMPT
+    assert "COLLECTION_OR_OTHER" in VISUAL_UI_SYSTEM_PROMPT
+    assert "Example:" in VISUAL_UI_SYSTEM_PROMPT
+    ui_msgs = build_visual_ui_prompt("data:image/jpeg;base64,AAAA", phase="lobby")
+    assert "MAIN_MENU" in ui_msgs[-1]["content"][-1]["text"]
+
+    # 1. MAIN_MENU misclick (0.49, 0.34) -> deterministic Battlegrounds (0.50, 0.375)
+    raw_main = parse_ui_action(
+        "<think>Main menu open, clicking Battlegrounds.</think>\n"
+        "<screen>MAIN_MENU</screen>\n"
+        "<ui_action>CLICK 0.49 0.34</ui_action>"
+    )
+    assert raw_main.valid is True
+    assert raw_main.screen == "MAIN_MENU"
+    guarded_main = apply_lobby_safety_guardrail(raw_main, phase="lobby")
+    assert guarded_main.valid is True
+    assert guarded_main.kind == "click"
+    assert (guarded_main.x1, guarded_main.y1) == BATTLEGROUNDS_MENU_COORDS
+    assert guarded_main.x1 == pytest.approx(0.50)
+    assert guarded_main.y1 == pytest.approx(0.375)
+    assert guarded_main.label == "NAV MAIN_MENU -> Battlegrounds (酒馆战棋)"
+    assert guarded_main.guardrail_applied is True
+    assert guarded_main.screen == "MAIN_MENU"
+
+    overlay_main = ui_action_to_overlay(guarded_main)
+    assert overlay_main is not None
+    assert overlay_main["guardrail_applied"] is True
+    assert overlay_main["screen"] == "MAIN_MENU"
+    assert overlay_main["label"] == "NAV MAIN_MENU -> Battlegrounds (酒馆战棋)"
+    tel_main = build_duplex_telemetry(
+        overlay=overlay_main, last_think=guarded_main.think_text
+    )
+    assert tel_main["overlay"]["guardrail_applied"] is True
+    assert tel_main["overlay"]["screen"] == "MAIN_MENU"
+    assert tel_main["last_think"] == guarded_main.think_text
+
+    # Inactive outside lobby / game_over
+    untouched = apply_lobby_safety_guardrail(raw_main, phase="recruiting")
+    assert untouched.x1 == pytest.approx(0.49)
+    assert untouched.y1 == pytest.approx(0.34)
+    assert untouched.guardrail_applied is False
+
+    # 2. COLLECTION_OR_OTHER -> deterministic safe escape Back (0.91, 0.92)
+    raw_coll = parse_ui_action(
+        "<think>Accidentally opened Tavern Brawl deck editor.</think>\n"
+        "<screen>COLLECTION_OR_OTHER</screen>\n"
+        "<ui_action>CLICK 0.32 0.85</ui_action>"
+    )
+    assert raw_coll.screen == "COLLECTION_OR_OTHER"
+    guarded_coll = apply_lobby_safety_guardrail(raw_coll, phase="game_over")
+    assert guarded_coll.valid is True
+    assert guarded_coll.kind == "click"
+    assert (guarded_coll.x1, guarded_coll.y1) == SAFE_BACK_COORDS
+    assert guarded_coll.x1 == pytest.approx(0.91)
+    assert guarded_coll.y1 == pytest.approx(0.92)
+    assert guarded_coll.label == "SAFE ESCAPE -> Back from Collection/Other"
+    assert guarded_coll.guardrail_applied is True
+
+    # 3. Danger-zone bottom strip (y >= 0.78) hard block -> WAIT
+    assert is_danger_zone(0.50, DANGER_ZONE_MIN_Y) is True
+    assert is_danger_zone(0.15, 0.88) is True
+    assert is_danger_zone(0.50, 0.779) is False
+
+    for screen_tag in ("<screen>POPUP</screen>\n", ""):
+        danger_click = parse_ui_action(
+            f"<think>Clicking bottom icon.</think>\n{screen_tag}"
+            "<ui_action>CLICK 0.22 0.85</ui_action>"
+        )
+        blocked = apply_lobby_safety_guardrail(danger_click, phase="lobby")
+        assert blocked.valid is True
+        assert blocked.kind == "wait"
+        assert blocked.x1 is None and blocked.y1 is None
+        assert blocked.guardrail_applied is True
+        assert "Blocked danger-zone" in blocked.think_text
+        assert "WAIT" in blocked.think_text
+
+    # Bottom-bar Play button IS allowed on BG_LOBBY
+    bg_lobby_play = parse_ui_action(
+        "<think>Ready in Battlegrounds lobby; click Play.</think>\n"
+        "<screen>BG_LOBBY</screen>\n"
+        "<ui_action>CLICK 0.65 0.82</ui_action>"
+    )
+    allowed = apply_lobby_safety_guardrail(bg_lobby_play, phase="lobby")
+    assert allowed.kind == "click"
+    assert allowed.x1 == pytest.approx(0.65)
+    assert allowed.y1 == pytest.approx(0.82)
+    assert allowed.guardrail_applied is False
+
+
+def test_guaranteed_cot_think_text_fallback_and_duplex_last_think(tmp_path: Path):
+    from nano_areal.battlegrounds.agent import DryRunMatchSimulator
+    from nano_areal.battlegrounds.duplex import (
+        DuplexStreamController,
+        build_duplex_telemetry,
+        parse_ui_action,
+    )
+    from nano_areal.battlegrounds.state_prompt import SYSTEM_PROMPT
+
+    # SYSTEM_PROMPT includes 1-shot example
+    assert "Example:" in SYSTEM_PROMPT
+    assert "<think>" in SYSTEM_PROMPT and "<action>" in SYSTEM_PROMPT
+
+    sim = DryRunMatchSimulator(seed=7, max_turns=2)
+    actions = generate_legal_actions(sim.state)
+    first_action = actions[0]
+
+    # 1. parse_decision() fallback: prose before <action> (no <think> tags)
+    long_prose = "A" * 450
+    pre_tag_dec = parse_decision(f"{long_prose}\n<action>0</action>", actions)
+    assert pre_tag_dec.valid is True
+    assert pre_tag_dec.action_id == 0
+    assert len(pre_tag_dec.think_text) == 400
+    assert pre_tag_dec.think_text == "A" * 400
+
+    # 2. parse_decision() fallback: bare <action> tag only -> synthesized non-empty note
+    bare_dec = parse_decision("<action>0</action>", actions)
+    assert bare_dec.valid is True
+    assert bare_dec.think_text != ""
+    assert first_action.label in bare_dec.think_text
+
+    # Empty <think></think> also falls back to synthesized non-empty note
+    empty_think_dec = parse_decision("<think>   </think>\n<action>0</action>", actions)
+    assert empty_think_dec.valid is True
+    assert empty_think_dec.think_text != ""
+    assert first_action.label in empty_think_dec.think_text
+
+    # Even completely empty response yields non-empty think_text
+    empty_dec = parse_decision("", actions)
+    assert empty_dec.valid is False
+    assert empty_dec.think_text != ""
+
+    # 3. parse_ui_action() fallback: prose before <screen>/<ui_action> (no <think> tags)
+    ui_pre = parse_ui_action(
+        "I see the Play button in the Battlegrounds lobby.\n"
+        "<screen>BG_LOBBY</screen>\n"
+        "<ui_action>CLICK 0.65 0.72</ui_action>"
+    )
+    assert ui_pre.valid is True
+    assert ui_pre.screen == "BG_LOBBY"
+    assert ui_pre.think_text == "I see the Play button in the Battlegrounds lobby."
+
+    # Truncated to 400 chars when pre-tag prose is very long
+    ui_long = parse_ui_action(f"{'B' * 500}\n<ui_action>WAIT</ui_action>")
+    assert ui_long.valid is True
+    assert len(ui_long.think_text) == 400
+
+    # 4. parse_ui_action() fallback: bare tags only -> synthesized non-empty note
+    ui_bare = parse_ui_action(
+        "<screen>BG_LOBBY</screen>\n<ui_action>CLICK 0.65 0.72</ui_action>"
+    )
+    assert ui_bare.valid is True
+    assert ui_bare.think_text != ""
+    assert "BG_LOBBY" in ui_bare.think_text
+    assert "UI CLICK (0.65, 0.72)" in ui_bare.think_text
+
+    ui_empty = parse_ui_action("")
+    assert ui_empty.valid is False
+    assert ui_empty.think_text != ""
+
+    # 5. build_duplex_telemetry carries last_think
+    tel = build_duplex_telemetry(
+        visual_mode="visual",
+        last_think="Navigating MAIN_MENU -> Battlegrounds.",
+    )
+    assert tel["last_think"] == "Navigating MAIN_MENU -> Battlegrounds."
+
+    # 6. End-to-end: DuplexStreamController + BattlegroundsAgent populate last_think
+    #    on BOTH lobby visual UI steps (including guardrails) and in-match turns
+    class _BareOutputHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            user_content = body["messages"][-1]["content"]
+            user_text = (
+                "\n".join(b["text"] for b in user_content if b.get("type") == "text")
+                if isinstance(user_content, list)
+                else str(user_content)
+            )
+            if "Current UI phase:" in user_text:
+                # Omit <think> and misclick above Battlegrounds on MAIN_MENU
+                content = (
+                    "<screen>MAIN_MENU</screen>\n"
+                    "<ui_action>CLICK 0.49 0.34</ui_action>"
+                )
+            else:
+                # Omit <think> on in-match action
+                chosen_id = 0
+                for line in user_text.splitlines():
+                    if line.startswith("[") and "] END_TURN" in line:
+                        chosen_id = int(line.split("]")[0][1:])
+                        break
+                content = f"<action>{chosen_id}</action>"
+
+            payload = {
+                "id": f"chatcmpl-bare-{uuid.uuid4().hex[:8]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.get("model", "default"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                        "logprobs": {"content": []},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 40,
+                    "completion_tokens": 8,
+                    "total_tokens": 48,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _BareOutputHandler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+
+    status_payloads: list[dict[str, Any]] = []
+    turn_payloads: list[dict[str, Any]] = []
+
+    def _capture_transport(request: httpx.Request) -> httpx.Response:
+        table = request.url.path.rsplit("/", 1)[-1]
+        data = json.loads(request.content.decode("utf-8"))
+        if table == "bg_agent_status":
+            status_payloads.append(data)
+        elif table == "bg_turns":
+            turn_payloads.append(data)
+        return httpx.Response(201)
+
+    log_file = tmp_path / "Power.log"
+    log_file.write_text("", encoding="utf-8")
+
+    class _GuardedLiveExecutor(DryRunExecutor):
+        def __init__(self, path: Path):
+            super().__init__()
+            self.path = path
+            self.click_pixels: list[tuple[float, float]] = []
+            self._in_match = False
+
+        async def click(self, x: float, y: float) -> Any:
+            res = await super().click(x, y)
+            if not self._in_match:
+                self.click_pixels.append((x, y))
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write("\n" + REALISTIC_POWER_LOG)
+            return res
+
+        async def execute_action(self, action: Any, state: Any) -> Any:
+            self._in_match = True
+            try:
+                res = await super().execute_action(action, state)
+            finally:
+                self._in_match = False
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write("\n" + REALISTIC_POWER_LOG_PHASE2)
+            return res
+
+    async def _run_guarded_flow() -> None:
+        mock_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(_capture_transport)
+        )
+        tel_client = SupabaseTelemetryClient(
+            tmp_path / "guarded_cot.sqlite3",
+            supabase_url="https://example.supabase.co",
+            service_role_key="test-key",
+            http_client=mock_http,
+        )
+        tailer = PowerLogTailer(log_file, poll_interval_s=0.01, from_end=True)
+        executor = _GuardedLiveExecutor(log_file)
+        ctrl = DuplexStreamController(executor, tailer=tailer, capture_hz=20.0)
+        agent = BattlegroundsAgent(
+            executor=executor,
+            tailer=tailer,
+            telemetry=tel_client,
+            duplex_enabled=True,
+            duplex_controller=ctrl,
+            visual_ui_grounding=True,
+            action_settle_s=0.02,
+        )
+        try:
+            await agent.run(
+                {"mode": "vm"},
+                base_url=f"http://127.0.0.1:{port}/v1",
+                api_key="test-key",
+            )
+            # Guardrail redirected MAIN_MENU click to normalized (0.50, 0.375)
+            assert len(executor.click_pixels) == 1
+            px, py = executor.click_pixels[0]
+            geom = executor.geometry
+            assert (px - geom.offset_x) / geom.width == pytest.approx(0.50, abs=0.01)
+            assert (py - geom.offset_y) / geom.height == pytest.approx(0.375, abs=0.01)
+        finally:
+            await tel_client.aclose()
+            await mock_http.aclose()
+
+    try:
+        asyncio.run(_run_guarded_flow())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
+
+    # Every bg_agent_status heartbeat carries non-empty last_think
+    visual_heartbeats = [
+        s["current_board"]["duplex"]
+        for s in status_payloads
+        if isinstance(s.get("current_board"), dict)
+        and isinstance(s["current_board"].get("duplex"), dict)
+        and s["current_board"]["duplex"].get("visual_mode") == "visual"
+    ]
+    hybrid_heartbeats = [
+        s["current_board"]["duplex"]
+        for s in status_payloads
+        if isinstance(s.get("current_board"), dict)
+        and isinstance(s["current_board"].get("duplex"), dict)
+        and s["current_board"]["duplex"].get("visual_mode") == "hybrid"
+    ]
+    assert len(visual_heartbeats) >= 1
+    assert len(hybrid_heartbeats) >= 1
+    for hb in visual_heartbeats:
+        assert isinstance(hb["last_think"], str) and len(hb["last_think"]) > 0
+        assert "MAIN_MENU" in hb["last_think"]
+        assert hb["overlay"]["guardrail_applied"] is True
+        assert hb["overlay"]["screen"] == "MAIN_MENU"
+        assert hb["overlay"]["label"] == "NAV MAIN_MENU -> Battlegrounds (酒馆战棋)"
+    for hb in hybrid_heartbeats:
+        assert isinstance(hb["last_think"], str) and len(hb["last_think"]) > 0
+
+    # bg_turns think_text is never empty even when model omitted <think>
+    assert len(turn_payloads) >= 1
+    for turn in turn_payloads:
+        assert isinstance(turn["think_text"], str) and len(turn["think_text"]) > 0
+
+
+def test_utm_guest_setup_script_syntax_and_log_config(tmp_path: Path):
+    import os
+    import subprocess
+
+    from nano_areal.battlegrounds.power_log import check_log_config
+
+    script_path = Path(__file__).resolve().parent / "bg_utm_guest_setup.sh"
+    assert script_path.is_file()
+    assert os.access(script_path, os.X_OK), "bg_utm_guest_setup.sh must be executable"
+
+    # 1. bash -n syntax check
+    syntax = subprocess.run(
+        ["bash", "-n", str(script_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # 2. Dry-run --remove-proxy --start-executor prints uninstall & host command
+    dry = subprocess.run(
+        [
+            "bash",
+            str(script_path),
+            "--dry-run",
+            "--remove-proxy",
+            "--start-executor",
+            "--token",
+            "tok-test-999",
+            "--shared-logs-dir",
+            "/Volumes/UTMShare/Logs",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dry.returncode == 0, dry.stderr
+    for expected in (
+        "io.sagernet.sing-box.plist",
+        "/usr/local/bin/sing-box",
+        "/usr/local/etc/sing-box",
+        "networksetup -setdnsservers Ethernet Empty",
+        "networksetup -setv6automatic Ethernet",
+        "--mode vm",
+        "--vm-token tok-test-999",
+        "--power-log /Volumes/UTMShare/Logs",
+        "--duplex",
+        "--multimodal-train",
+        "bg_vm_executor.py",
+        "--host 0.0.0.0",
+        "--port 8765",
+    ):
+        assert expected in dry.stdout, f"Missing {expected!r} in script output"
+
+    # 3. Writing log.config into an isolated temp path produces valid Power+Zone config
+    log_cfg = tmp_path / "Blizzard" / "Hearthstone" / "log.config"
+    write_res = subprocess.run(
+        [
+            "bash",
+            str(script_path),
+            "--log-config",
+            str(log_cfg),
+            "--token",
+            "tok-test-999",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert write_res.returncode == 0, write_res.stderr
+    assert log_cfg.is_file()
+    content = log_cfg.read_text(encoding="utf-8")
+    assert "[Power]" in content
+    assert "[Zone]" in content
+    assert "Verbose=true" in content
+    assert "FilePrinting=true" in content
+    diag = check_log_config(log_cfg)
+    assert diag["ready"] is True
+    assert diag["power_section"] is True
+    assert diag["file_printing"] is True
+
+
+

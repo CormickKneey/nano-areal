@@ -41,20 +41,67 @@ from nano_areal.battlegrounds.executor import (
 )
 from nano_areal.battlegrounds.power_log import PowerLogTailer
 
+VALID_UI_SCREENS: tuple[str, ...] = (
+    "MAIN_MENU",
+    "BG_LOBBY",
+    "HERO_SELECT",
+    "POPUP",
+    "COLLECTION_OR_OTHER",
+    "IN_MATCH",
+)
+
+_SCREEN_ALIASES: dict[str, str] = {
+    "BATTLEGROUNDS_LOBBY": "BG_LOBBY",
+    "LOBBY": "BG_LOBBY",
+    "COLLECTION": "COLLECTION_OR_OTHER",
+    "TAVERN_BRAWL": "COLLECTION_OR_OTHER",
+    "DECK_EDITOR": "COLLECTION_OR_OTHER",
+    "MODES": "COLLECTION_OR_OTHER",
+    "OTHER_MODES": "COLLECTION_OR_OTHER",
+    "SHOP": "COLLECTION_OR_OTHER",
+    "JOURNAL": "COLLECTION_OR_OTHER",
+    "OPEN_PACKS": "COLLECTION_OR_OTHER",
+}
+
+BATTLEGROUNDS_MENU_COORDS: tuple[float, float] = (0.50, 0.375)
+SAFE_BACK_COORDS: tuple[float, float] = (0.91, 0.92)
+DANGER_ZONE_MIN_Y: float = 0.78
+
 VISUAL_UI_SYSTEM_PROMPT = (
     "You are an autonomous Hearthstone Battlegrounds visual UI agent. "
-    "Inspect the 640x360 game screenshot and choose one normalized UI action "
-    "to progress through lobbies, hero selection, tutorials, matchmaking, or popups. "
-    "Coordinates are normalized floats in [0.0, 1.0] relative to the client viewport. "
+    "Inspect the 640x360 game screenshot, classify the current screen, and choose "
+    "one normalized UI action to enter or progress a Battlegrounds (酒馆战棋) match. "
+    "Coordinates are normalized floats in [0.0, 1.0] relative to the client viewport.\n"
+    "Screen categories:\n"
+    "- MAIN_MENU: Hearthstone main menu "
+    "(Traditional / Battlegrounds 酒馆战棋 / Arena / Modes)\n"
+    "- BG_LOBBY: Battlegrounds lobby showing rating and Play (开始) button\n"
+    "- HERO_SELECT: Battlegrounds hero selection screen\n"
+    "- POPUP: Modal dialog, reward, reconnect, tutorial, or post-game overlay\n"
+    "- COLLECTION_OR_OTHER: Wrong menu "
+    "(Collection / Tavern Brawl / Deck Editor / Shop / Journal / Packs)\n"
+    "- IN_MATCH: Active Battlegrounds match board or combat\n"
+    "Never click bottom-bar icons (Shop/Journal/Packs/Collection) "
+    "or Delete/Craft buttons.\n"
     "Respond strictly in this format:\n"
-    "<think>brief visual observation (max 2 sentences)</think>\n"
+    "<think>concise reasoning (1-2 sentences)</think>\n"
+    "<screen>MAIN_MENU|BG_LOBBY|HERO_SELECT|POPUP|COLLECTION_OR_OTHER|IN_MATCH</screen>\n"
     "<ui_action>CLICK x y</ui_action>\n"
     "or <ui_action>DRAG x1 y1 x2 y2</ui_action>\n"
-    "or <ui_action>WAIT</ui_action>"
+    "or <ui_action>WAIT</ui_action>\n\n"
+    "Example:\n"
+    "<think>The Hearthstone main menu is open; "
+    "click Battlegrounds (酒馆战棋) to enter the lobby.</think>\n"
+    "<screen>MAIN_MENU</screen>\n"
+    "<ui_action>CLICK 0.50 0.375</ui_action>"
 )
 
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+_THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
+_SCREEN_RE = re.compile(r"<screen>(.*?)</screen>", re.DOTALL | re.IGNORECASE)
 _UI_ACTION_RE = re.compile(r"<ui_action>(.*?)</ui_action>", re.DOTALL | re.IGNORECASE)
+_FIRST_UI_TAG_RE = re.compile(r"<(?:screen|ui_action)\b", re.IGNORECASE)
+_UI_ACTION_START_RE = re.compile(r"<ui_action\b", re.IGNORECASE)
 _NUM_SEP_RE = re.compile(r"[\s,]+")
 
 
@@ -241,9 +288,14 @@ class ParsedUIAction:
     valid: bool = False
     raw_action: str = ""
     error: str | None = None
+    screen: str | None = None
+    guardrail_applied: bool = False
+    label_override: str | None = None
 
     @property
     def label(self) -> str:
+        if self.label_override:
+            return self.label_override
         if not self.valid or self.kind is None:
             return "UI_INVALID"
         if self.kind == "wait":
@@ -266,68 +318,150 @@ def _parse_unit_float(token: str) -> float | None:
     return round(value, 4)
 
 
-def parse_ui_action(response_text: str) -> ParsedUIAction:
-    """Strictly parse `<think>...</think>` and `<ui_action>...</ui_action>`."""
-    text = response_text or ""
+def _parse_screen_tag(text: str) -> str | None:
+    """Extract and normalize `<screen>...</screen>` if present."""
+    matches = _SCREEN_RE.findall(text)
+    if not matches:
+        return None
+    raw = re.sub(r"[\s\-]+", "_", matches[-1].strip().upper())
+    if not raw:
+        return None
+    if raw in VALID_UI_SCREENS:
+        return raw
+    return _SCREEN_ALIASES.get(raw, raw)
+
+
+def _extract_ui_think(
+    text: str,
+    *,
+    fallback_label: str,
+    screen: str | None = None,
+) -> str:
+    """Extract `<think>...</think>` with guaranteed non-empty CoT fallback."""
     think_match = _THINK_RE.search(text)
-    think_text = think_match.group(1).strip() if think_match else ""
+    if think_match:
+        think_body = think_match.group(1).strip()
+        if think_body:
+            return think_body
+
+    first_tag = _FIRST_UI_TAG_RE.search(text)
+    pre_text = text[: first_tag.start()] if first_tag else text
+    pre_text = _THINK_TAG_RE.sub("", pre_text).strip()
+    if pre_text:
+        return pre_text[:400]
+
+    action_start = _UI_ACTION_START_RE.search(text)
+    if action_start is not None:
+        between = _SCREEN_RE.sub("", text[: action_start.start()])
+        between = _THINK_TAG_RE.sub("", between).strip()
+        if between:
+            return between[:400]
+
+    screen_suffix = f" [{screen}]" if screen else ""
+    return (
+        f"Selected action: {fallback_label}{screen_suffix} "
+        "(direct model output without <think> tag)"
+    )
+
+
+def parse_ui_action(response_text: str) -> ParsedUIAction:
+    """Strictly parse `<think>`, `<screen>`, and `<ui_action>` tags."""
+    text = response_text or ""
+    screen = _parse_screen_tag(text)
 
     matches = _UI_ACTION_RE.findall(text)
     if not matches:
+        think_text = _extract_ui_think(
+            text,
+            fallback_label="UI_INVALID (missing <ui_action> tag)",
+            screen=screen,
+        )
         return ParsedUIAction(
             kind=None,
             think_text=think_text,
             valid=False,
             error="Missing <ui_action>...</ui_action> tag",
+            screen=screen,
         )
 
     raw = matches[-1].strip()
     tokens = [tok for tok in _NUM_SEP_RE.split(raw) if tok]
     if not tokens:
+        think_text = _extract_ui_think(
+            text,
+            fallback_label="UI_INVALID (empty <ui_action>)",
+            screen=screen,
+        )
         return ParsedUIAction(
             kind=None,
             think_text=think_text,
             valid=False,
             raw_action=raw,
             error="Empty <ui_action> body",
+            screen=screen,
         )
 
     verb = tokens[0].upper()
     if verb == "WAIT":
         if len(tokens) != 1:
+            think_text = _extract_ui_think(
+                text,
+                fallback_label="UI_INVALID (WAIT args)",
+                screen=screen,
+            )
             return ParsedUIAction(
                 kind=None,
                 think_text=think_text,
                 valid=False,
                 raw_action=raw,
                 error="WAIT takes no arguments",
+                screen=screen,
             )
+        think_text = _extract_ui_think(text, fallback_label="UI WAIT", screen=screen)
         return ParsedUIAction(
             kind="wait",
             think_text=think_text,
             valid=True,
             raw_action=raw,
+            screen=screen,
         )
 
     if verb == "CLICK":
         if len(tokens) != 3:
+            think_text = _extract_ui_think(
+                text,
+                fallback_label="UI_INVALID (CLICK args)",
+                screen=screen,
+            )
             return ParsedUIAction(
                 kind=None,
                 think_text=think_text,
                 valid=False,
                 raw_action=raw,
                 error="CLICK requires exactly 2 normalized coordinates (x y)",
+                screen=screen,
             )
         x1 = _parse_unit_float(tokens[1])
         y1 = _parse_unit_float(tokens[2])
         if x1 is None or y1 is None:
+            think_text = _extract_ui_think(
+                text,
+                fallback_label="UI_INVALID (CLICK out-of-range)",
+                screen=screen,
+            )
             return ParsedUIAction(
                 kind=None,
                 think_text=think_text,
                 valid=False,
                 raw_action=raw,
                 error="CLICK coordinates must be finite floats in [0.0, 1.0]",
+                screen=screen,
             )
+        think_text = _extract_ui_think(
+            text,
+            fallback_label=f"UI CLICK ({x1:.2f}, {y1:.2f})",
+            screen=screen,
+        )
         return ParsedUIAction(
             kind="click",
             x1=x1,
@@ -337,28 +471,46 @@ def parse_ui_action(response_text: str) -> ParsedUIAction:
             think_text=think_text,
             valid=True,
             raw_action=raw,
+            screen=screen,
         )
 
     if verb == "DRAG":
         if len(tokens) != 5:
+            think_text = _extract_ui_think(
+                text,
+                fallback_label="UI_INVALID (DRAG args)",
+                screen=screen,
+            )
             return ParsedUIAction(
                 kind=None,
                 think_text=think_text,
                 valid=False,
                 raw_action=raw,
                 error="DRAG requires exactly 4 normalized coordinates (x1 y1 x2 y2)",
+                screen=screen,
             )
         coords = [_parse_unit_float(tok) for tok in tokens[1:5]]
         if any(c is None for c in coords):
+            think_text = _extract_ui_think(
+                text,
+                fallback_label="UI_INVALID (DRAG out-of-range)",
+                screen=screen,
+            )
             return ParsedUIAction(
                 kind=None,
                 think_text=think_text,
                 valid=False,
                 raw_action=raw,
                 error="DRAG coordinates must be finite floats in [0.0, 1.0]",
+                screen=screen,
             )
         x1, y1, x2, y2 = coords
         assert x1 is not None and y1 is not None and x2 is not None and y2 is not None
+        think_text = _extract_ui_think(
+            text,
+            fallback_label=f"UI DRAG ({x1:.2f}, {y1:.2f}) -> ({x2:.2f}, {y2:.2f})",
+            screen=screen,
+        )
         return ParsedUIAction(
             kind="drag",
             x1=x1,
@@ -368,15 +520,132 @@ def parse_ui_action(response_text: str) -> ParsedUIAction:
             think_text=think_text,
             valid=True,
             raw_action=raw,
+            screen=screen,
         )
 
+    think_text = _extract_ui_think(
+        text,
+        fallback_label=f"UI_INVALID ({verb})",
+        screen=screen,
+    )
     return ParsedUIAction(
         kind=None,
         think_text=think_text,
         valid=False,
         raw_action=raw,
         error=f"Unsupported UI action verb: {verb!r}",
+        screen=screen,
     )
+
+
+def is_danger_zone(x: float, y: float) -> bool:
+    """Return True if normalized `(x, y)` is in the bottom danger strip (y >= 0.78)."""
+    return bool(math.isfinite(x) and math.isfinite(y) and y >= DANGER_ZONE_MIN_Y)
+
+
+def apply_lobby_safety_guardrail(
+    action: ParsedUIAction,
+    *,
+    phase: str,
+) -> ParsedUIAction:
+    """Enforce deterministic lobby navigation and danger-zone click guardrails."""
+    if phase not in ("lobby", "game_over"):
+        return action
+    if not action.valid or action.kind is None:
+        return action
+
+    base_think = action.think_text.strip()
+
+    if action.screen == "MAIN_MENU":
+        tx, ty = BATTLEGROUNDS_MENU_COORDS
+        note = (
+            f"[Guardrail] MAIN_MENU -> deterministic Battlegrounds (酒馆战棋) "
+            f"target ({tx:.2f}, {ty:.3f})."
+        )
+        think_text = f"{base_think} | {note}" if base_think else note
+        return ParsedUIAction(
+            kind="click",
+            x1=tx,
+            y1=ty,
+            x2=tx,
+            y2=ty,
+            think_text=think_text,
+            valid=True,
+            raw_action=f"CLICK {tx:.2f} {ty:.3f}",
+            error=None,
+            screen="MAIN_MENU",
+            guardrail_applied=True,
+            label_override="NAV MAIN_MENU -> Battlegrounds (酒馆战棋)",
+        )
+
+    if action.screen == "COLLECTION_OR_OTHER":
+        tx, ty = SAFE_BACK_COORDS
+        note = (
+            f"[Guardrail] COLLECTION_OR_OTHER -> safe escape Back/返回 "
+            f"at ({tx:.2f}, {ty:.2f})."
+        )
+        think_text = f"{base_think} | {note}" if base_think else note
+        return ParsedUIAction(
+            kind="click",
+            x1=tx,
+            y1=ty,
+            x2=tx,
+            y2=ty,
+            think_text=think_text,
+            valid=True,
+            raw_action=f"CLICK {tx:.2f} {ty:.2f}",
+            error=None,
+            screen="COLLECTION_OR_OTHER",
+            guardrail_applied=True,
+            label_override="SAFE ESCAPE -> Back from Collection/Other",
+        )
+
+    if action.screen not in ("BG_LOBBY", "COLLECTION_OR_OTHER"):
+        blocked_coords: tuple[float, float] | None = None
+        if (
+            action.kind == "click"
+            and action.x1 is not None
+            and action.y1 is not None
+            and is_danger_zone(action.x1, action.y1)
+        ):
+            blocked_coords = (action.x1, action.y1)
+        elif (
+            action.kind == "drag"
+            and action.x1 is not None
+            and action.y1 is not None
+            and action.x2 is not None
+            and action.y2 is not None
+        ):
+            if is_danger_zone(action.x1, action.y1):
+                blocked_coords = (action.x1, action.y1)
+            elif is_danger_zone(action.x2, action.y2):
+                blocked_coords = (action.x2, action.y2)
+
+        if blocked_coords is not None:
+            bx, by = blocked_coords
+            screen_name = action.screen or "UNKNOWN"
+            note = (
+                f"[Guardrail] Blocked danger-zone {action.kind.upper()} at "
+                f"({bx:.2f}, {by:.2f}) (y >= {DANGER_ZONE_MIN_Y:.2f}, "
+                f"screen={screen_name}); converted to WAIT."
+            )
+            think_text = f"{base_think} | {note}" if base_think else note
+            return ParsedUIAction(
+                kind="wait",
+                x1=None,
+                y1=None,
+                x2=None,
+                y2=None,
+                think_text=think_text,
+                valid=True,
+                raw_action="WAIT",
+                error=None,
+                screen=action.screen,
+                guardrail_applied=True,
+                label_override="GUARDRAIL BLOCKED (danger zone) -> WAIT",
+            )
+
+    return action
 
 
 def build_hybrid_multimodal_prompt(
@@ -427,7 +696,8 @@ def build_visual_ui_prompt(
     hint = f" Context: {context_hint.strip()}" if context_hint.strip() else ""
     user_text = (
         f"Current UI phase: {phase}.{hint}\n"
-        "Decide whether to CLICK a button/card, DRAG an element, or WAIT."
+        "Output <think>, <screen> (MAIN_MENU|BG_LOBBY|HERO_SELECT|POPUP|"
+        "COLLECTION_OR_OTHER|IN_MATCH), and <ui_action> (CLICK x y / DRAG / WAIT)."
     )
     return [
         {"role": "system", "content": VISUAL_UI_SYSTEM_PROMPT},
@@ -470,6 +740,8 @@ def ui_action_to_overlay(
         "box": [bx, by, bw, bh],
         "label": label or action.label,
         "interrupted": bool(interrupted),
+        "screen": action.screen,
+        "guardrail_applied": bool(action.guardrail_applied),
         "timestamp": timestamp or _utc_now(),
     }
 
@@ -484,6 +756,7 @@ def build_duplex_telemetry(
     multimodal_train: bool = False,
     visual_mode: Literal["hybrid", "visual", "text"] = "hybrid",
     overlay: dict[str, Any] | None = None,
+    last_think: str = "",
 ) -> dict[str, Any]:
     """Construct the zero-migration `duplex` JSONB contract for Supabase HUD."""
     clean_overlay: dict[str, Any] | None = None
@@ -502,6 +775,7 @@ def build_duplex_telemetry(
                 0.08,
                 0.10,
             ]
+        raw_screen = overlay.get("screen")
         clean_overlay = {
             "kind": str(overlay.get("kind", "click")),
             "x1": x1,
@@ -511,6 +785,8 @@ def build_duplex_telemetry(
             "box": box,
             "label": str(overlay.get("label", "")),
             "interrupted": bool(overlay.get("interrupted", False)),
+            "screen": str(raw_screen) if raw_screen is not None else None,
+            "guardrail_applied": bool(overlay.get("guardrail_applied", False)),
             "timestamp": str(overlay.get("timestamp") or _utc_now()),
         }
     return {
@@ -522,6 +798,7 @@ def build_duplex_telemetry(
         "multimodal_train": bool(multimodal_train),
         "visual_mode": visual_mode,
         "overlay": clean_overlay,
+        "last_think": str(last_think or "").strip(),
     }
 
 
@@ -585,6 +862,7 @@ class DuplexStreamController:
         self.last_frame_diff = 0.0
         self.last_vision_latency_ms = 0.0
         self.last_overlay: dict[str, Any] | None = None
+        self.last_think: str = ""
         self.interrupt_events: list[InterruptEvent] = []
 
     @property
@@ -768,7 +1046,11 @@ class DuplexStreamController:
                 ok=True,
                 mode=self.executor.mode,
                 latency_ms=0.0,
-                detail={"ui_action": "wait"},
+                detail={
+                    "ui_action": "wait",
+                    "screen": action.screen,
+                    "guardrail_applied": bool(action.guardrail_applied),
+                },
             )
         geom = self.executor.geometry
         if action.kind == "click":
@@ -787,6 +1069,8 @@ class DuplexStreamController:
                 label=action.label,
                 interrupted=interrupted,
             )
+            overlay["screen"] = action.screen
+            overlay["guardrail_applied"] = bool(action.guardrail_applied)
             res.detail["normalized_overlay"] = overlay
             res.interrupted = interrupted
             self.last_overlay = overlay
@@ -813,6 +1097,8 @@ class DuplexStreamController:
             label=action.label,
             interrupted=interrupted,
         )
+        overlay["screen"] = action.screen
+        overlay["guardrail_applied"] = bool(action.guardrail_applied)
         res.detail["normalized_overlay"] = overlay
         res.interrupted = interrupted
         self.last_overlay = overlay
@@ -846,7 +1132,8 @@ class DuplexStreamController:
         )
         latency_ms = (time.monotonic() - t0) * 1000.0
         content = response.choices[0].message.content or ""
-        parsed = parse_ui_action(content)
+        parsed = apply_lobby_safety_guardrail(parse_ui_action(content), phase=phase)
+        self.last_think = parsed.think_text
         exec_result = await self.execute_ui_action(parsed)
         overlay = exec_result.detail.get("normalized_overlay") or ui_action_to_overlay(
             parsed, interrupted=exec_result.interrupted
@@ -859,6 +1146,9 @@ class DuplexStreamController:
             "parsed": parsed,
             "execution": exec_result,
             "overlay": overlay,
+            "think_text": parsed.think_text,
+            "screen": parsed.screen,
+            "guardrail_applied": parsed.guardrail_applied,
             "latency_ms": latency_ms,
             "visual_mode": "visual",
         }
@@ -869,6 +1159,7 @@ class DuplexStreamController:
         multimodal_train: bool = False,
         visual_mode: Literal["hybrid", "visual", "text"] = "hybrid",
         overlay: dict[str, Any] | None = None,
+        last_think: str | None = None,
     ) -> dict[str, Any]:
         """Build the `duplex` JSONB block for `current_board` and `board_snapshot`."""
         return build_duplex_telemetry(
@@ -880,4 +1171,5 @@ class DuplexStreamController:
             multimodal_train=multimodal_train,
             visual_mode=visual_mode,
             overlay=overlay if overlay is not None else self.last_overlay,
+            last_think=self.last_think if last_think is None else last_think,
         )

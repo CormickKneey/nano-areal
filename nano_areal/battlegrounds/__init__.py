@@ -8,6 +8,10 @@ from nano_areal.battlegrounds.agent import (
 )
 from nano_areal.battlegrounds.cards import CardDatabase, CardInfo
 from nano_areal.battlegrounds.duplex import (
+    BATTLEGROUNDS_MENU_COORDS,
+    DANGER_ZONE_MIN_Y,
+    SAFE_BACK_COORDS,
+    VALID_UI_SCREENS,
     VISUAL_UI_SYSTEM_PROMPT,
     BufferedFrame,
     DuplexStreamController,
@@ -16,9 +20,11 @@ from nano_areal.battlegrounds.duplex import (
     InterruptEvent,
     ParsedUIAction,
     RollingFrameBuffer,
+    apply_lobby_safety_guardrail,
     build_duplex_telemetry,
     build_hybrid_multimodal_prompt,
     build_visual_ui_prompt,
+    is_danger_zone,
     parse_ui_action,
     ui_action_to_overlay,
 )
@@ -90,11 +96,15 @@ from nano_areal.battlegrounds.telemetry import (
 )
 
 __all__ = [
+    "BATTLEGROUNDS_MENU_COORDS",
+    "DANGER_ZONE_MIN_Y",
     "DEFAULT_POWER_LOG_DIRS",
     "PLACEMENT_REWARDS",
+    "SAFE_BACK_COORDS",
     "TABLE_COLUMNS",
     "VALID_AGENT_PHASES",
     "VALID_TRAINING_ALGORITHMS",
+    "VALID_UI_SCREENS",
     "VISUAL_UI_SYSTEM_PROMPT",
     "BaseExecutor",
     "BattlegroundsAgent",
@@ -133,6 +143,7 @@ __all__ = [
     "SupabaseTelemetryClient",
     "VMHttpExecutor",
     "action_to_commands",
+    "apply_lobby_safety_guardrail",
     "bezier_path",
     "build_duplex_telemetry",
     "build_hybrid_multimodal_prompt",
@@ -155,6 +166,7 @@ __all__ = [
     "format_state_text",
     "generate_legal_actions",
     "infer_archetype_tag",
+    "is_danger_zone",
     "make_synthetic_jpeg_frame",
     "normalize_agent_phase",
     "normalize_overlay",
