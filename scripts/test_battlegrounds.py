@@ -30,6 +30,7 @@ from nano_areal.battlegrounds.executor import (
     bezier_path,
     check_accessibility_trusted,
     detect_hearthstone_window_bounds,
+    detect_hearthstone_window_info,
 )
 from nano_areal.battlegrounds.playbook import PlaybookStore
 from nano_areal.battlegrounds.power_log import (
@@ -1489,6 +1490,7 @@ def test_smoke_check_readonly(tmp_path: Path):
 
 
 class _MockQuartz:
+    kCGWindowListOptionAll = 0
     kCGWindowListOptionOnScreenOnly = 1
     kCGNullWindowID = 0
     kCGEventSourceStateCombinedSessionState = 0
@@ -1500,16 +1502,29 @@ class _MockQuartz:
     kCGEventLeftMouseUp = 2
     kCGEventLeftMouseDragged = 6
 
-    def __init__(self, windows: list[dict[str, Any]], idle_s: float = 12.5):
+    def __init__(
+        self,
+        windows: list[dict[str, Any]],
+        idle_s: float = 12.5,
+        all_windows: list[dict[str, Any]] | None = None,
+    ):
         self.windows = windows
+        self.all_windows = all_windows
         self.idle_s = idle_s
         self.posted_events: list[tuple[int, tuple[float, float]]] = []
+        self.window_list_calls: list[int] = []
 
     def CGWindowListCopyWindowInfo(
         self, options: int, window_id: int
     ) -> list[dict[str, Any]]:
-        assert options == self.kCGWindowListOptionOnScreenOnly
+        assert options in (
+            self.kCGWindowListOptionOnScreenOnly,
+            self.kCGWindowListOptionAll,
+        )
         assert window_id == self.kCGNullWindowID
+        self.window_list_calls.append(options)
+        if options == self.kCGWindowListOptionAll and self.all_windows is not None:
+            return list(self.all_windows)
         return list(self.windows)
 
     def CGEventSourceSecondsSinceLastEventType(
@@ -1657,6 +1672,228 @@ def test_detect_hearthstone_window_bounds_and_accessibility(
     # Accessibility check returns None on non-macOS
     monkeypatch.setattr("nano_areal.battlegrounds.executor.sys.platform", "linux")
     assert check_accessibility_trusted() is None
+
+
+def test_detect_hearthstone_window_info_offscreen_fallback():
+    hs_win = {
+        "kCGWindowLayer": 0,
+        "kCGWindowNumber": 4242,
+        "kCGWindowOwnerName": "Hearthstone",
+        "kCGWindowBounds": {
+            "X": 288.0,
+            "Y": 147.0,
+            "Width": 1428.0,
+            "Height": 991.0,
+        },
+    }
+
+    # 1. On-screen window reports on_screen=True and stops after OnScreenOnly
+    onscreen_q = _MockQuartz(windows=[hs_win], all_windows=[hs_win])
+    info_on = detect_hearthstone_window_info(onscreen_q)
+    assert info_on is not None
+    assert info_on["on_screen"] is True
+    assert info_on["window_id"] == 4242
+    assert info_on["geometry"].to_dict() == {
+        "width": 1428.0,
+        "height": 963.0,
+        "offset_x": 288.0,
+        "offset_y": 175.0,
+    }
+    assert onscreen_q.window_list_calls == [_MockQuartz.kCGWindowListOptionOnScreenOnly]
+
+    # 2. Off-screen (another Space): OnScreenOnly returns [], falls back to All
+    offscreen_q = _MockQuartz(windows=[], all_windows=[hs_win])
+    info_off = detect_hearthstone_window_info(offscreen_q)
+    assert info_off is not None
+    assert info_off["on_screen"] is False
+    assert info_off["window_id"] == 4242
+    assert info_off["geometry"].to_dict() == {
+        "width": 1428.0,
+        "height": 963.0,
+        "offset_x": 288.0,
+        "offset_y": 175.0,
+    }
+    assert offscreen_q.window_list_calls == [
+        _MockQuartz.kCGWindowListOptionOnScreenOnly,
+        _MockQuartz.kCGWindowListOptionAll,
+    ]
+    # detect_hearthstone_window_bounds also succeeds via the same fallback
+    offscreen_bounds = detect_hearthstone_window_bounds(
+        _MockQuartz(
+            windows=[
+                {
+                    "kCGWindowLayer": 0,
+                    "kCGWindowOwnerName": "Finder",
+                    "kCGWindowBounds": {
+                        "X": 0.0,
+                        "Y": 25.0,
+                        "Width": 1920.0,
+                        "Height": 1080.0,
+                    },
+                }
+            ],
+            all_windows=[hs_win],
+        )
+    )
+    assert offscreen_bounds is not None
+    assert offscreen_bounds.width == 1428.0
+    assert offscreen_bounds.height == 963.0
+
+    # 3. Absent from both OnScreenOnly and All -> returns None
+    empty_q = _MockQuartz(windows=[], all_windows=[])
+    assert detect_hearthstone_window_info(empty_q) is None
+    assert empty_q.window_list_calls == [
+        _MockQuartz.kCGWindowListOptionOnScreenOnly,
+        _MockQuartz.kCGWindowListOptionAll,
+    ]
+
+
+def test_bg_vm_executor_screencapture_uses_temp_files_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import io
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    import scripts.bg_vm_executor as bg_vm
+
+    def _make_png(rgb: tuple[int, int, int], size: tuple[int, int] = (64, 48)) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", size, rgb).save(buf, format="PNG")
+        return buf.getvalue()
+
+    def _make_jpg(rgb: tuple[int, int, int], size: tuple[int, int] = (64, 48)) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", size, rgb).save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    png_bytes = _make_png((20, 120, 220))
+    jpg_bytes = _make_jpg((220, 80, 30))
+
+    hs_win = {
+        "kCGWindowLayer": 0,
+        "kCGWindowNumber": 777,
+        "kCGWindowOwnerName": "Hearthstone",
+        "kCGWindowBounds": {
+            "X": 288.0,
+            "Y": 147.0,
+            "Width": 1428.0,
+            "Height": 991.0,
+        },
+    }
+
+    # Build a PointerBackend operating in quartz mode (without CGWindowListCreateImage
+    # so _capture_live_jpeg exercises step 2 and step 3 screencapture paths)
+    backend = bg_vm.PointerBackend(mock=True)
+    backend.mock = False
+    backend._quartz = _MockQuartz(windows=[], all_windows=[hs_win])
+    assert backend.backend_name == "quartz"
+
+    recorded_cmds: list[list[str]] = []
+    temp_paths_seen: list[Path] = []
+    fail_window_capture = False
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        recorded_cmds.append(list(cmd))
+        assert "-" not in cmd, f"screencapture must never use '-' stdout arg: {cmd}"
+        out_path = Path(cmd[-1])
+        assert out_path.exists(), "Temp file should exist when passed to screencapture"
+        temp_paths_seen.append(out_path)
+        if "-l" in cmd:
+            assert out_path.suffix == ".jpg"
+            if fail_window_capture:
+                return SimpleNamespace(returncode=1, stdout=b"", stderr=b"window error")
+            out_path.write_bytes(jpg_bytes)
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        assert out_path.suffix == ".png"
+        out_path.write_bytes(png_bytes)
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(bg_vm.subprocess, "run", _fake_run)
+
+    # 1. screenshot() uses a .png temp file, returns bytes, and cleans up the file
+    shot = backend.screenshot()
+    assert shot == png_bytes
+    assert len(recorded_cmds) == 1
+    assert recorded_cmds[0][:4] == ["screencapture", "-x", "-t", "png"]
+    assert not temp_paths_seen[-1].exists()
+
+    # 2. capture_frame() finds off-screen window and captures via -l <wid> temp .jpg
+    recorded_cmds.clear()
+    temp_paths_seen.clear()
+    frame_ok = backend.capture_frame(width=160, height=90, quality=75)
+    assert frame_ok["ok"] is True
+    assert len(recorded_cmds) == 1
+    assert recorded_cmds[0][:7] == [
+        "screencapture",
+        "-x",
+        "-o",
+        "-l",
+        "777",
+        "-t",
+        "jpg",
+    ]
+    assert all(not p.exists() for p in temp_paths_seen)
+
+    # 3. Non-zero window capture (-l <wid>) falls through to full-display step 3
+    recorded_cmds.clear()
+    temp_paths_seen.clear()
+    fail_window_capture = True
+    frame_fallback = backend.capture_frame(width=160, height=90, quality=75)
+    assert frame_fallback["ok"] is True
+    assert len(recorded_cmds) == 2
+    assert "-l" in recorded_cmds[0]
+    assert recorded_cmds[1][:4] == ["screencapture", "-x", "-t", "png"]
+    assert all("-" not in c for c in recorded_cmds)
+    assert all(not p.exists() for p in temp_paths_seen)
+
+    # 4. Also verify LocalMacExecutor.screenshot() & capture_frame() never pass "-"
+    local_cmds: list[list[str]] = []
+    local_tmp_paths: list[Path] = []
+
+    class _FakeAsyncProc:
+        def __init__(self, rc: int):
+            self.returncode = rc
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return (b"", b"")
+
+    async def _fake_create_subprocess_exec(
+        *args: str, **_kwargs: Any
+    ) -> _FakeAsyncProc:
+        cmd = list(args)
+        local_cmds.append(cmd)
+        assert "-" not in cmd, f"LocalMacExecutor screencapture must not use '-': {cmd}"
+        out_path = Path(cmd[-1])
+        assert out_path.exists()
+        local_tmp_paths.append(out_path)
+        if "-l" in cmd:
+            return _FakeAsyncProc(1)  # force fallback to full-display screenshot()
+        out_path.write_bytes(png_bytes)
+        return _FakeAsyncProc(0)
+
+    monkeypatch.setattr(
+        "nano_areal.battlegrounds.executor.asyncio.create_subprocess_exec",
+        _fake_create_subprocess_exec,
+    )
+
+    async def _run_local() -> None:
+        local_exec = LocalMacExecutor(min_jitter_ms=0, max_jitter_ms=0)
+        monkeypatch.setattr(
+            local_exec,
+            "_import_quartz",
+            lambda: _MockQuartz(windows=[], all_windows=[hs_win]),
+        )
+        captured = await local_exec.capture_frame(width=160, height=90, quality=75)
+        assert captured is not None
+        assert captured.width == 160 and captured.height == 90
+
+    asyncio.run(_run_local())
+    assert len(local_cmds) == 2
+    assert "-l" in local_cmds[0]
+    assert local_cmds[1][:4] == ["screencapture", "-x", "-t", "png"]
+    assert all(not p.exists() for p in local_tmp_paths)
 
 
 def test_local_mac_executor_auto_geometry_refresh_and_health(
