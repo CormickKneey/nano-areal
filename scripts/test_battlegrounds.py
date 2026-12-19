@@ -4942,7 +4942,424 @@ def test_visual_game_over_fallback_stale_resume_live_turns_and_buy_play(
     assert any(m.get("hero_card_id") == "TB_BaconShop_HERO_70" for m in match_posts)
 
 
+def test_multicycle_zero_traj_continue_2confirm_gameover_stuck_discover_and_subsample(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
 
+    import torch
 
+    from nano_areal.archon.trainer import Trajectory
+    from nano_areal.battlegrounds.duplex import DuplexStreamController
+    from nano_areal.battlegrounds.power_log import DiscoverOption
+    from scripts.run_bg_online_rl import (
+        build_arg_parser,
+        run_online_rl,
+        subsample_trajectories,
+    )
 
+    # 1. --max-trajs-per-step CLI default & subsample_trajectories()
+    parser = build_arg_parser()
+    assert parser.parse_args([]).max_trajs_per_step == 16
+    assert parser.parse_args(["--max-trajs-per-step", "8"]).max_trajs_per_step == 8
+
+    def _mk_traj(idx: int, reward: float) -> Trajectory:
+        return Trajectory(
+            input_ids=torch.tensor([idx, idx + 1, idx + 2], dtype=torch.long),
+            response_mask=torch.tensor([0.0, 1.0, 1.0], dtype=torch.float32),
+            reward=reward,
+            policy_version=0,
+            group_id=f"g{idx // 10}",
+            old_log_probs=torch.tensor([0.0, -0.2, -0.3], dtype=torch.float32),
+        )
+
+    batch_40 = [_mk_traj(i, float(i) / 40.0) for i in range(40)]
+    sub_16 = subsample_trajectories(batch_40, 16)
+    assert len(sub_16) == 16
+    assert int(sub_16[0].input_ids[0].item()) == 0
+    assert int(sub_16[-1].input_ids[0].item()) == 39
+    # Unlimited (0) keeps all
+    assert len(subsample_trajectories(batch_40, 0)) == 40
+
+    # Reward-contrast preservation when only one interior trajectory differs
+    flat_with_spike = [_mk_traj(i, 0.0) for i in range(10)]
+    flat_with_spike[2] = _mk_traj(2, 1.0)
+    sub_4 = subsample_trajectories(flat_with_spike, 4)
+    assert len(sub_4) == 4
+    assert len({round(t.reward, 4) for t in sub_4}) > 1
+
+    # 2. Multi-cycle live runner continues cleanly on 0-trajectory stale episodes
+    #    (does NOT break early; completes all max_cycles=2 training steps)
+    episode_seq = [
+        # Cycle 1 Episode 1: 2 valid trajectories -> trains Step 1
+        [
+            SimpleNamespace(
+                input_ids=torch.tensor([1, 2, 3], dtype=torch.long),
+                response_mask=torch.tensor([0.0, 1.0, 1.0], dtype=torch.float32),
+                reward=0.4,
+                logprobs=torch.tensor([0.0, -0.2, -0.2], dtype=torch.float32),
+                truncated=False,
+                pixel_values=None,
+                image_grid_thw=None,
+            ),
+            SimpleNamespace(
+                input_ids=torch.tensor([4, 5, 6], dtype=torch.long),
+                response_mask=torch.tensor([0.0, 1.0, 1.0], dtype=torch.float32),
+                reward=0.8,
+                logprobs=torch.tensor([0.0, -0.2, -0.2], dtype=torch.float32),
+                truncated=False,
+                pixel_values=None,
+                image_grid_thw=None,
+            ),
+        ],
+        # Cycle 2 Episode 1: 0 trajectories (stale match ended during Step 1 training!)
+        [],
+        # Cycle 2 Episode 2: 2 valid trajectories -> trains Step 2
+        [
+            SimpleNamespace(
+                input_ids=torch.tensor([7, 8, 9], dtype=torch.long),
+                response_mask=torch.tensor([0.0, 1.0, 1.0], dtype=torch.float32),
+                reward=-0.2,
+                logprobs=torch.tensor([0.0, -0.2, -0.2], dtype=torch.float32),
+                truncated=False,
+                pixel_values=None,
+                image_grid_thw=None,
+            ),
+            SimpleNamespace(
+                input_ids=torch.tensor([10, 11, 12], dtype=torch.long),
+                response_mask=torch.tensor([0.0, 1.0, 1.0], dtype=torch.float32),
+                reward=0.6,
+                logprobs=torch.tensor([0.0, -0.2, -0.2], dtype=torch.float32),
+                truncated=False,
+                pixel_values=None,
+                image_grid_thw=None,
+            ),
+        ],
+    ]
+    seen_drain_flags: list[bool] = []
+    train_batch_sizes: list[int] = []
+
+    async def _fake_start_mlx(**_kw: Any) -> tuple[Any, Any]:
+        return (None, None)
+
+    def _fake_stop_mlx(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    class _FakeProxy:
+        def __init__(self, *_a: Any, **_kw: Any):
+            self.expected_policy_version = 0
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    class _FakeWorkflow:
+        def __init__(self, agent: Any, *_a: Any, **_kw: Any):
+            self.agent = agent
+
+        async def arun_episode(self, data: dict[str, Any]) -> list[Any]:
+            seen_drain_flags.append(bool(data.get("drain_stale_log")))
+            trajs = episode_seq.pop(0) if episode_seq else []
+            self.agent.last_match_summary = SimpleNamespace(
+                placement=3 if trajs else None,
+                step_turns=[1] * len(trajs),
+                response_ids=[f"r{i}" for i in range(len(trajs))],
+            )
+            return trajs
+
+    def _fake_lora_update(**kw: Any) -> dict[str, Any]:
+        train_batch_sizes.append(len(kw["trajectories"]))
+        out_peft = tmp_path / f"peft_v{kw['next_version']}"
+        out_peft.mkdir(parents=True, exist_ok=True)
+        return {
+            "peft_dir": str(out_peft),
+            "policy_loss": -0.01,
+            "kl_divergence": 0.001,
+            "avg_reward": 0.5,
+            "avg_advantage": 0.0,
+            "duration_seconds": 0.1,
+            "peak_memory_gb": 1.0,
+        }
+
+    orig_sleep = asyncio.sleep
+
+    async def _fast_sleep(_s: float) -> None:
+        await orig_sleep(0)
+
+    monkeypatch.setattr("scripts.run_bg_online_rl._start_mlx_server", _fake_start_mlx)
+    monkeypatch.setattr("scripts.run_bg_online_rl._stop_mlx_server", _fake_stop_mlx)
+    monkeypatch.setattr("scripts.run_bg_online_rl.OpenAIProxyServer", _FakeProxy)
+    monkeypatch.setattr("scripts.run_bg_online_rl.OpenAIProxyWorkflow", _FakeWorkflow)
+    monkeypatch.setattr(
+        "scripts.run_bg_online_rl.run_bounded_lora_update", _fake_lora_update
+    )
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained",
+        lambda *_a, **_kw: SimpleNamespace(),
+    )
+    monkeypatch.setattr("scripts.run_bg_online_rl.asyncio.sleep", _fast_sleep)
+
+    dummy_log = tmp_path / "runner_Power.log"
+    dummy_log.write_text("", encoding="utf-8")
+    run_args = parser.parse_args(
+        [
+            "--mode",
+            "vm",
+            "--power-log",
+            str(dummy_log),
+            "--update-every-matches",
+            "1",
+            "--max-cycles",
+            "2",
+            "--max-trajs-per-step",
+            "1",
+            "--output",
+            str(tmp_path / "run_out"),
+        ]
+    )
+    summary = asyncio.run(run_online_rl(run_args))
+    monkeypatch.undo()
+
+    assert summary["cycles_completed"] == 2
+    assert len(summary["training_steps"]) == 2
+    assert summary["matches_completed"] == 2
+    assert seen_drain_flags == [True, True, True]
+    assert train_batch_sizes == [1, 1]
+
+    # PowerLogTailer.drain_stale_if_ended drains leftover game_over appended on pause
+    pause_log = tmp_path / "pause_Power.log"
+    pause_log.write_text(REALISTIC_POWER_LOG, encoding="utf-8")
+    pause_tailer = PowerLogTailer(pause_log, from_end=True)
+    pause_tailer.poll_once()
+    assert pause_tailer.state.phase == "recruiting"
+    with pause_log.open("a", encoding="utf-8") as fh:
+        fh.write("\n" + REALISTIC_POWER_LOG_PHASE2)
+    assert pause_tailer.drain_stale_if_ended() is True
+    assert pause_tailer.state.phase == "game_over"
+    assert pause_tailer.poll_once() == []
+
+    # 3. 5+ discover slots + Stuck DISCOVER recovery (Confirm on #2, clear after #3)
+    geom = BoardGeometry()
+    pts_6 = [geom.discover_slot(i, 6) for i in range(6)]
+    assert all(pts_6[i].x < pts_6[i + 1].x for i in range(5))
+    assert pts_6[0].x >= 180.0 and pts_6[-1].x <= 1100.0
+
+    disc_log = tmp_path / "stuck_disc_Power.log"
+    stuck_disc_lines = "\n".join(
+        [
+            REALISTIC_POWER_LOG.rstrip("\n"),
+            _gs("FULL_ENTITY - Creating ID=201 CardID=BG31_001"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs("FULL_ENTITY - Creating ID=202 CardID=BG31_002"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs("FULL_ENTITY - Creating ID=203 CardID=BG31_003"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs("FULL_ENTITY - Creating ID=204 CardID=BG31_004"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs("FULL_ENTITY - Creating ID=205 CardID=BG31_005"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs(
+                "id=99 Player=TestHero TaskList=20 ChoiceType=GENERAL "
+                "CountMin=1 CountMax=1",
+                "GameState.DebugPrintEntityChoices",
+            ),
+            _gs(
+                "  Entities[0]=[entityName=Timewarped Elise id=201 "
+                "zone=SETASIDE zonePos=0 cardId=BG31_001 player=1]",
+                "GameState.DebugPrintEntityChoices",
+            ),
+            _gs(
+                "  Entities[1]=[entityName=Opt2 id=202 zone=SETASIDE "
+                "zonePos=0 cardId=BG31_002 player=1]",
+                "GameState.DebugPrintEntityChoices",
+            ),
+            _gs(
+                "  Entities[2]=[entityName=Opt3 id=203 zone=SETASIDE "
+                "zonePos=0 cardId=BG31_003 player=1]",
+                "GameState.DebugPrintEntityChoices",
+            ),
+            _gs(
+                "  Entities[3]=[entityName=Opt4 id=204 zone=SETASIDE "
+                "zonePos=0 cardId=BG31_004 player=1]",
+                "GameState.DebugPrintEntityChoices",
+            ),
+            _gs(
+                "  Entities[4]=[entityName=Opt5 id=205 zone=SETASIDE "
+                "zonePos=0 cardId=BG31_005 player=1]",
+                "GameState.DebugPrintEntityChoices",
+            ),
+        ]
+    ) + "\n"
+    disc_log.write_text(stuck_disc_lines, encoding="utf-8")
+
+    # 4. Visual GAME_OVER requires 2 consecutive confirmations (rejects 1st false pos)
+    visual_checks = {"count": 0}
+    actions_chosen: list[str] = []
+
+    class _DiscoverAndFalseGameOverHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            user_content = body["messages"][-1]["content"]
+            user_text = (
+                "\n".join(b["text"] for b in user_content if b.get("type") == "text")
+                if isinstance(user_content, list)
+                else str(user_content)
+            )
+            if "Current UI phase: game_over" in user_text:
+                visual_checks["count"] += 1
+                if visual_checks["count"] == 1:
+                    # Single transient false-positive GAME_OVER during dark animation!
+                    content = (
+                        "<think>Dark screen looks like 8th place.</think>\n"
+                        "<screen>GAME_OVER</screen>\n"
+                        "<ui_action>CLICK 0.20 0.50</ui_action>"
+                    )
+                else:
+                    # 2nd confirmation sees IN_MATCH -> must reject false positive!
+                    content = (
+                        "<think>Back to active board, still in match.</think>\n"
+                        "<screen>IN_MATCH</screen>\n"
+                        "<ui_action>WAIT</ui_action>"
+                    )
+            elif "Current UI phase:" in user_text:
+                content = (
+                    "<think>Active board, no popup.</think>\n"
+                    "<screen>IN_MATCH</screen>\n"
+                    "<ui_action>WAIT</ui_action>"
+                )
+            else:
+                chosen_id = 0
+                chosen_label = "0"
+                for line in user_text.splitlines():
+                    if line.startswith("[") and "] END_TURN" in line:
+                        chosen_id = int(line.split("]")[0][1:])
+                        chosen_label = "END_TURN"
+                        break
+                    if line.startswith("[0] DISCOVER"):
+                        chosen_id = 0
+                        chosen_label = "DISCOVER"
+                actions_chosen.append(chosen_label)
+                content = (
+                    f"<think>Pick {chosen_label}.</think>\n"
+                    f"<action>{chosen_id}</action>"
+                )
+
+            payload = {
+                "id": f"chatcmpl-disc-{uuid.uuid4().hex[:8]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.get("model", "default"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                        "logprobs": {"content": []},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 40,
+                    "completion_tokens": 10,
+                    "total_tokens": 50,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    disc_srv = ThreadingHTTPServer(("127.0.0.1", 0), _DiscoverAndFalseGameOverHandler)
+    disc_port = disc_srv.server_address[1]
+    disc_thread = threading.Thread(target=disc_srv.serve_forever, daemon=True)
+    disc_thread.start()
+
+    class _DiscoverAndCombatExecutor(DryRunExecutor):
+        def __init__(self, path: Path):
+            super().__init__()
+            self.path = path
+            self.confirm_clicks = 0
+            self._saw_end_turn = False
+
+        async def click(self, x: float, y: float) -> Any:
+            res = await super().click(x, y)
+            nx = (x - self.geometry.offset_x) / self.geometry.width
+            ny = (y - self.geometry.offset_y) / self.geometry.height
+            if abs(nx - 0.50) < 0.02 and abs(ny - 0.78) < 0.02:
+                self.confirm_clicks += 1
+            return res
+
+        async def execute_action(self, action: Any, state: Any) -> Any:
+            res = await super().execute_action(action, state)
+            if action.action_type == "END_TURN" and not self._saw_end_turn:
+                self._saw_end_turn = True
+                # Enter combat so Power.log goes idle and triggers visual checks
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write(
+                        _gs("TAG_CHANGE Entity=TestHero tag=BACON_IN_COMBAT value=1")
+                        + "\n"
+                    )
+            return res
+
+    async def _run_disc_and_false_go() -> None:
+        tailer = PowerLogTailer(disc_log, poll_interval_s=0.01, from_end=False)
+        ex = _DiscoverAndCombatExecutor(disc_log)
+        ctrl = DuplexStreamController(ex, tailer=tailer, capture_hz=20.0)
+        agent = BattlegroundsAgent(
+            executor=ex,
+            tailer=tailer,
+            duplex_enabled=True,
+            duplex_controller=ctrl,
+            visual_ui_grounding=True,
+            action_settle_s=0.02,
+            power_idle_check_s=0.06,
+            visual_gameover_confirm_delay_s=0.02,
+            visual_gameover_confirmations=2,
+        )
+
+        # Finish the match cleanly with 1st-place WON right after 2nd visual check
+        async def _finish_after_rejection() -> None:
+            while visual_checks["count"] < 2:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.03)
+            with disc_log.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    _gs("TAG_CHANGE Entity=TestHero tag=PLAYSTATE value=WON") + "\n"
+                )
+
+        finisher = asyncio.create_task(_finish_after_rejection())
+        try:
+            await agent.run(
+                {"mode": "vm"},
+                base_url=f"http://127.0.0.1:{disc_port}/v1",
+                api_key="test-key",
+            )
+        finally:
+            await finisher
+
+        # Stuck DISCOVER attempted 3 times (with Confirm click on #2), then cleared
+        # and proceeded to END_TURN!
+        assert actions_chosen.count("DISCOVER") == 3
+        assert "END_TURN" in actions_chosen
+        assert ex.confirm_clicks == 1
+        # Single transient GAME_OVER check was REJECTED (match won as 1st place!)
+        assert visual_checks["count"] >= 2
+        assert agent.last_match_summary is not None
+        assert agent.last_match_summary.placement == 1
+
+    try:
+        asyncio.run(_run_disc_and_false_go())
+    finally:
+        disc_srv.shutdown()
+        disc_srv.server_close()
+        disc_thread.join(timeout=5)
+    # Silence unused import check for DiscoverOption by checking 5-opt signature
+    assert DiscoverOption(201, "BG31_001", "Timewarped Elise", 0, "MINION").index == 0
 

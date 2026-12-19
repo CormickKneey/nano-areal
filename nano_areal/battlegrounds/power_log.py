@@ -1443,6 +1443,30 @@ class PowerLogTailer:
             else:
                 await asyncio.sleep(self.poll_interval_s)
 
+    def drain_stale_if_ended(self) -> bool:
+        """Drain lines accumulated during a pause; return True if old game ended.
+
+        When an episode starts after a multi-minute training pause, Hearthstone
+        may have finished the previous match in the background. Draining those
+        leftover lines beforehand keeps `_run_live()` from exiting immediately
+        with 0 trajectories on stale `game_over` events.
+        """
+        if self._active_file is None:
+            return False
+        events = self.poll_once()
+        ended = any(ev.kind == "game_over" for ev in events) or (
+            self.state.phase == "game_over"
+        )
+        if not ended and self.stale_game_seconds > 0.0:
+            try:
+                age = time.time() - self._active_file.stat().st_mtime
+            except OSError:
+                age = 0.0
+            if age > self.stale_game_seconds:
+                self.parser._phase = "game_over"
+                ended = True
+        return ended
+
     def current_log_path(self) -> Path | None:
         return self._active_file or self._discover_log()
 

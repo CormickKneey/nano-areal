@@ -284,8 +284,11 @@ class BoardGeometry:
 
     def discover_slot(self, index: int, count: int) -> Point:
         """Center coordinate for discover / hero-select option `index` (0-based)."""
-        n = max(1, min(count, 4))
-        spacing = {1: 0.0, 2: 260.0, 3: 240.0, 4: 195.0}[n]
+        n = max(1, min(count, 8))
+        if n <= 4:
+            spacing = {1: 0.0, 2: 260.0, 3: 240.0, 4: 195.0}[n]
+        else:
+            spacing = min(165.0, 820.0 / max(1, n - 1))
         x = self._centered_x(index, n, center_x=640.0, spacing=spacing)
         return self._pt(x, 360.0)
 

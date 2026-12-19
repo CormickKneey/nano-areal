@@ -31,6 +31,7 @@ from nano_areal.battlegrounds.executor import (
     DryRunExecutor,
     action_to_commands,
     normalize_overlay,
+    normalized_to_pixel,
 )
 from nano_areal.battlegrounds.playbook import PlaybookStore
 from nano_areal.battlegrounds.power_log import (
@@ -391,6 +392,8 @@ class BattlegroundsAgent(AgentBase):
         top_p: float = 0.85,
         repetition_penalty: float = 1.05,
         power_idle_check_s: float = 45.0,
+        visual_gameover_confirm_delay_s: float | None = None,
+        visual_gameover_confirmations: int = 2,
     ):
         self.executor = executor or DryRunExecutor()
         self.tailer = tailer
@@ -426,6 +429,12 @@ class BattlegroundsAgent(AgentBase):
         self.top_p = float(top_p)
         self.repetition_penalty = float(repetition_penalty)
         self.power_idle_check_s = max(0.0, float(power_idle_check_s))
+        self.visual_gameover_confirm_delay_s = (
+            None
+            if visual_gameover_confirm_delay_s is None
+            else max(0.0, float(visual_gameover_confirm_delay_s))
+        )
+        self.visual_gameover_confirmations = max(1, int(visual_gameover_confirmations))
         self._last_think: str = ""
         self.last_match_summary: MatchSummary | None = None
 
@@ -831,6 +840,17 @@ class BattlegroundsAgent(AgentBase):
         steps_in_turn = 0
         last_turn = -1
 
+        # Drain any stale game_over lines accumulated during a training pause
+        if config.get("drain_stale_log") or (
+            self.tailer.from_end and self.tailer._active_file is not None
+        ):
+            if self.tailer.drain_stale_if_ended():
+                logger.info(
+                    "Drained stale ended match from Power.log before starting "
+                    "fresh live episode (phase=%s)",
+                    self.tailer.state.phase,
+                )
+
         # Wait for game to enter an active phase
         initial_game_id = self.tailer.state.game_id
         explicit_match_id = bool(config.get("match_id"))
@@ -893,12 +913,21 @@ class BattlegroundsAgent(AgentBase):
         stalled_recruit_steps = 0
         last_power_event_ts = time.monotonic()
         last_idle_visual_check_ts = 0.0
+        visual_gameover_confirm_count = 0
+        last_discover_sig: tuple[int, ...] | None = None
+        discover_stuck_attempts = 0
+        suppressed_discover_sigs: set[tuple[int, ...]] = set()
 
         def _error_backoff_s(err_count: int) -> float:
             if self.action_settle_s < 0.25:
                 return min(0.2, max(self.action_settle_s * 2.0, 0.03) * err_count)
             base = max(self.action_settle_s, 1.0)
             return min(5.0, base * (2 ** min(err_count - 1, 3)))
+
+        def _gameover_confirm_delay_s() -> float:
+            if self.visual_gameover_confirm_delay_s is not None:
+                return self.visual_gameover_confirm_delay_s
+            return 0.02 if self.action_settle_s < 0.25 else 4.0
 
         try:
             while step_idx < self.max_total_steps:
@@ -908,8 +937,10 @@ class BattlegroundsAgent(AgentBase):
                 events = self.tailer.poll_once()
                 if events or self.tailer._offset != prev_offset:
                     last_power_event_ts = time.monotonic()
+                    visual_gameover_confirm_count = 0
                 elif self.tailer.last_data_ts > last_power_event_ts:
                     last_power_event_ts = self.tailer.last_data_ts
+                    visual_gameover_confirm_count = 0
                 state = self.tailer.state
                 saw_game_over_event = False
                 for ev in events:
@@ -955,6 +986,35 @@ class BattlegroundsAgent(AgentBase):
                         steps_in_turn = 0
                         last_recruit_state_key = None
                         stalled_recruit_steps = 0
+                        last_discover_sig = None
+                        discover_stuck_attempts = 0
+                        suppressed_discover_sigs.clear()
+
+                    # Clear stale/stuck DISCOVER choices after 3 unchanged attempts
+                    if state.discover_options:
+                        curr_disc_sig = tuple(
+                            d.entity_id for d in state.discover_options
+                        )
+                        if curr_disc_sig in suppressed_discover_sigs or (
+                            curr_disc_sig == last_discover_sig
+                            and discover_stuck_attempts >= 3
+                        ):
+                            logger.warning(
+                                "DISCOVER choice sig=%s unchanged after %d attempts; "
+                                "clearing stale discover_options for turn %d",
+                                curr_disc_sig,
+                                discover_stuck_attempts,
+                                state.turn,
+                            )
+                            suppressed_discover_sigs.add(curr_disc_sig)
+                            self.tailer.parser._pending_choice_ids = []
+                            self.tailer.parser._in_choice_block = False
+                            last_discover_sig = None
+                            discover_stuck_attempts = 0
+                            state = self.tailer.state
+                    else:
+                        last_discover_sig = None
+                        discover_stuck_attempts = 0
 
                     # If repeated in-match actions produced zero Power.log change,
                     # a tutorial modal (好！/OK) or popup may be blocking the board.
@@ -963,6 +1023,7 @@ class BattlegroundsAgent(AgentBase):
                         controller is not None
                         and self.visual_ui_grounding
                         and state.phase == "recruiting"
+                        and not state.discover_options
                         and last_recruit_state_key is not None
                         and state_key == last_recruit_state_key
                         and stalled_recruit_steps >= 2
@@ -1074,6 +1135,34 @@ class BattlegroundsAgent(AgentBase):
                                 last_recruit_state_key = state_key
                                 stalled_recruit_steps = 1
 
+                            if (
+                                chosen.action_type == "DISCOVER"
+                                and state.discover_options
+                            ):
+                                disc_sig = tuple(
+                                    d.entity_id for d in state.discover_options
+                                )
+                                if disc_sig == last_discover_sig:
+                                    discover_stuck_attempts += 1
+                                else:
+                                    last_discover_sig = disc_sig
+                                    discover_stuck_attempts = 1
+                                if discover_stuck_attempts == 2:
+                                    confirm_pt = normalized_to_pixel(
+                                        0.50, 0.78, self.executor.geometry
+                                    )
+                                    logger.info(
+                                        "Repeated DISCOVER attempt #2 (sig=%s); "
+                                        "clicking Confirm at (0.50, 0.78)",
+                                        disc_sig,
+                                    )
+                                    await self.executor.click(
+                                        confirm_pt.x, confirm_pt.y
+                                    )
+                            else:
+                                last_discover_sig = None
+                                discover_stuck_attempts = 0
+
                             logger.info(
                                 "Live turn action: match=%s turn=%d step=%d "
                                 "phase=%s action=%s (%.0fms)",
@@ -1175,14 +1264,36 @@ class BattlegroundsAgent(AgentBase):
                         if idle_think:
                             self._last_think = idle_think
                         if idle_screen in ("GAME_OVER", "BG_LOBBY", "MAIN_MENU"):
+                            visual_gameover_confirm_count += 1
+                            if (
+                                visual_gameover_confirm_count
+                                < self.visual_gameover_confirmations
+                            ):
+                                confirm_delay = _gameover_confirm_delay_s()
+                                logger.info(
+                                    "Visual game-over candidate #%d/%d "
+                                    "(match=%s screen=%s); waiting %.2fs for "
+                                    "confirmation with 0 new Power.log events",
+                                    visual_gameover_confirm_count,
+                                    self.visual_gameover_confirmations,
+                                    match_id,
+                                    idle_screen,
+                                    confirm_delay,
+                                )
+                                last_idle_visual_check_ts = 0.0
+                                await asyncio.sleep(confirm_delay)
+                                continue
+
                             placement = (
                                 extract_placement_from_text(idle_think)
                                 or state.placement
                                 or 8
                             )
                             logger.info(
-                                "Visual game-over detected after %.1fs Power.log idle: "
-                                "match=%s screen=%s placement=%d",
+                                "Visual game-over confirmed (%d/%d) after %.1fs "
+                                "Power.log idle: match=%s screen=%s placement=%d",
+                                visual_gameover_confirm_count,
+                                self.visual_gameover_confirmations,
                                 idle_s,
                                 match_id,
                                 idle_screen,
@@ -1214,6 +1325,7 @@ class BattlegroundsAgent(AgentBase):
                                 await asyncio.sleep(dismiss_delay)
                                 await controller.execute_ui_action(dismiss_action)
                             break
+                        visual_gameover_confirm_count = 0
                         if (
                             idle_screen == "TUTORIAL_POPUP"
                             and idle_res.get("parsed") is not None
@@ -1221,6 +1333,8 @@ class BattlegroundsAgent(AgentBase):
                             await controller.execute_ui_action(idle_res["parsed"])
                             await asyncio.sleep(self.action_settle_s)
                             continue
+                    else:
+                        visual_gameover_confirm_count = 0
 
                 # Visual UI Grounding mode: lobby / game_over / hero_select / popups
                 if (
