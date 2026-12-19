@@ -17,6 +17,7 @@ from typing import Any
 from openai import AsyncOpenAI
 
 from nano_areal.agent.base import AgentBase
+from nano_areal.battlegrounds.dataset import BattlegroundsSFTDatasetRecorder
 from nano_areal.battlegrounds.duplex import (
     GAME_OVER_CONTINUE_COORDS,
     DuplexStreamController,
@@ -370,8 +371,10 @@ class BattlegroundsAgent(AgentBase):
         tailer: PowerLogTailer | None = None,
         telemetry: SupabaseTelemetryClient | None = None,
         playbook: PlaybookStore | None = None,
+        dataset_recorder: BattlegroundsSFTDatasetRecorder | None = None,
         model_name: str = "default",
         policy_version: str = "v0",
+        adapter_path: str | Path | None = None,
         training_step: int = 0,
         stream_youtube_id: str | None = None,
         stream_bilibili_room: str | None = None,
@@ -407,8 +410,10 @@ class BattlegroundsAgent(AgentBase):
         self.tailer = tailer
         self.telemetry = telemetry
         self.playbook = playbook
+        self.dataset_recorder = dataset_recorder
         self.model_name = model_name
         self.policy_version = policy_version
+        self.adapter_path = str(adapter_path) if adapter_path else ""
         self.training_step = training_step
         self.stream_youtube_id = stream_youtube_id
         self.stream_bilibili_room = validate_bilibili_room_id(stream_bilibili_room)
@@ -617,19 +622,24 @@ class BattlegroundsAgent(AgentBase):
         if not legal_actions:
             raise RuntimeError(f"No legal actions in phase={state.phase!r}")
 
-        messages: list[dict[str, Any]] = build_prompt(
+        base_messages: list[dict[str, Any]] = build_prompt(
             state,
             legal_actions,
             active_rule_texts,
             max_prompt_tokens=self.max_prompt_tokens,
             tokenizer=self.tokenizer,
         )
+        system_prompt = str(base_messages[0]["content"]) if base_messages else ""
+        state_prompt = (
+            str(base_messages[1]["content"]) if len(base_messages) > 1 else ""
+        )
+        messages: list[dict[str, Any]] = base_messages
         controller = self._active_controller if self.duplex_enabled else None
         visual_mode = (
             "hybrid" if (controller is not None or self.attach_frames) else "text"
         )
+        frame = None
         if self.attach_frames:
-            frame = None
             try:
                 if controller is not None:
                     buffered = await controller.ensure_latest_frame()
@@ -723,6 +733,26 @@ class BattlegroundsAgent(AgentBase):
         )
 
         unspent_gold = state.gold if chosen.action_type == "END_TURN" else 0
+        if self.dataset_recorder is not None:
+            self.dataset_recorder.record_turn(
+                match_id=match_id,
+                turn=state.turn,
+                step_in_match=step_idx,
+                system_prompt=system_prompt,
+                user_prompt=state_prompt,
+                raw_response=content,
+                think_text=parsed.think_text,
+                action=chosen.to_dict(),
+                valid_action=not invalid,
+                phase=state.phase,
+                hero=state.hero,
+                board_state=state.snapshot(),
+                policy_version=self.policy_version,
+                adapter_path=self.adapter_path or None,
+                image_bytes=frame.jpeg_bytes if frame is not None else None,
+                response_id=response.id,
+            )
+
         outcome = StepOutcome(
             response_id=response.id,
             turn=state.turn,
@@ -1717,6 +1747,26 @@ class BattlegroundsAgent(AgentBase):
         hero_name = final_state.hero.name if final_state.hero else "Unknown"
         hero_card_id = final_state.hero.card_id if final_state.hero else ""
         archetype = infer_archetype_tag(final_state)
+
+        if self.dataset_recorder is not None and (
+            steps or self.dataset_recorder.has_live_match(match_id)
+        ):
+            turn_rewards = {
+                outcome.step_idx: float(step_rewards.get(outcome.response_id, 0.0))
+                for outcome in steps
+            }
+            self.dataset_recorder.finalize_match(
+                match_id=match_id,
+                started_at=started_at,
+                ended_at=ended_at,
+                hero=hero_name,
+                placement=final_state.placement,
+                final_turn=final_state.turn,
+                final_reward=total_reward,
+                turn_rewards=turn_rewards,
+                policy_version=self.policy_version,
+                adapter_path=self.adapter_path or None,
+            )
 
         if self.telemetry is not None:
             for outcome, rec in zip(steps, turn_records):

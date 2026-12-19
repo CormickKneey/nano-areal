@@ -692,7 +692,15 @@ class _MockOpenAIHandler(BaseHTTPRequestHandler):
             return
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length).decode("utf-8"))
-        user_text = body["messages"][-1]["content"]
+        raw_content = body["messages"][-1]["content"]
+        if isinstance(raw_content, list):
+            user_text = "\n".join(
+                str(b.get("text", ""))
+                for b in raw_content
+                if isinstance(b, dict) and b.get("type") == "text"
+            )
+        else:
+            user_text = str(raw_content)
         # Pick BUY if available, then PLAY, otherwise END_TURN
         chosen_id = 0
         for line in user_text.splitlines():
@@ -7017,3 +7025,814 @@ def test_game_over_popup_stuck_loop_rotates_all_five_safe_targets_including_main
                 seen.append((out_action.x1, out_action.y1))
         assert BATTLEGROUNDS_MENU_COORDS in seen
         assert own_coords not in seen
+
+
+def test_sft_dataset_recorder_multimodal_staging_backfill_and_text_fallback(
+    tmp_path: Path,
+) -> None:
+    """Verify multimodal staging, JPEG save, text fallback, backfill, and I/O safety."""
+    from nano_areal.battlegrounds.dataset import (
+        DATASET_SCHEMA_VERSION,
+        BattlegroundsSFTDatasetRecorder,
+        read_jsonl_records,
+    )
+    from nano_areal.battlegrounds.executor import make_synthetic_jpeg_frame
+
+    dataset_dir = tmp_path / "sft_dataset"
+    recorder = BattlegroundsSFTDatasetRecorder(
+        dataset_dir,
+        model_name="mlx-community/Qwen3-VL-4B-Instruct-4bit",
+        mode="vm",
+        duplex=True,
+        run_id="run-unit-001",
+        adapter_path="/tmp/adapter-v1.safetensors",
+    )
+
+    jpeg_t1 = make_synthetic_jpeg_frame(width=64, height=36, step=11)
+    rec1 = recorder.record_turn(
+        match_id="bg-match-01",
+        turn=1,
+        step_in_match=0,
+        system_prompt="You are a BG agent.",
+        user_prompt="Turn 1 | Gold 3/3\nActions:\n[0] BUY Alleycat",
+        raw_response="<think>Take economy.</think>\n<action>0</action>",
+        think_text="Take economy.",
+        action={"id": 0, "type": "BUY", "label": "BUY Alleycat", "params": {}},
+        valid_action=True,
+        phase="recruiting",
+        hero="The Lich King",
+        board_state={"turn": 1, "gold": 3, "board": []},
+        policy_version="v1",
+        image_bytes=jpeg_t1,
+    )
+    assert rec1 is not None
+    assert rec1["id"] == "bg-match-01:t1:s0"
+    assert rec1["images"] == ["images/bg-match-01/t01_s0000.jpg"]
+    assert (dataset_dir / "images/bg-match-01/t01_s0000.jpg").read_bytes() == jpeg_t1
+    assert rec1["messages"][1]["content"] == [
+        {"type": "image", "image": "images/bg-match-01/t01_s0000.jpg"},
+        {"type": "text", "text": "Turn 1 | Gold 3/3\nActions:\n[0] BUY Alleycat"},
+    ]
+    assert rec1["placement"] is None
+    assert rec1["is_top4"] is None
+    assert rec1["turn_reward"] is None
+    assert rec1["match_final_reward"] is None
+
+    # Turn 2: text-only fallback (no image_bytes) + invalid action
+    rec2 = recorder.record_turn(
+        match_id="bg-match-01",
+        turn=2,
+        step_in_match=1,
+        system_prompt="You are a BG agent.",
+        user_prompt="Turn 2 | Gold 4/4\nActions:\n[0] END_TURN",
+        raw_response="<think>Oops invalid.</think>\n<action>99</action>",
+        think_text="Oops invalid.",
+        action={"id": 0, "type": "END_TURN", "label": "END_TURN", "params": {}},
+        valid_action=False,
+        phase="recruiting",
+        hero="The Lich King",
+        board_state={"turn": 2, "gold": 4, "board": []},
+        policy_version="v1",
+        image_bytes=None,
+    )
+    assert rec2 is not None
+    assert rec2["images"] == []
+    assert isinstance(rec2["messages"][1]["content"], str)
+    assert rec2["messages"][1]["content"].startswith("Turn 2 | Gold 4/4")
+
+    # Crash-safe live staging file exists immediately before finalize
+    live_path = dataset_dir / "episodes_live" / "bg-match-01.jsonl"
+    assert live_path.is_file()
+    assert len(read_jsonl_records(live_path)) == 2
+
+    # Finalize match: backfills placement, is_top4, turn_reward, match_final_reward
+    ep = recorder.finalize_match(
+        match_id="bg-match-01",
+        started_at="2026-12-19T10:00:00+00:00",
+        ended_at="2026-12-19T10:15:00+00:00",
+        hero="The Lich King",
+        placement=2,
+        final_turn=2,
+        final_reward=0.75,
+        turn_rewards={0: 0.65, 1: 0.25},
+        policy_version="v1",
+    )
+    assert ep is not None
+    assert ep["match_id"] == "bg-match-01"
+    assert ep["run_id"] == "run-unit-001"
+    assert ep["placement"] == 2
+    assert ep["is_top4"] is True
+    assert ep["turns_count"] == 2
+    assert ep["valid_actions_count"] == 1
+    assert abs(ep["avg_reward"] - 0.45) < 1e-6
+    assert ep["final_reward"] == 0.75
+    assert ep["dataset_schema_version"] == DATASET_SCHEMA_VERSION
+    assert not live_path.exists()
+
+    sft_turns = read_jsonl_records(dataset_dir / "sft_turns.jsonl")
+    assert len(sft_turns) == 2
+    assert [t["placement"] for t in sft_turns] == [2, 2]
+    assert [t["is_top4"] for t in sft_turns] == [True, True]
+    assert [t["match_final_reward"] for t in sft_turns] == [0.75, 0.75]
+    assert [t["turn_reward"] for t in sft_turns] == [0.65, 0.25]
+    assert sft_turns[0]["images"] == ["images/bg-match-01/t01_s0000.jpg"]
+    assert sft_turns[1]["images"] == []
+
+    episodes = read_jsonl_records(dataset_dir / "episodes.jsonl")
+    assert len(episodes) == 1
+    assert episodes[0]["match_id"] == "bg-match-01"
+
+    # Non-fatal I/O failure: unwritable path (file blocking directory) must not crash
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("occupied", encoding="utf-8")
+    broken = BattlegroundsSFTDatasetRecorder(blocker / "child_ds")
+    assert (
+        broken.record_turn(
+            match_id="bg-fail",
+            turn=1,
+            step_in_match=0,
+            system_prompt="s",
+            user_prompt="u",
+            raw_response="a",
+            think_text="t",
+            action={},
+            valid_action=True,
+            phase="recruiting",
+        )
+        is None
+    )
+    assert (
+        broken.finalize_match(
+            match_id="bg-fail",
+            started_at="2026-12-19T10:00:00+00:00",
+            placement=4,
+        )
+        is None
+    )
+
+
+def test_sft_dataset_agent_records_only_gameplay_not_lobby_ui(
+    tmp_path: Path,
+) -> None:
+    """Verify BattlegroundsAgent records gameplay turns (not lobby UI grounding)."""
+    from nano_areal.battlegrounds.dataset import (
+        BattlegroundsSFTDatasetRecorder,
+        read_jsonl_records,
+    )
+    from nano_areal.battlegrounds.duplex import (
+        DuplexStreamController,
+        ParsedUIAction,
+    )
+
+    dataset_dir = tmp_path / "agent_sft_ds"
+    recorder = BattlegroundsSFTDatasetRecorder(
+        dataset_dir,
+        model_name="mock-vlm",
+        mode="dry-run",
+        duplex=True,
+        run_id="run-agent-test",
+    )
+
+    srv, _thread, mock_url = _start_mock_openai()
+    try:
+        agent = BattlegroundsAgent(
+            executor=DryRunExecutor(),
+            dataset_recorder=recorder,
+            model_name="mock-vlm",
+            policy_version="v2",
+            adapter_path=str(tmp_path / "adapter.safetensors"),
+            attach_frames=True,
+            duplex_enabled=True,
+        )
+        rewards = asyncio.run(
+            agent.run(
+                {"mode": "dry-run", "seed": 7, "max_turns": 2},
+                base_url=mock_url,
+                api_key="test-key",
+            )
+        )
+        assert rewards
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    turns = read_jsonl_records(dataset_dir / "sft_turns.jsonl")
+    episodes = read_jsonl_records(dataset_dir / "episodes.jsonl")
+    assert len(episodes) == 1
+    assert len(turns) == episodes[0]["turns_count"] >= 2
+    assert all(t["policy_version"] == "v2" for t in turns)
+    assert all(t["placement"] == episodes[0]["placement"] for t in turns)
+    assert all(t["turn_reward"] is not None for t in turns)
+    assert all(len(t["images"]) == 1 for t in turns)
+    for t in turns:
+        img_file = dataset_dir / t["images"][0]
+        assert img_file.is_file() and img_file.stat().st_size > 0
+    assert list((dataset_dir / "episodes_live").glob("*.jsonl")) == []
+
+    # Live path: lobby visual UI grounding must NOT pollute sft_turns.jsonl
+    live_ds = tmp_path / "live_sft_ds"
+    live_recorder = BattlegroundsSFTDatasetRecorder(
+        live_ds, model_name="mock-vlm", mode="vm", duplex=True
+    )
+    power_log = tmp_path / "lobby_then_match_Power.log"
+    power_log.write_text("", encoding="utf-8")
+    tailer = PowerLogTailer(power_log, from_end=False, poll_interval_s=0.01)
+
+    ui_calls = {"n": 0}
+
+    class _MockDuplexController(DuplexStreamController):
+        async def step_visual_ui_grounding(
+            self, *args: Any, **kwargs: Any
+        ) -> dict[str, Any]:
+            ui_calls["n"] += 1
+            if ui_calls["n"] == 1:
+                # Simulate clicking Play -> Hearthstone enters recruiting phase
+                with power_log.open("a", encoding="utf-8") as fh:
+                    fh.write(REALISTIC_POWER_LOG + "\n")
+            return {
+                "ok": True,
+                "screen": "BG_LOBBY",
+                "think_text": "Clicking Play in lobby.",
+                "parsed": ParsedUIAction(
+                    kind="click",
+                    x1=0.805,
+                    y1=0.795,
+                    valid=True,
+                    screen="BG_LOBBY",
+                ),
+            }
+
+    class _FinishAfterFirstActionExecutor(DryRunExecutor):
+        def __init__(self) -> None:
+            super().__init__()
+            self._ended = False
+
+        async def execute_action(self, action: Any, state: Any) -> Any:
+            res = await super().execute_action(action, state)
+            if not self._ended:
+                self._ended = True
+                with power_log.open("a", encoding="utf-8") as fh:
+                    fh.write("\n" + REALISTIC_POWER_LOG_PHASE2 + "\n")
+            return res
+
+    executor = _FinishAfterFirstActionExecutor()
+    ctrl = _MockDuplexController(executor, tailer=tailer, capture_hz=10.0)
+    srv2, _thread2, mock_url2 = _start_mock_openai()
+    try:
+        live_agent = BattlegroundsAgent(
+            executor=executor,
+            tailer=tailer,
+            dataset_recorder=live_recorder,
+            model_name="mock-vlm",
+            policy_version="v3",
+            action_settle_s=0.01,
+            duplex_enabled=True,
+            attach_frames=True,
+            visual_ui_grounding=True,
+            duplex_controller=ctrl,
+        )
+        asyncio.run(
+            live_agent.run(
+                {"mode": "vm"},
+                base_url=mock_url2,
+                api_key="test-key",
+            )
+        )
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+
+    assert ui_calls["n"] >= 1
+    live_turns = read_jsonl_records(live_ds / "sft_turns.jsonl")
+    assert len(live_turns) >= 1
+    # Every recorded turn must be an actual gameplay phase, never lobby/menu UI click
+    assert all(t["phase"] in ("recruiting", "hero_select") for t in live_turns)
+    assert all("BG_LOBBY" not in t["raw_response"] for t in live_turns)
+
+
+def test_sft_dataset_exporter_filtering_match_split_and_formats(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify stats, incomplete recovery, filters, match split, and 3 formats."""
+    from nano_areal.battlegrounds.dataset import (
+        BattlegroundsSFTDatasetRecorder,
+        read_jsonl_records,
+    )
+    from nano_areal.battlegrounds.executor import make_synthetic_jpeg_frame
+    from scripts.export_bg_sft_dataset import (
+        compute_dataset_stats,
+        export_dataset,
+        split_turns_by_match,
+    )
+    from scripts.export_bg_sft_dataset import (
+        main as export_main,
+    )
+
+    ds_dir = tmp_path / "export_src"
+    rec = BattlegroundsSFTDatasetRecorder(
+        ds_dir, model_name="qwen3-vl-4b", mode="vm", duplex=True, run_id="run-exp"
+    )
+    jpg = make_synthetic_jpeg_frame(width=64, height=36, step=3)
+
+    # 6 finalized matches across placements 1..8 and versions v0..v2
+    match_specs = [
+        ("m1", 1, "v0", 0.9, True, True),
+        ("m2", 2, "v1", 0.7, True, True),
+        ("m3", 3, "v1", 0.5, True, False),
+        ("m4", 4, "v2", 0.3, True, True),
+        ("m5", 6, "v2", -0.3, True, True),
+        ("m6", 8, "v2", -0.9, False, False),
+    ]
+    for mid, place, pv, rew, valid_second, with_img in match_specs:
+        for step_idx in range(3):
+            is_valid = True if step_idx == 0 else valid_second
+            rec.record_turn(
+                match_id=mid,
+                turn=step_idx + 1,
+                step_in_match=step_idx,
+                system_prompt="SYS_BG",
+                user_prompt=f"State {mid} turn {step_idx + 1}",
+                raw_response=(
+                    f"<think>Plan {mid} s{step_idx}</think>\n<action>0</action>"
+                ),
+                think_text=f"Plan {mid} s{step_idx}",
+                action={"id": 0, "type": "BUY", "label": "BUY"},
+                valid_action=is_valid,
+                phase="recruiting",
+                hero="Millhouse",
+                board_state={"turn": step_idx + 1},
+                policy_version=pv,
+                image_bytes=jpg if with_img else None,
+            )
+        rec.finalize_match(
+            match_id=mid,
+            started_at="2026-12-19T10:00:00+00:00",
+            ended_at="2026-12-19T10:10:00+00:00",
+            hero="Millhouse",
+            placement=place,
+            final_turn=3,
+            final_reward=rew,
+            turn_rewards={0: rew, 1: rew - 0.1, 2: rew + 0.05},
+            policy_version=pv,
+        )
+
+    # Plus 1 crashed/incomplete match left in episodes_live/
+    rec.record_turn(
+        match_id="m_live_crash",
+        turn=1,
+        step_in_match=0,
+        system_prompt="SYS_BG",
+        user_prompt="Crashed state",
+        raw_response="<think>Before crash</think>\n<action>0</action>",
+        think_text="Before crash",
+        action={"id": 0, "type": "BUY", "label": "BUY"},
+        valid_action=True,
+        phase="recruiting",
+        hero="Yogg",
+        board_state={"turn": 1},
+        policy_version="v2",
+        image_bytes=jpg,
+    )
+
+    # 1. Stats (default finalized-only vs --include-incomplete)
+    stats = compute_dataset_stats(ds_dir, include_incomplete=False)
+    assert stats["matches_finalized"] == 6
+    assert stats["matches_incomplete"] == 1
+    assert stats["matches_total"] == 6
+    assert stats["top4_count"] == 4
+    assert abs(stats["top4_rate"] - (4 / 6)) < 1e-5
+    assert stats["total_turns"] == 18
+    assert stats["valid_actions_count"] == 16
+    assert stats["image_files_count"] == 13  # 4 multimodal matches * 3 + 1 live crash
+    assert stats["policy_version_distribution"] == {"v0": 3, "v1": 6, "v2": 9}
+    assert stats["disk_size_bytes"] > 0
+
+    stats_inc = compute_dataset_stats(ds_dir, include_incomplete=True)
+    assert stats_inc["matches_total"] == 7
+    assert stats_inc["total_turns"] == 19
+    assert stats_inc["recovered_incomplete_turns"] == 1
+
+    # 2. CLI --stats output contains key metrics
+    rc = export_main(["--dataset-dir", str(ds_dir), "--stats"])
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "Matches: 6" in stdout
+    assert "Top-4:   4/6" in stdout
+    assert "Policy versions (turns): v0=3, v1=6, v2=9" in stdout
+
+    # 3. Export Top-4 + valid-only + min-reward + match-level split in OpenAI format
+    out_openai = tmp_path / "exp_openai"
+    res_openai = export_dataset(
+        dataset_dir=ds_dir,
+        output_dir=out_openai,
+        fmt="openai",
+        max_placement=4,
+        min_reward=0.25,
+        valid_only=True,
+        val_ratio=0.25,
+        seed=123,
+    )
+    train_openai = read_jsonl_records(out_openai / "train.jsonl")
+    val_openai = read_jsonl_records(out_openai / "val.jsonl")
+    assert res_openai["train_turns"] == len(train_openai)
+    assert res_openai["val_turns"] == len(val_openai)
+    assert len(train_openai) > 0 and len(val_openai) > 0
+
+    # Strict match-level split: zero overlap of match_ids between train and val
+    train_mids = {r["match_id"] for r in train_openai}
+    val_mids = {r["match_id"] for r in val_openai}
+    assert train_mids.isdisjoint(val_mids)
+    assert train_mids | val_mids <= {"m1", "m2", "m3", "m4"}
+    for row in train_openai + val_openai:
+        assert row["placement"] <= 4
+        assert row["turn_reward"] >= 0.25
+        assert row["valid_action"] is True
+        assert [m["role"] for m in row["messages"]] == ["system", "user", "assistant"]
+        if row["images"]:
+            assert isinstance(row["messages"][1]["content"], list)
+            assert row["messages"][1]["content"][0] == {
+                "type": "image",
+                "image": row["images"][0],
+            }
+        else:
+            assert isinstance(row["messages"][1]["content"], str)
+
+    info_openai = json.loads((out_openai / "dataset_info.json").read_text("utf-8"))
+    assert info_openai["battlegrounds_sft_train"]["file_name"] == "train.jsonl"
+    assert info_openai["battlegrounds_sft_train"]["formatting"] == "openai"
+    assert info_openai["battlegrounds_sft_val"]["file_name"] == "val.jsonl"
+
+    # 4. ShareGPT format + --include-incomplete recovery
+    out_sg = tmp_path / "exp_sharegpt"
+    rc_sg = export_main(
+        [
+            "--dataset-dir",
+            str(ds_dir),
+            "--include-incomplete",
+            "--valid-only",
+            "--format",
+            "sharegpt",
+            "--val-ratio",
+            "0.2",
+            "--output-dir",
+            str(out_sg),
+        ]
+    )
+    assert rc_sg == 0
+    _ = capsys.readouterr()
+    sg_rows = read_jsonl_records(out_sg / "train.jsonl") + read_jsonl_records(
+        out_sg / "val.jsonl"
+    )
+    assert any(r["match_id"] == "m_live_crash" for r in sg_rows)
+    mm_sg = next(r for r in sg_rows if r["images"])
+    assert mm_sg["system"] == "SYS_BG"
+    assert mm_sg["conversations"][0]["from"] == "human"
+    assert mm_sg["conversations"][0]["value"].startswith("<image>\n")
+    assert mm_sg["conversations"][1]["from"] == "gpt"
+    txt_sg = next(r for r in sg_rows if not r["images"])
+    assert not txt_sg["conversations"][0]["value"].startswith("<image>")
+
+    info_sg = json.loads((out_sg / "dataset_info.json").read_text("utf-8"))
+    assert info_sg["battlegrounds_sft_train"]["formatting"] == "sharegpt"
+    assert info_sg["battlegrounds_sft_train"]["columns"]["messages"] == "conversations"
+
+    # 5. TRL format
+    out_trl = tmp_path / "exp_trl"
+    export_dataset(
+        dataset_dir=ds_dir,
+        output_dir=out_trl,
+        fmt="trl",
+        max_placement=4,
+        val_ratio=0.0,
+    )
+    trl_rows = read_jsonl_records(out_trl / "train.jsonl")
+    assert read_jsonl_records(out_trl / "val.jsonl") == []
+    mm_trl = next(r for r in trl_rows if r["images"])
+    assert mm_trl["messages"][1]["content"][0] == {"type": "image"}
+    assert mm_trl["messages"][1]["content"][1]["type"] == "text"
+
+    # 6. Single-match split never leaks across train/val
+    single_turns = [r for r in trl_rows if r["match_id"] == "m1"]
+    tr_s, va_s = split_turns_by_match(single_turns, val_ratio=0.5)
+    assert len(tr_s) == len(single_turns) and va_s == []
+
+
+def test_online_rl_auto_resume_runner_state_init_adapter_and_lora_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify runner_state.json resume, --init-adapter seeding, and LoRA reload."""
+    import shutil
+    from types import SimpleNamespace
+
+    from safetensors.torch import save_file
+
+    from nano_areal.archon.qwen3vl import LoRALinear, export_mlx_lora
+    from nano_areal.battlegrounds.dataset import read_jsonl_records
+    from scripts.run_bg_online_rl import (
+        RUNNER_STATE_FILENAME,
+        _restore_lora_weights,
+        build_arg_parser,
+        load_runner_state,
+        resolve_resume_state,
+        run_online_rl,
+    )
+
+    # ------------------------------------------------------------------
+    # 1. Real PyTorch LoRA weight round-trip (MLX adapter.safetensors & PEFT)
+    # ------------------------------------------------------------------
+    def _make_tiny_trainer() -> SimpleNamespace:
+        layers = []
+        for _ in range(2):
+            q_base = torch.nn.Linear(16, 16, bias=False)
+            v_base = torch.nn.Linear(16, 16, bias=False)
+            attn = SimpleNamespace(
+                q_proj=LoRALinear(q_base, rank=4, alpha=8.0),
+                v_proj=LoRALinear(v_base, rank=4, alpha=8.0),
+            )
+            layers.append(SimpleNamespace(attn=attn))
+        model = SimpleNamespace(language_model=SimpleNamespace(layers=layers))
+        return SimpleNamespace(model=model)
+
+    src_trainer = _make_tiny_trainer()
+    with torch.no_grad():
+        for idx, layer in enumerate(src_trainer.model.language_model.layers):
+            for proj in ("q_proj", "v_proj"):
+                mod = getattr(layer.attn, proj)
+                mod.lora_a.fill_(0.25 + 0.1 * idx)
+                mod.lora_b.fill_(-0.5 - 0.1 * idx)
+
+    mlx_seed = tmp_path / "seed_adapter.safetensors"
+    export_mlx_lora(src_trainer.model, mlx_seed)
+
+    # Restoring MLX adapter into a fresh trainer must recover exact bf16 weights
+    fresh_trainer = _make_tiny_trainer()
+    first_q = fresh_trainer.model.language_model.layers[0].attn.q_proj
+    assert torch.all(first_q.lora_b == 0)
+    restored_src = _restore_lora_weights(fresh_trainer, parent_adapter_path=mlx_seed)
+    assert restored_src == f"mlx:{mlx_seed}"
+    for idx, layer in enumerate(fresh_trainer.model.language_model.layers):
+        for proj in ("q_proj", "v_proj"):
+            got = getattr(layer.attn, proj)
+            exp = getattr(src_trainer.model.language_model.layers[idx].attn, proj)
+            assert torch.allclose(got.lora_a, exp.lora_a.to(torch.bfloat16).float())
+            assert torch.allclose(got.lora_b, exp.lora_b.to(torch.bfloat16).float())
+
+    # PEFT directory seeding via --init-adapter converts to MLX adapter.safetensors
+    peft_seed_dir = tmp_path / "peft_seed"
+    peft_seed_dir.mkdir()
+    peft_weights: dict[str, torch.Tensor] = {}
+    for idx, layer in enumerate(src_trainer.model.language_model.layers):
+        for proj in ("q_proj", "v_proj"):
+            mod = getattr(layer.attn, proj)
+            for side in ("a", "b"):
+                key = (
+                    f"base_model.model.model.language_model.layers.{idx}."
+                    f"self_attn.{proj}.lora_{side.upper()}.weight"
+                )
+                peft_weights[key] = getattr(mod, f"lora_{side}").detach().cpu()
+    save_file(peft_weights, str(peft_seed_dir / "adapter_model.safetensors"))
+
+    out_peft_seed = tmp_path / "out_peft_seed"
+    seeded_peft = resolve_resume_state(out_peft_seed, init_adapter=peft_seed_dir)
+    assert seeded_peft["seeded_from_init_adapter"] is True
+    assert (out_peft_seed / "adapter.safetensors").is_file()
+    assert seeded_peft["parent_peft_dir"] == peft_seed_dir
+
+    # Restore directly from PEFT dir is exact fp32
+    fresh_trainer_peft = _make_tiny_trainer()
+    restored_peft = _restore_lora_weights(
+        fresh_trainer_peft, parent_peft_dir=peft_seed_dir
+    )
+    assert restored_peft == f"peft:{peft_seed_dir}"
+    for idx, layer in enumerate(fresh_trainer_peft.model.language_model.layers):
+        for proj in ("q_proj", "v_proj"):
+            got = getattr(layer.attn, proj)
+            exp = getattr(src_trainer.model.language_model.layers[idx].attn, proj)
+            assert torch.equal(got.lora_a, exp.lora_a)
+            assert torch.equal(got.lora_b, exp.lora_b)
+
+    # ------------------------------------------------------------------
+    # 2. Dry-run two-process restart: runner_state.json + --dataset-dir auto-resume
+    # ------------------------------------------------------------------
+    parser = build_arg_parser()
+    dry_out = tmp_path / "dry_resume_out"
+    dry_ds = tmp_path / "custom_sft_ds"
+    srv_dry, _thread_dry, mock_url = _start_mock_openai()
+    try:
+        args1 = parser.parse_args(
+            [
+                "--mode",
+                "dry-run",
+                "--dry-run-mock-url",
+                mock_url,
+                "--dry-run-turns",
+                "2",
+                "--update-every-matches",
+                "1",
+                "--max-cycles",
+                "1",
+                "--output",
+                str(dry_out),
+                "--dataset-dir",
+                str(dry_ds),
+            ]
+        )
+        sum1 = asyncio.run(run_online_rl(args1))
+        assert sum1["cycles_completed"] == 1
+        assert sum1["policy_version"] == 1
+        assert sum1["resumed"] is False
+
+        state1 = load_runner_state(dry_out)
+        assert state1 is not None
+        assert (dry_out / RUNNER_STATE_FILENAME).is_file()
+        assert state1["policy_version"] == 1
+        assert state1["completed_cycles"] == 1
+        assert state1["total_matches"] == 1
+        assert state1["updated_at"]
+
+        # Second invocation on same output_dir resumes at v1 -> advances to v2
+        sum2 = asyncio.run(run_online_rl(args1))
+        assert sum2["resumed"] is True
+        assert sum2["cycles_completed"] == 1
+        assert sum2["total_completed_cycles"] == 2
+        assert sum2["policy_version"] == 2
+        assert sum2["total_matches"] == 2
+
+        state2 = load_runner_state(dry_out)
+        assert state2 is not None
+        assert state2["policy_version"] == 2
+        assert state2["completed_cycles"] == 2
+        assert state2["total_matches"] == 2
+    finally:
+        srv_dry.shutdown()
+        srv_dry.server_close()
+
+    dry_episodes = read_jsonl_records(dry_ds / "episodes.jsonl")
+    dry_turns = read_jsonl_records(dry_ds / "sft_turns.jsonl")
+    assert len(dry_episodes) == 2
+    assert [e["policy_version"] for e in dry_episodes] == ["v0", "v1"]
+    assert len(dry_turns) >= 4
+
+    # ------------------------------------------------------------------
+    # 3. Live/VM mode: --init-adapter seeding + restart auto-resume loads adapter
+    #    for BOTH MLX server (/admin/adapters) AND LoRA trainer
+    # ------------------------------------------------------------------
+    admin_adapter_loads: list[dict[str, Any]] = []
+    lora_calls: list[dict[str, Any]] = []
+
+    async def _fake_start_mlx(**_kw: Any) -> tuple[Any, Any]:
+        return None, None
+
+    def _fake_stop_mlx(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    class _FakeAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _FakeAsyncClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def aclose(self) -> None:
+            return None
+
+        async def post(
+            self, url: str, headers: dict[str, str] | None = None, json: Any = None
+        ) -> SimpleNamespace:
+            admin_adapter_loads.append({"url": url, "json": json})
+            return SimpleNamespace(raise_for_status=lambda: None)
+
+    class _ResumeFakeProxy:
+        def __init__(self, *_a: Any, **_kw: Any):
+            self.expected_policy_version = 0
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    class _ResumeFakeWorkflow:
+        def __init__(self, agent: Any, *_a: Any, **_kw: Any):
+            self.agent = agent
+
+        async def arun_episode(self, _data: dict[str, Any]) -> list[Any]:
+            self.agent.last_match_summary = SimpleNamespace(
+                placement=3,
+                step_turns=[1],
+                response_ids=["r0"],
+            )
+            return [
+                SimpleNamespace(
+                    input_ids=torch.tensor([1, 2, 3, 4], dtype=torch.long),
+                    response_mask=torch.tensor([0, 0, 1, 1], dtype=torch.float32),
+                    reward=0.5,
+                    logprobs=torch.tensor([0.0, 0.0, -0.3, -0.2], dtype=torch.float32),
+                    truncated=False,
+                    pixel_values=None,
+                    image_grid_thw=None,
+                    pixel_values_ref=None,
+                )
+            ]
+
+    def _fake_lora(**kw: Any) -> dict[str, Any]:
+        lora_calls.append(
+            {
+                "next_version": kw["next_version"],
+                "parent_peft_dir": kw.get("parent_peft_dir"),
+                "parent_adapter_path": kw.get("parent_adapter_path"),
+            }
+        )
+        out_dir = Path(kw["output_dir"])
+        nv = int(kw["next_version"])
+        active = out_dir / "adapter.safetensors"
+        versioned = out_dir / f"adapter-v{nv}.safetensors"
+        shutil.copy2(mlx_seed, versioned)
+        shutil.copy2(mlx_seed, active)
+        peft_dir = out_dir / f"peft-v{nv}"
+        peft_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(
+            peft_seed_dir / "adapter_model.safetensors",
+            peft_dir / "adapter_model.safetensors",
+        )
+        return {
+            "adapter_path": str(active),
+            "peft_dir": str(peft_dir),
+            "policy_loss": -0.02,
+            "kl_divergence": 0.001,
+            "avg_reward": 0.5,
+            "avg_advantage": 0.0,
+            "duration_seconds": 0.05,
+            "peak_memory_gb": 1.0,
+        }
+
+    monkeypatch.setattr("scripts.run_bg_online_rl._start_mlx_server", _fake_start_mlx)
+    monkeypatch.setattr("scripts.run_bg_online_rl._stop_mlx_server", _fake_stop_mlx)
+    monkeypatch.setattr("scripts.run_bg_online_rl.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr("scripts.run_bg_online_rl.OpenAIProxyServer", _ResumeFakeProxy)
+    monkeypatch.setattr(
+        "scripts.run_bg_online_rl.OpenAIProxyWorkflow", _ResumeFakeWorkflow
+    )
+    monkeypatch.setattr(
+        "scripts.run_bg_online_rl.run_bounded_lora_update", _fake_lora
+    )
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained",
+        lambda *_a, **_kw: SimpleNamespace(),
+    )
+
+    live_out = tmp_path / "live_resume_out"
+    dummy_log = tmp_path / "resume_Power.log"
+    dummy_log.write_text("", encoding="utf-8")
+
+    live_args = parser.parse_args(
+        [
+            "--mode",
+            "vm",
+            "--power-log",
+            str(dummy_log),
+            "--update-every-matches",
+            "1",
+            "--max-cycles",
+            "1",
+            "--output",
+            str(live_out),
+            "--init-adapter",
+            str(mlx_seed),
+        ]
+    )
+    # Run 1: fresh output_dir + --init-adapter seeds adapter.safetensors, loads it into
+    # MLX server AND passes it to trainer, then exports v1 & saves runner_state.json
+    live_sum1 = asyncio.run(run_online_rl(live_args))
+    assert live_sum1["seeded_from_init_adapter"] is True
+    assert live_sum1["policy_version"] == 1
+    assert len(admin_adapter_loads) == 1
+    assert admin_adapter_loads[0]["json"] == {"version": 1}
+    assert lora_calls[0]["next_version"] == 1
+    assert lora_calls[0]["parent_adapter_path"] == live_out / "adapter.safetensors"
+
+    # Run 2: restart with SAME --init-adapter flag -> MUST auto-resume v1 (not re-seed!)
+    # and pass peft-v1 + adapter.safetensors to trainer, advancing to v2
+    live_sum2 = asyncio.run(run_online_rl(live_args))
+    assert live_sum2["resumed"] is True
+    assert live_sum2["seeded_from_init_adapter"] is False
+    assert live_sum2["policy_version"] == 2
+    assert live_sum2["total_completed_cycles"] == 2
+    assert len(admin_adapter_loads) == 2
+    assert lora_calls[1]["next_version"] == 2
+    assert lora_calls[1]["parent_peft_dir"] == live_out / "peft-v1"
+    assert lora_calls[1]["parent_adapter_path"] == live_out / "adapter.safetensors"
+
+    # Run 3: simulate missing runner_state.json with existing adapter.safetensors
+    (live_out / RUNNER_STATE_FILENAME).unlink()
+    inferred = resolve_resume_state(live_out, init_adapter=mlx_seed)
+    assert inferred["resumed"] is True
+    assert inferred["seeded_from_init_adapter"] is False
+    assert inferred["policy_version"] == 2
+    assert inferred["parent_peft_dir"] == live_out / "peft-v2"
+    assert inferred["parent_adapter_path"] == live_out / "adapter.safetensors"

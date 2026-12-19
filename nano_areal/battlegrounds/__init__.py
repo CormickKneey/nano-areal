@@ -7,6 +7,12 @@ from nano_areal.battlegrounds.agent import (
     infer_archetype_tag,
 )
 from nano_areal.battlegrounds.cards import CardDatabase, CardInfo
+from nano_areal.battlegrounds.dataset import (
+    DATASET_SCHEMA_VERSION,
+    BattlegroundsSFTDatasetRecorder,
+    read_jsonl_records,
+    sanitize_match_id,
+)
 from nano_areal.battlegrounds.duplex import (
     BATTLEGROUNDS_MENU_COORDS,
     BG_INTRO_GO_COORDS,
@@ -113,6 +119,7 @@ __all__ = [
     "BG_INTRO_GO_COORDS",
     "BG_LOBBY_PLAY_COORDS",
     "DANGER_ZONE_MIN_Y",
+    "DATASET_SCHEMA_VERSION",
     "DEFAULT_HEARTHSTONE_APP_PATHS",
     "DEFAULT_POWER_LOG_DIRS",
     "GAME_OVER_CONTINUE_COORDS",
@@ -127,6 +134,7 @@ __all__ = [
     "VISUAL_UI_SYSTEM_PROMPT",
     "BaseExecutor",
     "BattlegroundsAgent",
+    "BattlegroundsSFTDatasetRecorder",
     "BattlegroundsState",
     "BoardGeometry",
     "BufferedFrame",
@@ -201,6 +209,8 @@ __all__ = [
     "parse_decision",
     "parse_ui_action",
     "placement_reward",
+    "read_jsonl_records",
+    "sanitize_match_id",
     "turn_bucket",
     "ui_action_to_overlay",
     "validate_bilibili_room_id",
