@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import math
 import os
 import secrets
@@ -62,6 +63,55 @@ def should_reject_unparsed_tool_call(content: str, tools=None) -> bool:
     return bool(tools) and "<tool_call>" in (content or "")
 
 
+def resolve_sampling_params(body: dict) -> dict:
+    """Validate and normalize OpenAI/MLX sampling parameters from a request body."""
+    raw_temp = body.get("temperature", 1.0)
+    temperature = float(1.0 if raw_temp is None else raw_temp)
+    if not math.isfinite(temperature) or temperature < 0.0 or temperature > 2.0:
+        raise ValueError("temperature must be a finite float in [0.0, 2.0]")
+
+    raw_top_p = body.get("top_p", 1.0)
+    top_p = float(1.0 if raw_top_p is None else raw_top_p)
+    if not math.isfinite(top_p) or top_p <= 0.0 or top_p > 1.0:
+        raise ValueError("top_p must be a finite float in (0.0, 1.0]")
+
+    raw_top_k = body.get("top_k", 0)
+    top_k = 0 if raw_top_k is None else int(raw_top_k)
+    if top_k < 0:
+        top_k = 0
+
+    raw_min_p = body.get("min_p", 0.0)
+    min_p = float(0.0 if raw_min_p is None else raw_min_p)
+    if not math.isfinite(min_p) or min_p < 0.0 or min_p >= 1.0:
+        raise ValueError("min_p must be a finite float in [0.0, 1.0)")
+
+    raw_rep = body.get("repetition_penalty")
+    repetition_penalty: float | None = None
+    if raw_rep is not None:
+        repetition_penalty = float(raw_rep)
+        if not math.isfinite(repetition_penalty) or repetition_penalty < 1.0:
+            raise ValueError("repetition_penalty must be a finite float >= 1.0")
+
+    return {
+        "temperature": temperature,
+        "top_p": top_p,
+        "top_k": top_k,
+        "min_p": min_p,
+        "repetition_penalty": repetition_penalty,
+    }
+
+
+def reset_multimodal_rope_state(model) -> None:
+    """Clear cached Qwen3-VL mRoPE state before a new generation."""
+    for target in (model, getattr(model, "language_model", None)):
+        if target is None:
+            continue
+        if hasattr(target, "_position_ids"):
+            target._position_ids = None
+        if hasattr(target, "_rope_deltas"):
+            target._rope_deltas = None
+
+
 def collect_tokens(chunks) -> dict:
     text, tokens, logprobs = [], [], []
     final = None
@@ -116,6 +166,7 @@ def create_app(model_path: Path, adapter_path: Path, max_context: int = 2048):
     app = FastAPI(title="nano-areal MLX fallback (text + single-image VLM)")
     version = 0
     admin_key = os.environ["NANO_MLX_ADMIN_KEY"]
+    gen_lock = asyncio.Lock()
 
     @app.get("/health")
     async def health():
@@ -142,10 +193,11 @@ def create_app(model_path: Path, adapter_path: Path, max_context: int = 2048):
         }
         if set(weights) != expected:
             raise HTTPException(400, "Adapter keys do not match language-only LoRA")
-        model.load_weights(list(weights.items()), strict=False)
-        mx.eval(model.parameters())
-        mx.clear_cache()
-        version = body["version"]
+        async with gen_lock:
+            model.load_weights(list(weights.items()), strict=False)
+            mx.eval(model.parameters())
+            mx.clear_cache()
+            version = body["version"]
         return {"policy_version": version, "adapter_tensors": len(weights)}
 
     @app.post("/v1/chat/completions")
@@ -161,36 +213,37 @@ def create_app(model_path: Path, adapter_path: Path, max_context: int = 2048):
             raise HTTPException(400, str(error)) from error
         raw_max_tokens = body.get("max_tokens", 32)
         max_tokens = int(32 if raw_max_tokens is None else raw_max_tokens)
-        temperature = (
-            1.0 if body.get("temperature") is None else body.get("temperature", 1.0)
-        )
-        top_p = 1.0 if body.get("top_p") is None else body.get("top_p", 1.0)
-        if temperature != 1.0 or top_p != 1.0:
-            raise HTTPException(
-                400, "RL fallback requires untempered full-distribution sampling"
-            )
+        try:
+            sampling = resolve_sampling_params(body)
+        except (TypeError, ValueError) as error:
+            raise HTTPException(400, str(error)) from error
         if max_tokens < 1 or len(prompt_ids) + max_tokens > max_context:
             raise HTTPException(400, "Request exceeds the fallback context budget")
         gen_kwargs = {
             "input_ids": mx.array([prompt_ids]),
             "max_tokens": max_tokens,
-            "temperature": temperature,
-            "top_p": 1.0,
-            "top_k": 0,
+            "temperature": sampling["temperature"],
+            "top_p": sampling["top_p"],
+            "top_k": sampling["top_k"],
+            "min_p": sampling["min_p"],
             "logits_processors": [lambda tokens, logits: logits.astype(mx.float32)],
         }
+        if sampling["repetition_penalty"] is not None:
+            gen_kwargs["repetition_penalty"] = sampling["repetition_penalty"]
         if pixel_values is not None and image_grid_thw is not None:
             gen_kwargs["pixel_values"] = to_mx_array(pixel_values, mx)
             gen_kwargs["image_grid_thw"] = to_mx_array(image_grid_thw, mx)
             gen_kwargs["mask"] = mx.ones((1, len(prompt_ids)), dtype=mx.int32)
-        result = collect_tokens(
-            stream_generate(
-                model,
-                processor,
-                "",
-                **gen_kwargs,
+        async with gen_lock:
+            reset_multimodal_rope_state(model)
+            result = collect_tokens(
+                stream_generate(
+                    model,
+                    processor,
+                    "",
+                    **gen_kwargs,
+                )
             )
-        )
         if result["prompt_tokens"] != len(prompt_ids):
             raise HTTPException(500, "Prepared prompt token count mismatch")
         content = result["text"]

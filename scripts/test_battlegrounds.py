@@ -4071,16 +4071,18 @@ def test_bg_intro_tutorial_guardrails_scoped_danger_zone_and_stuck_loop(
 
     # 4. Scoped is_danger_zone(x, y, screen=...)
     assert is_danger_zone(0.70, 0.90, screen="BG_INTRO") is False
-    assert is_danger_zone(0.78, 0.82, screen="BG_LOBBY") is False
+    assert is_danger_zone(0.805, 0.795, screen="BG_LOBBY") is False
+    assert is_danger_zone(0.50, 0.77, screen="HERO_SELECT") is False
     assert is_danger_zone(0.20, 0.85, screen="MAIN_MENU") is True
     assert is_danger_zone(0.30, 0.85, screen="COLLECTION_OR_OTHER") is True
     assert is_danger_zone(0.20, 0.85, screen="POPUP") is True
     assert is_danger_zone(0.20, 0.85, screen=None) is True
 
+    assert BG_LOBBY_PLAY_COORDS == (0.805, 0.795)
     bg_play = parse_ui_action(
         "<think>In Battlegrounds lobby; click Play.</think>\n"
         "<screen>BG_LOBBY</screen>\n"
-        "<ui_action>CLICK 0.78 0.82</ui_action>"
+        "<ui_action>CLICK 0.805 0.795</ui_action>"
     )
     g_play = apply_lobby_safety_guardrail(bg_play, phase="lobby")
     assert g_play.kind == "click"
@@ -4340,6 +4342,268 @@ def test_power_log_tailer_active_game_resume_vs_completed_skip(tmp_path: Path):
     )
     assert tailer_no_resume.poll_once() == []
     assert tailer_no_resume.state.phase == "lobby"
+
+
+def test_mlx_grounded_sampling_rope_reset_and_visual_ui_params():
+    from types import SimpleNamespace
+
+    from openai import AsyncOpenAI
+
+    from nano_areal.battlegrounds.duplex import (
+        BG_LOBBY_PLAY_COORDS,
+        DuplexStreamController,
+        apply_lobby_safety_guardrail,
+        parse_ui_action,
+    )
+    from nano_areal.engine.mlx_server import (
+        reset_multimodal_rope_state,
+        resolve_sampling_params,
+    )
+
+    # 1. mlx_server sampling resolver supports grounded & RL sampling params
+    grounded = resolve_sampling_params(
+        {"temperature": 0.15, "top_p": 0.9, "repetition_penalty": 1.05, "top_k": -1}
+    )
+    assert grounded == {
+        "temperature": 0.15,
+        "top_p": 0.9,
+        "top_k": 0,
+        "min_p": 0.0,
+        "repetition_penalty": 1.05,
+    }
+    defaults = resolve_sampling_params({})
+    assert defaults["temperature"] == 1.0 and defaults["top_p"] == 1.0
+    assert resolve_sampling_params({"temperature": 0.0})["temperature"] == 0.0
+
+    for bad_body in (
+        {"temperature": -0.1},
+        {"temperature": 2.5},
+        {"top_p": 0.0},
+        {"top_p": 1.2},
+        {"repetition_penalty": 0.8},
+        {"min_p": 1.0},
+    ):
+        with pytest.raises(ValueError):
+            resolve_sampling_params(bad_body)
+
+    # 2. Stale mRoPE state is cleared cleanly before generation
+    fake_lm = SimpleNamespace(_position_ids=[1, 2, 3], _rope_deltas=[[-200]])
+    fake_model = SimpleNamespace(language_model=fake_lm)
+    reset_multimodal_rope_state(fake_model)
+    assert fake_lm._position_ids is None
+    assert fake_lm._rope_deltas is None
+
+    # 3. step_visual_ui_grounding sends grounded sampling (t=0.15, top_p=0.9)
+    seen_bodies: list[dict[str, Any]] = []
+
+    class _InspectBodyHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_bodies.append(body)
+            content = (
+                "<think>Battlegrounds lobby with 开始 button visible.</think>\n"
+                "<ui_action>CLICK 0.782 0.743</ui_action>"
+            )
+            payload = {
+                "id": f"chatcmpl-g-{uuid.uuid4().hex[:8]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.get("model", "default"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                        "logprobs": {"content": []},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 30,
+                    "completion_tokens": 12,
+                    "total_tokens": 42,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _InspectBodyHandler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+
+    async def _run_visual_step() -> dict[str, Any]:
+        ctrl = DuplexStreamController(DryRunExecutor())
+        client = AsyncOpenAI(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key="test-key",
+            max_retries=0,
+        )
+        try:
+            return await ctrl.step_visual_ui_grounding(client, "default", phase="lobby")
+        finally:
+            await client.close()
+
+    try:
+        res = asyncio.run(_run_visual_step())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
+
+    assert len(seen_bodies) == 1
+    assert seen_bodies[0]["temperature"] == pytest.approx(0.15)
+    assert seen_bodies[0]["top_p"] == pytest.approx(0.9)
+    assert seen_bodies[0]["repetition_penalty"] == pytest.approx(1.05)
+    # Inferred BG_LOBBY snaps cleanly to dead-center 开始 (0.805, 0.795)
+    assert res["ok"] is True
+    assert res["screen"] == "BG_LOBBY"
+    assert (res["parsed"].x1, res["parsed"].y1) == BG_LOBBY_PLAY_COORDS
+
+    # Mis-tagged BG_INTRO mentioning 开始 also redirects to BG_LOBBY (0.805, 0.795)
+    mistagged = parse_ui_action(
+        '<think>Shows a "开始" button.</think>\n'
+        "<screen>BG_INTRO</screen>\n"
+        "<ui_action>CLICK 0.78 0.72</ui_action>"
+    )
+    fixed = apply_lobby_safety_guardrail(mistagged, phase="lobby")
+    assert fixed.screen == "BG_LOBBY"
+    assert (fixed.x1, fixed.y1) == BG_LOBBY_PLAY_COORDS
+
+
+def test_auto_focus_hearthstone_and_hero_select_game_over_transitions(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from nano_areal.battlegrounds.duplex import (
+        GAME_OVER_CONTINUE_COORDS,
+        apply_lobby_safety_guardrail,
+        parse_ui_action,
+    )
+    from nano_areal.battlegrounds.executor import (
+        VMRemoteExecutor,
+        activate_hearthstone_app,
+        is_local_vm_url,
+    )
+    from nano_areal.battlegrounds.power_log import DiscoverOption
+
+    # 1. Local vs remote VM URL detection
+    assert is_local_vm_url("http://127.0.0.1:8765") is True
+    assert is_local_vm_url("http://localhost:8765") is True
+    assert is_local_vm_url("http://192.168.64.5:8765") is False
+    assert VMRemoteExecutor is VMHttpExecutor
+
+    # 2. activate_hearthstone_app runs non-blocking `open -a` when unfocused, skips
+    #    subprocess when Hearthstone is already frontmost
+    spawned_cmds: list[tuple[str, ...]] = []
+    frontmost_state = {"name": "Orca"}
+
+    class _FakeProc:
+        returncode = 0
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _fake_exec(*args: str, **_kwargs: Any) -> _FakeProc:
+        spawned_cmds.append(tuple(args))
+        return _FakeProc()
+
+    monkeypatch.setattr("nano_areal.battlegrounds.executor.sys.platform", "darwin")
+    monkeypatch.setattr(
+        "nano_areal.battlegrounds.executor.get_frontmost_app_name",
+        lambda: frontmost_state["name"],
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+    async def _test_focus() -> None:
+        ok = await activate_hearthstone_app(
+            app_paths=("/nonexistent/Hearthstone.app",), settle_s=0.0
+        )
+        assert ok is True
+        assert spawned_cmds == [("open", "-a", "Hearthstone")]
+
+        # Already frontmost -> no subprocess spawned
+        frontmost_state["name"] = "Hearthstone"
+        ok2 = await activate_hearthstone_app(settle_s=0.0)
+        assert ok2 is True
+        assert len(spawned_cmds) == 1
+
+        # VMHttpExecutor with auto_focus_hearthstone=True focuses before /click
+        frontmost_state["name"] = "Orca"
+
+        def _vm_transport(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"ok": True, "interrupted": False})
+
+        ex = VMHttpExecutor(
+            "http://127.0.0.1:8765",
+            auto_focus_hearthstone=True,
+            focus_throttle_s=3.0,
+        )
+        await ex.aclose()
+        ex._client = httpx.AsyncClient(
+            base_url="http://127.0.0.1:8765",
+            transport=httpx.MockTransport(_vm_transport),
+        )
+        try:
+            res = await ex.click(640.0, 360.0)
+            assert res.ok is True
+            assert len(spawned_cmds) == 2
+        finally:
+            await ex.aclose()
+
+        # Remote VM URL defaults to auto_focus_hearthstone=False
+        remote_ex = VMHttpExecutor("http://192.168.64.5:8765")
+        assert remote_ex.auto_focus_hearthstone is False
+        await remote_ex.aclose()
+
+    asyncio.run(_test_focus())
+
+    # 3. HERO_SELECT DISCOVER emits 2 clicks: hero portrait + Confirm (确认)
+    hero_state = BattlegroundsState(
+        turn=0,
+        phase="hero_select",
+        discover_options=[
+            DiscoverOption(101, "TB_BaconShop_HERO_22", "The Lich King", 0, "HERO"),
+            DiscoverOption(102, "TB_BaconShop_HERO_16", "A. F. Kay", 1, "HERO"),
+        ],
+    )
+    hero_actions = generate_legal_actions(hero_state)
+    geom = BoardGeometry()
+    cmds = action_to_commands(hero_actions[0], hero_state, geom)
+    assert len(cmds) == 2
+    assert cmds[0].kind == "click"
+    assert cmds[1].kind == "click"
+    assert cmds[1].x1 == pytest.approx(640.0)
+    assert cmds[1].y1 == pytest.approx(554.0)
+    assert "Confirm" in cmds[1].description
+
+    # 4. GAME_OVER banner & post-game POPUP click -> Click to Continue (0.50, 0.55)
+    go_raw = parse_ui_action(
+        "<think>Post-game placement banner showing 点击继续.</think>\n"
+        "<screen>GAME_OVER</screen>\n"
+        "<ui_action>CLICK 0.50 0.88</ui_action>"
+    )
+    go_guarded = apply_lobby_safety_guardrail(go_raw, phase="game_over")
+    assert go_guarded.kind == "click"
+    assert (go_guarded.x1, go_guarded.y1) == GAME_OVER_CONTINUE_COORDS
+    assert go_guarded.guardrail_applied is True
+
+    popup_post = parse_ui_action(
+        "<think>Click to continue banner at bottom.</think>\n"
+        "<screen>POPUP</screen>\n"
+        "<ui_action>CLICK 0.50 0.86</ui_action>"
+    )
+    popup_guarded = apply_lobby_safety_guardrail(popup_post, phase="game_over")
+    assert popup_guarded.kind == "click"
+    assert (popup_guarded.x1, popup_guarded.y1) == GAME_OVER_CONTINUE_COORDS
+    assert popup_guarded.guardrail_applied is True
+
 
 
 

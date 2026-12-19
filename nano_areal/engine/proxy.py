@@ -393,6 +393,14 @@ class OpenAIProxyServer:
             1024 if body.get("max_tokens") is None else body.get("max_tokens", 1024)
         )
         top_p = 1.0 if body.get("top_p") is None else body.get("top_p", 1.0)
+        extra_body: dict[str, Any] = {
+            "return_token_ids": True,
+            "top_k": -1 if body.get("top_k") is None else body["top_k"],
+        }
+        if body.get("min_p") is not None:
+            extra_body["min_p"] = body["min_p"]
+        if body.get("repetition_penalty") is not None:
+            extra_body["repetition_penalty"] = body["repetition_penalty"]
         vllm_kwargs = {
             "model": self.model_name,
             "messages": messages,
@@ -401,7 +409,7 @@ class OpenAIProxyServer:
             "top_p": top_p,
             "logprobs": True,
             "top_logprobs": 1,
-            "extra_body": {"return_token_ids": True, "top_k": -1},
+            "extra_body": extra_body,
         }
         if body.get("tools"):
             vllm_kwargs["tools"] = body["tools"]

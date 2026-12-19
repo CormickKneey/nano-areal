@@ -368,6 +368,9 @@ class BattlegroundsAgent(AgentBase):
         max_idle_interval_s: float = 4.0,
         visual_ui_grounding: bool = True,
         duplex_controller: DuplexStreamController | None = None,
+        temperature: float = 0.7,
+        top_p: float = 0.85,
+        repetition_penalty: float = 1.05,
     ):
         self.executor = executor or DryRunExecutor()
         self.tailer = tailer
@@ -399,6 +402,9 @@ class BattlegroundsAgent(AgentBase):
         self.visual_ui_grounding = bool(visual_ui_grounding)
         self.duplex_controller = duplex_controller
         self._active_controller: DuplexStreamController | None = duplex_controller
+        self.temperature = float(temperature)
+        self.top_p = float(top_p)
+        self.repetition_penalty = float(repetition_penalty)
         self._last_think: str = ""
         self.last_match_summary: MatchSummary | None = None
 
@@ -516,8 +522,9 @@ class BattlegroundsAgent(AgentBase):
             model=self.model_name,
             messages=messages,  # type: ignore[arg-type]
             max_tokens=self.max_output_tokens,
-            temperature=1.0,
-            top_p=1.0,
+            temperature=self.temperature,
+            top_p=self.top_p,
+            extra_body={"repetition_penalty": self.repetition_penalty},
         )
         latency_ms = (time.monotonic() - t0) * 1000.0
 
@@ -1057,17 +1064,26 @@ class BattlegroundsAgent(AgentBase):
                     if latest is None:
                         latest = await controller.ensure_latest_frame()
                     if latest is not None and latest.seq > last_ui_frame_seq:
-                        ui_hint = (
-                            "Navigate Hearthstone menus (Battlegrounds / 酒馆战棋, "
-                            "Bartender Bob intro / 出发！, Play / 开始, or dismiss "
-                            "tutorial 好！/post-game/popup dialogs) to enter and start "
-                            "a Battlegrounds match."
-                            if state.phase in ("lobby", "game_over")
-                            else (
-                                "Select a Battlegrounds hero or dismiss "
-                                "tutorial (好！)/popup dialogs."
+                        if state.phase == "game_over":
+                            ui_hint = (
+                                "A Battlegrounds match just ended. Dismiss any "
+                                "post-game victory/defeat/rating banner (GAME_OVER / "
+                                "点击继续), then click Play (开始) in BG_LOBBY to "
+                                "queue the next match."
                             )
-                        )
+                        elif state.phase == "lobby":
+                            ui_hint = (
+                                "Navigate Hearthstone menus (MAIN_MENU 酒馆战棋, "
+                                "BG_INTRO 出发！, BG_LOBBY 开始/Play, or dismiss "
+                                "TUTORIAL_POPUP 好！/GAME_OVER banners) to enter "
+                                "and start a Battlegrounds match."
+                            )
+                        else:
+                            ui_hint = (
+                                "Select a Battlegrounds hero portrait and click "
+                                "Confirm (确认), or dismiss tutorial (好！)/popup "
+                                "dialogs."
+                            )
                         try:
                             ui_res = await controller.step_visual_ui_grounding(
                                 client,

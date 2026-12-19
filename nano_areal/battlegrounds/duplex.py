@@ -50,6 +50,7 @@ VALID_UI_SCREENS: tuple[str, ...] = (
     "BG_LOBBY",
     "HERO_SELECT",
     "TUTORIAL_POPUP",
+    "GAME_OVER",
     "POPUP",
     "COLLECTION_OR_OTHER",
     "IN_MATCH",
@@ -64,6 +65,11 @@ _SCREEN_ALIASES: dict[str, str] = {
     "TUTORIAL": "TUTORIAL_POPUP",
     "TUTORIAL_DIALOG": "TUTORIAL_POPUP",
     "TUTORIAL_MODAL": "TUTORIAL_POPUP",
+    "POST_GAME": "GAME_OVER",
+    "MATCH_END": "GAME_OVER",
+    "VICTORY": "GAME_OVER",
+    "DEFEAT": "GAME_OVER",
+    "RESULT": "GAME_OVER",
     "COLLECTION": "COLLECTION_OR_OTHER",
     "TAVERN_BRAWL": "COLLECTION_OR_OTHER",
     "DECK_EDITOR": "COLLECTION_OR_OTHER",
@@ -76,7 +82,9 @@ _SCREEN_ALIASES: dict[str, str] = {
 
 BATTLEGROUNDS_MENU_COORDS: tuple[float, float] = (0.50, 0.375)
 BG_INTRO_GO_COORDS: tuple[float, float] = (0.70, 0.90)
-BG_LOBBY_PLAY_COORDS: tuple[float, float] = (0.78, 0.82)
+BG_LOBBY_PLAY_COORDS: tuple[float, float] = (0.805, 0.795)
+HERO_CONFIRM_COORDS: tuple[float, float] = (0.50, 0.77)
+GAME_OVER_CONTINUE_COORDS: tuple[float, float] = (0.50, 0.55)
 TUTORIAL_OK_COORDS: tuple[float, float] = (0.50, 0.72)
 SAFE_BACK_COORDS: tuple[float, float] = (0.91, 0.92)
 DANGER_ZONE_MIN_Y: float = 0.78
@@ -87,28 +95,31 @@ VISUAL_UI_SYSTEM_PROMPT = (
     "choose one normalized UI action to enter or progress a Battlegrounds (酒馆战棋) "
     "match. Coordinates are normalized floats in [0.0, 1.0] relative to the viewport.\n"
     "Screen categories (choose the single best match):\n"
+    "- BG_LOBBY: Battlegrounds lobby showing a rating box (等级 / Rating), "
+    "season rewards (赛季奖励), and a large round blue 开始 / Play button on the "
+    "lower-right. IMPORTANT: Whenever the button says 开始 or Play (or 等级 / "
+    "赛季奖励 is visible), ALWAYS output BG_LOBBY, NEVER BG_INTRO.\n"
+    "- BG_INTRO: First-time Bartender Bob (鲍勃) welcome splash with a button "
+    "labeled 出发！ / Let's Go! (no 等级 rating box, no 赛季奖励, no 开始 button).\n"
     "- MAIN_MENU: Hearthstone wooden box main menu with vertical mode buttons "
     "(炉石传说 / 酒馆战棋 / 竞技场 / 其他模式).\n"
-    "- BG_INTRO: Bartender Bob (鲍勃) Battlegrounds intro splash screen "
-    "(组建你的战队 / Welcome to Battlegrounds) with a glowing blue "
-    "出发！ / Let's Go! button at the bottom-right.\n"
-    "- BG_LOBBY: Battlegrounds matchmaking lobby showing rating, hero skins, "
-    "and the large round 开始 / Play button at the lower-right.\n"
     "- HERO_SELECT: Battlegrounds hero selection showing 2-4 hero portraits "
     "and a Confirm (确认) button.\n"
+    "- GAME_OVER: Post-match victory/defeat placement banner or rating-change screen "
+    "(点击继续 / Click to Continue).\n"
     "- TUTORIAL_POPUP: Modal Battlegrounds tutorial dialog box with a centered "
     "好！ / OK / 继续 button.\n"
-    "- POPUP: Other modal dialog, reconnect banner, reward claim, "
-    "or post-game screen.\n"
+    "- POPUP: Other modal dialog, reconnect banner, or reward claim overlay.\n"
     "- COLLECTION_OR_OTHER: Wrong menu such as Collection (我的收藏), "
     "Tavern Brawl (乱斗模式), Deck Editor (套牌), Shop (商店), Journal (日志), "
     "or Open Packs (开包).\n"
     "- IN_MATCH: Active Battlegrounds board, tavern shop, or combat.\n"
     "On MAIN_MENU or COLLECTION_OR_OTHER, never click bottom-bar icons "
     "(Shop/Journal/Packs/Collection) or Delete/Craft buttons.\n"
+    "Always wrap your 1-2 sentence reasoning in <think>...</think>.\n"
     "Respond strictly in this format:\n"
     "<think>concise visual reasoning (1-2 sentences)</think>\n"
-    "<screen>MAIN_MENU|BG_INTRO|BG_LOBBY|HERO_SELECT|TUTORIAL_POPUP|"
+    "<screen>BG_LOBBY|BG_INTRO|MAIN_MENU|HERO_SELECT|GAME_OVER|TUTORIAL_POPUP|"
     "POPUP|COLLECTION_OR_OTHER|IN_MATCH</screen>\n"
     "<ui_action>CLICK x y</ui_action>\n"
     "or <ui_action>DRAG x1 y1 x2 y2</ui_action>\n"
@@ -571,14 +582,17 @@ def is_danger_zone(
     """Return True if `(x, y)` hits a blocked bottom-strip danger zone for `screen`.
 
     Explicitly allows bottom-right action buttons on `BG_INTRO` (`出发！` at
-    `(0.70, 0.90)`) and `BG_LOBBY` (`开始/Play` at `(0.78, 0.82)`), while blocking
-    `y >= 0.78` on `MAIN_MENU`, `COLLECTION_OR_OTHER`, `POPUP`, `HERO_SELECT`, and
-    unclassified (`None`) screens.
+    `(0.70, 0.90)`) and `BG_LOBBY` (`开始/Play` at `(0.805, 0.795)`), as well as
+    the centered `确认` button on `HERO_SELECT` (`0.35 <= x <= 0.65, y <= 0.84`),
+    while blocking `y >= 0.78` on `MAIN_MENU`, `COLLECTION_OR_OTHER`, `POPUP`,
+    and unclassified (`None`) screens.
     """
     if not (math.isfinite(x) and math.isfinite(y)):
         return False
     norm_screen = screen.strip().upper() if isinstance(screen, str) else None
     if norm_screen in ("BG_INTRO", "BG_LOBBY"):
+        return False
+    if norm_screen == "HERO_SELECT" and 0.35 <= x <= 0.65 and y <= 0.84:
         return False
     return y >= DANGER_ZONE_MIN_Y
 
@@ -588,7 +602,7 @@ def apply_lobby_safety_guardrail(
     *,
     phase: str,
 ) -> ParsedUIAction:
-    """Enforce deterministic lobby/intro/tutorial navigation and danger-zone guards."""
+    """Enforce deterministic lobby/intro/tutorial/game_over navigation guardrails."""
     if not action.valid or action.kind is None:
         return action
 
@@ -620,6 +634,28 @@ def apply_lobby_safety_guardrail(
     if phase not in ("lobby", "game_over"):
         return action
 
+    if action.screen == "GAME_OVER":
+        tx, ty = GAME_OVER_CONTINUE_COORDS
+        note = (
+            f"[Guardrail] GAME_OVER -> Click to Continue (点击继续) "
+            f"target ({tx:.2f}, {ty:.2f})."
+        )
+        think_text = f"{base_think} | {note}" if base_think else note
+        return ParsedUIAction(
+            kind="click",
+            x1=tx,
+            y1=ty,
+            x2=tx,
+            y2=ty,
+            think_text=think_text,
+            valid=True,
+            raw_action=f"CLICK {tx:.2f} {ty:.2f}",
+            error=None,
+            screen="GAME_OVER",
+            guardrail_applied=True,
+            label_override="DISMISS GAME_OVER -> Click to Continue (点击继续)",
+        )
+
     if action.screen == "MAIN_MENU":
         tx, ty = BATTLEGROUNDS_MENU_COORDS
         note = (
@@ -643,6 +679,28 @@ def apply_lobby_safety_guardrail(
         )
 
     if action.screen == "BG_INTRO":
+        # Guard against VLM reading the 开始 button on BG_LOBBY but tagging BG_INTRO
+        if "开始" in base_think and "出发" not in base_think:
+            tx, ty = BG_LOBBY_PLAY_COORDS
+            note = (
+                f"[Guardrail] BG_INTRO mentioned 开始 -> Play (开始) "
+                f"target ({tx:.3f}, {ty:.3f})."
+            )
+            think_text = f"{base_think} | {note}" if base_think else note
+            return ParsedUIAction(
+                kind="click",
+                x1=tx,
+                y1=ty,
+                x2=tx,
+                y2=ty,
+                think_text=think_text,
+                valid=True,
+                raw_action=f"CLICK {tx:.3f} {ty:.3f}",
+                error=None,
+                screen="BG_LOBBY",
+                guardrail_applied=True,
+                label_override="NAV BG_LOBBY -> Play (开始)",
+            )
         tx, ty = BG_INTRO_GO_COORDS
         note = (
             f"[Guardrail] BG_INTRO -> deterministic Let's Go (出发！) "
@@ -686,6 +744,42 @@ def apply_lobby_safety_guardrail(
             label_override="SAFE ESCAPE -> Back from Collection/Other",
         )
 
+    # If the VLM omitted <screen> but clearly identified BG_LOBBY / 开始 on the
+    # lower-right, snap cleanly to dead-center of the 开始 button (0.805, 0.795).
+    low_think = base_think.lower()
+    if (
+        action.screen is None
+        and action.kind == "click"
+        and action.x1 is not None
+        and action.y1 is not None
+        and action.x1 >= 0.65
+        and action.y1 >= 0.70
+        and (
+            "battlegrounds lobby" in low_think
+            or ("开始" in base_think and "出发" not in base_think)
+        )
+    ):
+        tx, ty = BG_LOBBY_PLAY_COORDS
+        note = (
+            f"[Guardrail] Inferred BG_LOBBY Play (开始) -> "
+            f"dead-center ({tx:.3f}, {ty:.3f})."
+        )
+        think_text = f"{base_think} | {note}" if base_think else note
+        return ParsedUIAction(
+            kind="click",
+            x1=tx,
+            y1=ty,
+            x2=tx,
+            y2=ty,
+            think_text=think_text,
+            valid=True,
+            raw_action=f"CLICK {tx:.3f} {ty:.3f}",
+            error=None,
+            screen="BG_LOBBY",
+            guardrail_applied=True,
+            label_override="NAV BG_LOBBY -> Play (开始)",
+        )
+
     blocked_coords: tuple[float, float] | None = None
     if (
         action.kind == "click"
@@ -707,6 +801,27 @@ def apply_lobby_safety_guardrail(
             blocked_coords = (action.x2, action.y2)
 
     if blocked_coords is not None:
+        if phase == "game_over" and action.screen == "POPUP":
+            tx, ty = GAME_OVER_CONTINUE_COORDS
+            note = (
+                f"[Guardrail] Post-game POPUP bottom click redirected to safe "
+                f"Click to Continue ({tx:.2f}, {ty:.2f})."
+            )
+            think_text = f"{base_think} | {note}" if base_think else note
+            return ParsedUIAction(
+                kind="click",
+                x1=tx,
+                y1=ty,
+                x2=tx,
+                y2=ty,
+                think_text=think_text,
+                valid=True,
+                raw_action=f"CLICK {tx:.2f} {ty:.2f}",
+                error=None,
+                screen="GAME_OVER",
+                guardrail_applied=True,
+                label_override="DISMISS GAME_OVER -> Click to Continue (点击继续)",
+            )
         bx, by = blocked_coords
         screen_name = action.screen or "UNKNOWN"
         note = (
@@ -781,8 +896,8 @@ def build_visual_ui_prompt(
     hint = f" Context: {context_hint.strip()}" if context_hint.strip() else ""
     user_text = (
         f"Current UI phase: {phase}.{hint}\n"
-        "Output <think>, <screen> (MAIN_MENU|BG_INTRO|BG_LOBBY|HERO_SELECT|"
-        "TUTORIAL_POPUP|POPUP|COLLECTION_OR_OTHER|IN_MATCH), "
+        "Output <think>, <screen> (BG_LOBBY|BG_INTRO|MAIN_MENU|HERO_SELECT|"
+        "GAME_OVER|TUTORIAL_POPUP|POPUP|COLLECTION_OR_OTHER|IN_MATCH), "
         "and <ui_action> (CLICK x y / DRAG / WAIT)."
     )
     return [
@@ -1268,6 +1383,38 @@ class DuplexStreamController:
                 ),
                 (None, "STUCK RECOVERY -> WAIT", screen),
             ]
+        elif screen in ("GAME_OVER", "POPUP"):
+            candidates = [
+                (
+                    GAME_OVER_CONTINUE_COORDS,
+                    "STUCK RECOVERY -> Click to Continue (点击继续)",
+                    "GAME_OVER",
+                ),
+                (
+                    BG_LOBBY_PLAY_COORDS,
+                    "STUCK RECOVERY -> BG_LOBBY Play (开始)",
+                    "BG_LOBBY",
+                ),
+                (
+                    TUTORIAL_OK_COORDS,
+                    "STUCK RECOVERY -> Dismiss Popup (好！)",
+                    "TUTORIAL_POPUP",
+                ),
+            ]
+        elif screen == "HERO_SELECT":
+            candidates = [
+                (
+                    HERO_CONFIRM_COORDS,
+                    "STUCK RECOVERY -> Confirm Hero (确认)",
+                    "HERO_SELECT",
+                ),
+                (
+                    TUTORIAL_OK_COORDS,
+                    "STUCK RECOVERY -> Dismiss Popup (好！)",
+                    "TUTORIAL_POPUP",
+                ),
+                (None, "STUCK RECOVERY -> WAIT", screen),
+            ]
         else:
             candidates = [
                 (
@@ -1365,6 +1512,9 @@ class DuplexStreamController:
         phase: str = "lobby",
         context_hint: str = "",
         allow_screens: tuple[str, ...] | None = None,
+        temperature: float = 0.15,
+        top_p: float = 0.9,
+        repetition_penalty: float = 1.05,
     ) -> dict[str, Any]:
         """Run one Visual UI Grounding step using the latest 640x360 keyframe."""
         buffered = await self.ensure_latest_frame()
@@ -1381,8 +1531,9 @@ class DuplexStreamController:
                 model=model_name,
                 messages=messages,
                 max_tokens=max_tokens,
-                temperature=1.0,
-                top_p=1.0,
+                temperature=temperature,
+                top_p=top_p,
+                extra_body={"repetition_penalty": repetition_penalty},
             )
         except Exception as exc:
             latency_ms = (time.monotonic() - t0) * 1000.0

@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 
@@ -315,6 +316,10 @@ class BoardGeometry:
         """Neutral board center target for untargeted spells."""
         return self._pt(640.0, 360.0)
 
+    def hero_confirm_button(self) -> Point:
+        """Centered Confirm (确认) button below hero portraits on HERO_SELECT."""
+        return self._pt(640.0, 554.0)
+
     def to_dict(self) -> dict[str, float]:
         return {
             "width": self.width,
@@ -322,6 +327,86 @@ class BoardGeometry:
             "offset_x": self.offset_x,
             "offset_y": self.offset_y,
         }
+
+
+DEFAULT_HEARTHSTONE_APP_PATHS: tuple[str, ...] = (
+    "/Volumes/workspace/Hearthstone/Hearthstone.app",
+    "/Applications/Hearthstone/Hearthstone.app",
+    "/Applications/Hearthstone.app",
+)
+
+
+def is_local_vm_url(url: str) -> bool:
+    """Return True if `url` targets the local host (`127.0.0.1`, `localhost`, `::1`)."""
+    try:
+        host = (urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+
+
+def get_frontmost_app_name() -> str | None:
+    """Return the active macOS frontmost application name without TCC prompts."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        from AppKit import NSWorkspace  # type: ignore
+
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if app is None:
+            return None
+        name = app.localizedName()
+        return str(name) if name else None
+    except Exception:
+        return None
+
+
+def _is_hearthstone_app_name(name: str | None) -> bool:
+    if not name:
+        return False
+    low = name.lower()
+    return "hearthstone" in low or "炉石" in name
+
+
+async def activate_hearthstone_app(
+    *,
+    app_paths: tuple[str, ...] = DEFAULT_HEARTHSTONE_APP_PATHS,
+    settle_s: float = 0.15,
+) -> bool:
+    """Bring Hearthstone to the foreground on macOS without Accessibility TCC.
+
+    Uses non-blocking `open -a` on `/Volumes/workspace/Hearthstone/Hearthstone.app`
+    (or existing standard paths) with fallback to `open -a Hearthstone`.
+    """
+    if sys.platform != "darwin":
+        return False
+    if _is_hearthstone_app_name(get_frontmost_app_name()):
+        return True
+
+    candidates: list[str] = []
+    for candidate in app_paths:
+        if Path(candidate).exists():
+            candidates.append(candidate)
+            break
+    candidates.append("Hearthstone")
+
+    for target in candidates:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "open",
+                "-a",
+                target,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
+            if proc.returncode == 0:
+                if settle_s > 0:
+                    await asyncio.sleep(settle_s)
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def _find_best_hearthstone_window(
@@ -551,7 +636,18 @@ def action_to_commands(
         idx = int(p.get("choice_index", 0))
         count = int(p.get("choice_count", max(1, len(state.discover_options))))
         pt = geom.discover_slot(idx, count)
-        return [ExecutorCommand("click", pt.x, pt.y, description=action.label)]
+        cmds = [ExecutorCommand("click", pt.x, pt.y, description=action.label)]
+        if state.phase == "hero_select":
+            confirm = geom.hero_confirm_button()
+            cmds.append(
+                ExecutorCommand(
+                    "click",
+                    confirm.x,
+                    confirm.y,
+                    description="Confirm hero (确认)",
+                )
+            )
+        return cmds
 
     if action.action_type == "BUY":
         idx = int(p.get("shop_index", 0))
@@ -726,17 +822,48 @@ class VMHttpExecutor(BaseExecutor):
         *,
         geometry: BoardGeometry | None = None,
         timeout_s: float = 10.0,
+        auto_focus_hearthstone: bool | None = None,
+        focus_throttle_s: float = 3.0,
     ):
         super().__init__(geometry=geometry)
         self.base_url = base_url.rstrip("/")
         self.token = (
             token if token is not None else os.environ.get("BG_VM_EXECUTOR_TOKEN", "")
         )
+        self.auto_focus_hearthstone = (
+            (
+                is_local_vm_url(self.base_url)
+                and not os.environ.get("PYTEST_CURRENT_TEST")
+            )
+            if auto_focus_hearthstone is None
+            else bool(auto_focus_hearthstone)
+        )
+        self.focus_throttle_s = max(0.0, float(focus_throttle_s))
+        self._last_focus_ts: float = 0.0
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=timeout_s,
             trust_env=False,
         )
+
+    async def _ensure_hearthstone_focused(self) -> None:
+        if not self.auto_focus_hearthstone or sys.platform != "darwin":
+            return
+        now = time.monotonic()
+        frontmost = get_frontmost_app_name()
+        if _is_hearthstone_app_name(frontmost):
+            self._last_focus_ts = now
+            return
+        unfocused_min_gap = min(0.5, self.focus_throttle_s)
+        elapsed = now - self._last_focus_ts
+        need_focus = (
+            self._last_focus_ts == 0.0
+            or (frontmost is not None and elapsed >= unfocused_min_gap)
+            or elapsed >= self.focus_throttle_s
+        )
+        if need_focus:
+            await activate_hearthstone_app()
+            self._last_focus_ts = time.monotonic()
 
     def _headers(self) -> dict[str, str]:
         if not self.token:
@@ -746,6 +873,7 @@ class VMHttpExecutor(BaseExecutor):
     async def click(self, x: float, y: float) -> ExecutionResult:
         t0 = time.monotonic()
         try:
+            await self._ensure_hearthstone_focused()
             resp = await self._client.post(
                 "/click",
                 json={"x": x, "y": y},
@@ -781,6 +909,7 @@ class VMHttpExecutor(BaseExecutor):
     ) -> ExecutionResult:
         t0 = time.monotonic()
         try:
+            await self._ensure_hearthstone_focused()
             resp = await self._client.post(
                 "/drag",
                 json={
@@ -871,6 +1000,9 @@ class VMHttpExecutor(BaseExecutor):
         await self._client.aclose()
 
 
+VMRemoteExecutor = VMHttpExecutor
+
+
 class LocalMacExecutor(BaseExecutor):
     """Local macOS executor using Quartz CGEvent with Bezier motion & idle guard."""
 
@@ -881,6 +1013,8 @@ class LocalMacExecutor(BaseExecutor):
         *,
         geometry: BoardGeometry | None = None,
         auto_detect_window: bool | None = None,
+        auto_focus_hearthstone: bool | None = None,
+        focus_throttle_s: float = 3.0,
         min_jitter_ms: int = 80,
         max_jitter_ms: int = 220,
         idle_guard_seconds: float = 0.0,
@@ -892,6 +1026,13 @@ class LocalMacExecutor(BaseExecutor):
             if auto_detect_window is None
             else bool(auto_detect_window)
         )
+        self.auto_focus_hearthstone = (
+            (not os.environ.get("PYTEST_CURRENT_TEST"))
+            if auto_focus_hearthstone is None
+            else bool(auto_focus_hearthstone)
+        )
+        self.focus_throttle_s = max(0.0, float(focus_throttle_s))
+        self._last_focus_ts: float = 0.0
         self.min_jitter_ms = min_jitter_ms
         self.max_jitter_ms = max_jitter_ms
         self.idle_guard_seconds = idle_guard_seconds
@@ -899,6 +1040,25 @@ class LocalMacExecutor(BaseExecutor):
         self._last_pos = Point(640.0, 360.0)
         self._cancel_event = asyncio.Event()
         self._action_active = False
+
+    async def _ensure_hearthstone_focused(self) -> None:
+        if not self.auto_focus_hearthstone or sys.platform != "darwin":
+            return
+        now = time.monotonic()
+        frontmost = get_frontmost_app_name()
+        if _is_hearthstone_app_name(frontmost):
+            self._last_focus_ts = now
+            return
+        unfocused_min_gap = min(0.5, self.focus_throttle_s)
+        elapsed = now - self._last_focus_ts
+        need_focus = (
+            self._last_focus_ts == 0.0
+            or (frontmost is not None and elapsed >= unfocused_min_gap)
+            or elapsed >= self.focus_throttle_s
+        )
+        if need_focus:
+            await activate_hearthstone_app()
+            self._last_focus_ts = time.monotonic()
 
     def refresh_window_geometry(self, quartz: Any = None) -> BoardGeometry | None:
         """Refresh `self.geometry` from live Hearthstone window bounds if detected."""
@@ -972,6 +1132,7 @@ class LocalMacExecutor(BaseExecutor):
         self._action_active = True
         cmd = ExecutorCommand("click", x, y)
         try:
+            await self._ensure_hearthstone_focused()
             quartz = self._import_quartz()
             await self._wait_for_idle_guard(quartz)
             target = Point(x, y)
@@ -1051,6 +1212,7 @@ class LocalMacExecutor(BaseExecutor):
         mouse_down = False
         current_pt = self._last_pos
         try:
+            await self._ensure_hearthstone_focused()
             quartz = self._import_quartz()
             await self._wait_for_idle_guard(quartz)
             start = Point(x1, y1)
@@ -1432,13 +1594,21 @@ def create_executor(
     vm_token: str | None = None,
     geometry: BoardGeometry | None = None,
     idle_guard_seconds: float = 0.0,
+    auto_focus_hearthstone: bool | None = None,
 ) -> BaseExecutor:
     """Factory creating the requested Battlegrounds executor."""
     if mode == "vm":
-        return VMHttpExecutor(base_url=vm_url, token=vm_token, geometry=geometry)
+        return VMHttpExecutor(
+            base_url=vm_url,
+            token=vm_token,
+            geometry=geometry,
+            auto_focus_hearthstone=auto_focus_hearthstone,
+        )
     if mode == "local":
         return LocalMacExecutor(
-            geometry=geometry, idle_guard_seconds=idle_guard_seconds
+            geometry=geometry,
+            idle_guard_seconds=idle_guard_seconds,
+            auto_focus_hearthstone=auto_focus_hearthstone,
         )
     if mode == "dry-run":
         return DryRunExecutor(geometry=geometry)
