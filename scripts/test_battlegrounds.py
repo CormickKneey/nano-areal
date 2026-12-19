@@ -2038,19 +2038,30 @@ def test_bg_executor_app_bundle_and_daemon_frame_interrupt(tmp_path: Path):
     import io
     import plistlib
     import shutil
+    import subprocess
+    import sys
 
     from PIL import Image
 
-    from scripts.build_bg_executor_app import DEFAULT_BUNDLE_ID, build_bg_executor_app
+    from scripts.bg_vm_executor import VMExecutorHTTPServer
+    from scripts.build_bg_executor_app import (
+        DEFAULT_BUNDLE_ID,
+        _render_objc_cocoa_host,
+        build_bg_executor_app,
+    )
 
     # 1. Build standalone BGExecutor.app bundle in tmp_path
+
     app_out = tmp_path / "BGExecutor.app"
+    log_path = tmp_path / "bg-executor.log"
     built = build_bg_executor_app(
         app_out,
         python_path=Path("/Volumes/workspace/github/nano-areal/.venv/bin/python"),
-        codesign=False,
+        log_path=str(log_path),
+        codesign=True,
     )
     assert built["ok"] is True
+    assert built["log_path"] == str(log_path)
     plist_path = app_out / "Contents" / "Info.plist"
     exe_path = app_out / "Contents" / "MacOS" / "BGExecutor"
     assert plist_path.is_file()
@@ -2058,6 +2069,47 @@ def test_bg_executor_app_bundle_and_daemon_frame_interrupt(tmp_path: Path):
     assert os.access(exe_path, os.X_OK)
     if shutil.which("clang"):
         assert built["is_macho"] is True
+        if sys.platform == "darwin":
+            assert built["cocoa_host"] is True
+            if shutil.which("otool"):
+                otool_proc = subprocess.run(
+                    ["otool", "-L", str(exe_path)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                assert "Cocoa.framework" in otool_proc.stdout
+                assert "ApplicationServices.framework" in otool_proc.stdout
+                assert "CoreGraphics.framework" in otool_proc.stdout
+            if shutil.which("codesign"):
+                assert built["signed"] is True
+                verify_proc = subprocess.run(
+                    ["codesign", "--verify", "--deep", "--strict", str(app_out)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert verify_proc.returncode == 0, verify_proc.stderr
+
+    # Verify Objective-C Cocoa menu-bar host template uses NSTask + native TCC prompts
+    objc_src = _render_objc_cocoa_host(
+        python_path="/usr/bin/python3",
+        script_path="/tmp/bg_vm_executor.py",
+        repo_root="/tmp/repo",
+        default_host="127.0.0.1",
+        default_port=8765,
+        log_path=str(log_path),
+    )
+    assert "NSStatusBar" in objc_src
+    assert "NSTask" in objc_src
+    assert "AXIsProcessTrustedWithOptions" in objc_src
+    assert "kAXTrustedCheckOptionPrompt" in objc_src
+    assert "CGRequestScreenCaptureAccess" in objc_src
+    assert "applicationShouldHandleReopen:" in objc_src
+    assert "applicationWillTerminate:" in objc_src
+    assert "Restart Executor" in objc_src
+    assert "Quit BGExecutor" in objc_src
+    assert "execv(" not in objc_src
 
     plist = plistlib.loads(plist_path.read_bytes())
     assert plist["CFBundleIdentifier"] == DEFAULT_BUNDLE_ID
@@ -2069,9 +2121,21 @@ def test_bg_executor_app_bundle_and_daemon_frame_interrupt(tmp_path: Path):
     shell_app = tmp_path / "BGExecutorShell.app"
     built_shell = build_bg_executor_app(shell_app, use_shell_stub=True, codesign=False)
     assert built_shell["is_macho"] is False
+    assert built_shell["cocoa_host"] is False
     assert (shell_app / "Contents" / "MacOS" / "BGExecutor").read_text(
         encoding="utf-8"
     ).startswith("#!/bin/sh")
+
+    # Verify bg_vm_executor.py enables SO_REUSEADDR for clean restarts
+    assert VMExecutorHTTPServer.allow_reuse_address is True
+    rebind_srv1 = create_vm_server("127.0.0.1", 0, mock=True)
+    rebind_port = rebind_srv1.server_address[1]
+    rebind_srv1.server_close()
+    rebind_srv2 = create_vm_server("127.0.0.1", rebind_port, mock=True)
+    try:
+        assert rebind_srv2.server_address[1] == rebind_port
+    finally:
+        rebind_srv2.server_close()
 
     # 2. Test bg_vm_executor.py /health, /frame, /drag & /interrupt over loopback
     token = "skydive-secret"
@@ -2144,6 +2208,27 @@ def test_bg_executor_app_bundle_and_daemon_frame_interrupt(tmp_path: Path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_bg_executor_app_non_macos_c_stub_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import shutil
+
+    from scripts.build_bg_executor_app import build_bg_executor_app
+
+    # Simulate non-darwin environment: skips Cocoa ObjC compile and falls back
+    monkeypatch.setattr("scripts.build_bg_executor_app.sys.platform", "linux")
+    fallback_app = tmp_path / "BGExecutorFallback.app"
+    built = build_bg_executor_app(fallback_app, codesign=False)
+    assert built["ok"] is True
+    assert built["cocoa_host"] is False
+    assert built["signed"] is False
+    exe_path = fallback_app / "Contents" / "MacOS" / "BGExecutor"
+    assert exe_path.is_file()
+    assert os.access(exe_path, os.X_OK)
+    if shutil.which("clang"):
+        assert built["is_macho"] is True
 
 
 def test_multimodal_messages_duplex_hud_and_drgrpo_runner(tmp_path: Path):
