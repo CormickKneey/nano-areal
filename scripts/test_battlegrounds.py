@@ -6927,3 +6927,93 @@ def test_bg_vm_powerlog_mirror_clean_find_probe_without_powerlog(
         if "No Power.log found yet" in rec.message
     ]
     assert len(waiting_msgs) == 1
+
+
+def test_game_over_popup_stuck_loop_rotates_all_five_safe_targets_including_main_menu():
+    from nano_areal.battlegrounds.duplex import (
+        BATTLEGROUNDS_MENU_COORDS,
+        BG_LOBBY_PLAY_COORDS,
+        POPUP_DISMISS_COORDS,
+        SAFE_BACK_COORDS,
+        TUTORIAL_OK_COORDS,
+        DuplexStreamController,
+        apply_lobby_safety_guardrail,
+        parse_ui_action,
+    )
+
+    # 1. Deterministic MAIN_MENU classification still targets (0.50, 0.375)
+    main_menu_action = apply_lobby_safety_guardrail(
+        parse_ui_action(
+            "<think>On Hearthstone main menu.</think>\n"
+            "<screen>MAIN_MENU</screen>\n"
+            "<ui_action>CLICK 0.48 0.35</ui_action>"
+        ),
+        phase="lobby",
+    )
+    assert (main_menu_action.x1, main_menu_action.y1) == BATTLEGROUNDS_MENU_COORDS
+    assert main_menu_action.screen == "MAIN_MENU"
+
+    # 2. Misclassified GAME_OVER stuck-loop on relaunched MAIN_MENU cycles through
+    #    all 5 safe unstuck targets in exact order, including (0.50, 0.375)
+    ctrl = DuplexStreamController(DryRunExecutor(), stuck_click_threshold=3)
+    raw_game_over = apply_lobby_safety_guardrail(
+        parse_ui_action(
+            "<think>Misclassified relaunched MAIN_MENU as GAME_OVER.</think>\n"
+            "<screen>GAME_OVER</screen>\n"
+            "<ui_action>CLICK 0.20 0.50</ui_action>"
+        ),
+        phase="lobby",
+    )
+
+    recovery_coords: list[tuple[float, float]] = []
+    recovery_screens: list[str | None] = []
+    for _ in range(15):
+        out_action, triggered = ctrl._apply_stuck_click_safeguard(
+            raw_game_over, frame_diff=0.0
+        )
+        if triggered:
+            assert out_action.x1 is not None and out_action.y1 is not None
+            recovery_coords.append((out_action.x1, out_action.y1))
+            recovery_screens.append(out_action.screen)
+
+    assert recovery_coords == [
+        BG_LOBBY_PLAY_COORDS,
+        BATTLEGROUNDS_MENU_COORDS,
+        TUTORIAL_OK_COORDS,
+        POPUP_DISMISS_COORDS,
+        SAFE_BACK_COORDS,
+    ]
+    assert BATTLEGROUNDS_MENU_COORDS in recovery_coords
+    assert recovery_screens == [
+        "BG_LOBBY",
+        "MAIN_MENU",
+        "TUTORIAL_POPUP",
+        "POPUP",
+        "COLLECTION_OR_OTHER",
+    ]
+
+    # 3. POPUP and TUTORIAL_POPUP stuck-loops also visit (0.50, 0.375) while
+    #    skipping their own already-stuck coordinate
+    for screen_name, own_coords in (
+        ("POPUP", POPUP_DISMISS_COORDS),
+        ("TUTORIAL_POPUP", TUTORIAL_OK_COORDS),
+    ):
+        ctrl2 = DuplexStreamController(DryRunExecutor(), stuck_click_threshold=2)
+        stuck_action = apply_lobby_safety_guardrail(
+            parse_ui_action(
+                f"<think>Stuck on {screen_name}.</think>\n"
+                f"<screen>{screen_name}</screen>\n"
+                f"<ui_action>CLICK {own_coords[0]:.2f} {own_coords[1]:.2f}</ui_action>"
+            ),
+            phase="lobby",
+        )
+        seen: list[tuple[float, float]] = []
+        for _ in range(8):
+            out_action, triggered = ctrl2._apply_stuck_click_safeguard(
+                stuck_action, frame_diff=0.0
+            )
+            if triggered:
+                assert out_action.x1 is not None and out_action.y1 is not None
+                seen.append((out_action.x1, out_action.y1))
+        assert BATTLEGROUNDS_MENU_COORDS in seen
+        assert own_coords not in seen

@@ -1616,40 +1616,32 @@ class DuplexStreamController:
                 ),
                 (None, "STUCK RECOVERY -> WAIT", screen),
             ]
-        elif screen == "POPUP":
+        elif screen in ("GAME_OVER", "POPUP", "TUTORIAL_POPUP"):
             candidates = [
-                (
-                    POPUP_DISMISS_COORDS,
-                    "STUCK RECOVERY -> Dismiss POPUP (safe top area)",
-                    "POPUP",
-                ),
-                (
-                    GAME_OVER_CONTINUE_COORDS,
-                    "STUCK RECOVERY -> Click to Continue (点击继续)",
-                    "GAME_OVER",
-                ),
-                (
-                    TUTORIAL_OK_COORDS,
-                    "STUCK RECOVERY -> Dismiss Popup (好！)",
-                    "TUTORIAL_POPUP",
-                ),
-            ]
-        elif screen == "GAME_OVER":
-            candidates = [
-                (
-                    GAME_OVER_CONTINUE_COORDS,
-                    "STUCK RECOVERY -> Click to Continue (点击继续)",
-                    "GAME_OVER",
-                ),
                 (
                     BG_LOBBY_PLAY_COORDS,
                     "STUCK RECOVERY -> BG_LOBBY Play (开始)",
                     "BG_LOBBY",
                 ),
                 (
+                    BATTLEGROUNDS_MENU_COORDS,
+                    "STUCK RECOVERY -> MAIN_MENU Battlegrounds (酒馆战棋)",
+                    "MAIN_MENU",
+                ),
+                (
                     TUTORIAL_OK_COORDS,
                     "STUCK RECOVERY -> Dismiss Popup (好！)",
                     "TUTORIAL_POPUP",
+                ),
+                (
+                    POPUP_DISMISS_COORDS,
+                    "STUCK RECOVERY -> Top Dismiss (POPUP)",
+                    "POPUP",
+                ),
+                (
+                    SAFE_BACK_COORDS,
+                    "STUCK RECOVERY -> Back (返回)",
+                    "COLLECTION_OR_OTHER",
                 ),
             ]
         elif screen == "HERO_SELECT":
