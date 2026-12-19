@@ -23,8 +23,11 @@ from nano_areal.battlegrounds.duplex import (
     FrameDiffGate,
     ParsedUIAction,
     RollingFrameBuffer,
+    build_duplex_telemetry,
     build_hybrid_multimodal_prompt,
+    build_stream_telemetry,
     extract_placement_from_text,
+    validate_bilibili_room_id,
 )
 from nano_areal.battlegrounds.executor import (
     BaseExecutor,
@@ -371,6 +374,7 @@ class BattlegroundsAgent(AgentBase):
         policy_version: str = "v0",
         training_step: int = 0,
         stream_youtube_id: str | None = None,
+        stream_bilibili_room: str | None = None,
         max_prompt_tokens: int = 1200,
         max_output_tokens: int = 150,
         max_steps_per_turn: int = 12,
@@ -403,6 +407,11 @@ class BattlegroundsAgent(AgentBase):
         self.policy_version = policy_version
         self.training_step = training_step
         self.stream_youtube_id = stream_youtube_id
+        self.stream_bilibili_room = validate_bilibili_room_id(stream_bilibili_room)
+        self._stream_telemetry = build_stream_telemetry(
+            bilibili_room_id=self.stream_bilibili_room,
+            youtube_video_id=self.stream_youtube_id,
+        )
         self.max_prompt_tokens = max_prompt_tokens
         self.max_output_tokens = max_output_tokens
         self.max_steps_per_turn = max_steps_per_turn
@@ -465,7 +474,18 @@ class BattlegroundsAgent(AgentBase):
         last_think: str | None = None,
     ) -> dict[str, Any]:
         if controller is None:
-            return snapshot
+            if self._stream_telemetry is None:
+                return snapshot
+            enriched = dict(snapshot)
+            enriched["duplex"] = build_duplex_telemetry(
+                enabled=False,
+                capture_hz=0.0,
+                multimodal_train=self.multimodal_train,
+                visual_mode="text",
+                last_think=last_think if last_think is not None else self._last_think,
+                stream=self._stream_telemetry,
+            )
+            return enriched
         enriched = dict(snapshot)
         mode: Any = (
             visual_mode if visual_mode in ("hybrid", "visual", "text") else "hybrid"
@@ -480,6 +500,7 @@ class BattlegroundsAgent(AgentBase):
             visual_mode=mode,
             overlay=overlay,
             last_think=effective_think,
+            stream=self._stream_telemetry,
         )
         return enriched
 

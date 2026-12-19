@@ -5793,3 +5793,453 @@ def test_compact_multimodal_proxy_80_turns_skip_rl_and_popup_auto_dismiss(
     assert trained_px_shapes == [(4, 24), (4, 24)]
     assert all(not Path(ref["path"]).exists() for ref in spill_refs)
 
+
+
+def test_bg_stream_live_rtmp_building_redaction_and_frame_grabber(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+):
+    import base64
+
+    from nano_areal.battlegrounds.executor import make_synthetic_jpeg_frame
+    from scripts import bg_stream_live as stream_mod
+
+    bili_base = "rtmp://live-push.bilivideo.com/live-bvc/"
+    bili_key = (
+        "?streamname=live_99887766_1234567"
+        "&key=deadbeefcafebabe1234567890&schedule=rtmp"
+    )
+    yt_key = "abcd-efgh-ijkl-mnop-qrst"
+
+    # 1. Bilibili query-string & path-segment RTMP URL joining
+    bili_url = stream_mod.build_rtmp_url(bili_base, bili_key, provider="bilibili")
+    assert bili_url == f"{bili_base}{bili_key}"
+    assert (
+        stream_mod.build_rtmp_url(
+            "rtmp://live-push.bilivideo.com/live-bvc", bili_key, provider="bilibili"
+        )
+        == f"{bili_base}{bili_key}"
+    )
+    yt_url = stream_mod.build_rtmp_url(
+        stream_mod.DEFAULT_YOUTUBE_RTMP_URL, yt_key, provider="youtube"
+    )
+    assert yt_url == f"rtmp://a.rtmp.youtube.com/live2/{yt_key}"
+
+    with pytest.raises(ValueError, match="rtmp://"):
+        stream_mod.build_rtmp_url(
+            "https://example.com/live", "secret", provider="bilibili"
+        )
+
+    # 2. Single-provider & dual-push (-f tee) ffmpeg command building + redaction
+    bili_targets = stream_mod.resolve_stream_targets(
+        "bilibili",
+        {"BILIBILI_RTMP_URL": bili_base, "BILIBILI_STREAM_KEY": bili_key},
+    )
+    bili_cmd = stream_mod.build_ffmpeg_command(bili_targets)
+    assert "-c:v" in bili_cmd and "h264_videotoolbox" in bili_cmd
+    assert "-pix_fmt" in bili_cmd and "yuv420p" in bili_cmd
+    assert "-r" in bili_cmd and "24" in bili_cmd
+    assert "-g" in bili_cmd and "48" in bili_cmd
+    assert "-b:v" in bili_cmd and "2500k" in bili_cmd
+    assert "-maxrate" in bili_cmd and "3000k" in bili_cmd
+    assert "-bufsize" in bili_cmd and "5000k" in bili_cmd
+    assert "-f" in bili_cmd and "flv" in bili_cmd
+    assert bili_cmd[-1] == bili_url
+
+    bili_redacted = " ".join(
+        stream_mod.redact_command(bili_cmd, secrets=bili_targets.secrets)
+    )
+    assert "deadbeefcafebabe1234567890" not in bili_redacted
+    assert "live_99887766_1234567" not in bili_redacted
+    assert bili_key not in bili_redacted
+    assert "rtmp://live-push.bilivideo.com/live-bvc/***REDACTED***" in bili_redacted
+
+    both_targets = stream_mod.resolve_stream_targets(
+        "both",
+        {
+            "BILIBILI_RTMP_URL": bili_base,
+            "BILIBILI_STREAM_KEY": bili_key,
+            "YOUTUBE_STREAM_KEY": yt_key,
+        },
+    )
+    assert both_targets.is_dual is True
+    both_cmd = stream_mod.build_ffmpeg_command(both_targets)
+    assert "-flags" in both_cmd and "+global_header" in both_cmd
+    assert "-f" in both_cmd and "tee" in both_cmd
+    assert both_cmd[-1] == f"[f=flv]{bili_url}|[f=flv]{yt_url}"
+
+    both_redacted = " ".join(
+        stream_mod.redact_command(both_cmd, secrets=both_targets.secrets)
+    )
+    assert yt_key not in both_redacted
+    assert "deadbeefcafebabe1234567890" not in both_redacted
+    assert (
+        "[f=flv]rtmp://live-push.bilivideo.com/live-bvc/***REDACTED***|"
+        in both_redacted
+    )
+    assert (
+        "|[f=flv]rtmp://a.rtmp.youtube.com/live2/***REDACTED***" in both_redacted
+    )
+
+    # 3. chmod 600 .env file enforcement & CLI --dry-run
+    env_file = tmp_path / "stream.env"
+    env_file.write_text(
+        f'export BILIBILI_RTMP_URL="{bili_base}"\n'
+        f"BILIBILI_STREAM_KEY='{bili_key}'\n"
+        f"YOUTUBE_STREAM_KEY={yt_key}\n",
+        encoding="utf-8",
+    )
+    if os.name == "posix":
+        os.chmod(env_file, 0o644)
+        with pytest.raises(PermissionError, match="chmod 600"):
+            stream_mod.load_env_file(env_file)
+        os.chmod(env_file, 0o600)
+
+    loaded = stream_mod.load_env_file(env_file)
+    assert loaded["BILIBILI_RTMP_URL"] == bili_base
+    assert loaded["BILIBILI_STREAM_KEY"] == bili_key
+    assert loaded["YOUTUBE_STREAM_KEY"] == yt_key
+
+    rc = stream_mod.main(
+        [
+            "--provider",
+            "both",
+            "--executor-url",
+            "http://192.168.64.2:8765",
+            "--env-file",
+            str(env_file),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "h264_videotoolbox" in out
+    assert "-f tee" in out
+    assert yt_key not in out
+    assert "deadbeefcafebabe1234567890" not in out
+    assert "***REDACTED***" in out
+
+    # 4. FrameGrabber decodes BGExecutor JSON /frame, holds last good frame on hiccup,
+    #    and reverts to dark standby frame after standby_after_s
+    live_jpeg = make_synthetic_jpeg_frame(width=160, height=90, quality=75, step=3)
+    state = {"fail": False}
+
+    def _frame_transport(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/frame"
+        assert request.url.params["width"] == "160"
+        assert request.url.params["height"] == "90"
+        assert request.url.params["quality"] == "82"
+        if state["fail"]:
+            return httpx.Response(503, json={"error": "restarting"})
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "image_b64": base64.b64encode(live_jpeg).decode("ascii"),
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(_frame_transport))
+    grabber = stream_mod.FrameGrabber(
+        executor_url="http://192.168.64.2:8765",
+        width=160,
+        height=90,
+        quality=82,
+        standby_after_s=10.0,
+        client=client,
+    )
+    try:
+        # Before first fetch -> dark standby JPEG
+        standby = grabber.current_frame()
+        assert standby[:2] == b"\xff\xd8"
+        assert standby != live_jpeg
+
+        # Successful fetch -> live frame
+        fetched = grabber.fetch_once()
+        assert fetched == live_jpeg
+        assert grabber.current_frame() == live_jpeg
+
+        # Brief hiccup -> holds last good frame
+        state["fail"] = True
+        assert grabber.fetch_once() is None
+        assert grabber.current_frame() == live_jpeg
+
+        # Prolonged outage beyond standby_after_s -> falls back to standby
+        assert grabber.current_frame(now=time.monotonic() + 20.0) == standby
+    finally:
+        grabber.stop()
+        client.close()
+
+    assert stream_mod.compute_backoff(1, base_s=2.0, max_s=60.0) == pytest.approx(2.0)
+    assert stream_mod.compute_backoff(3, base_s=2.0, max_s=60.0) == pytest.approx(8.0)
+    assert stream_mod.compute_backoff(10, base_s=2.0, max_s=60.0) == pytest.approx(60.0)
+
+
+def test_bg_vm_powerlog_mirror_directory_selection_and_tailer_compat(tmp_path: Path):
+    from scripts import bg_vm_powerlog_mirror as mirror_mod
+
+    remote_dir = "/Applications/Hearthstone/Logs"
+    probe_stdout = "\n".join(
+        [
+            f"1700000100 4096 {remote_dir}/Hearthstone_2026_12_19_14_00_00/Power.log",
+            f"1700000500 8192 {remote_dir}/Hearthstone_2026_12_19_16_30_00/Power.log",
+            f"1700000500 2048 {remote_dir}/Hearthstone_2026_12_19_17_05_00/Power.log",
+            # Unsafe / irrelevant paths must be ignored
+            f"1700000999 9999 {remote_dir}/../etc/Power.log",
+            f"1700000999 9999 {remote_dir}/Hearthstone_2026_12_19_18_00_00/Zone.log",
+        ]
+    )
+    entries = mirror_mod.parse_remote_probe_output(probe_stdout, remote_dir)
+    assert len(entries) == 3
+
+    # Tied mtime (1700000500) breaks in favor of newer Hearthstone_<timestamp> dir
+    newest = mirror_mod.select_newest_remote_power_log(entries)
+    assert newest is not None
+    assert newest.subdir_name == "Hearthstone_2026_12_19_17_05_00"
+    assert (
+        newest.remote_path == f"{remote_dir}/Hearthstone_2026_12_19_17_05_00/Power.log"
+    )
+
+    # Directory-name selector also rejects traversal and picks newest timestamp
+    picked_dir = mirror_mod.select_newest_hearthstone_dir(
+        [
+            "Hearthstone_2026_12_19_09_00_00",
+            "../Hearthstone_2099_01_01_00_00_00",
+            "Hearthstone_2026_12_19_18_15_22",
+            "OtherDir",
+        ]
+    )
+    assert picked_dir == "Hearthstone_2026_12_19_18_15_22"
+
+    # Local mirror path preserves <Hearthstone_timestamp>/Power.log structure
+    local_logs = tmp_path / "vm-logs"
+    local_target = mirror_mod.local_mirror_path_for(local_logs, newest)
+    assert local_target == (
+        local_logs.resolve() / "Hearthstone_2026_12_19_17_05_00" / "Power.log"
+    )
+
+    # Rejects unsafe subdir names
+    with pytest.raises(ValueError, match="Unsafe"):
+        mirror_mod.local_mirror_path_for(
+            local_logs,
+            mirror_mod.RemotePowerLogEntry(
+                remote_path="/tmp/Power.log",
+                subdir_name="../escape",
+                mtime=1.0,
+                size_bytes=10,
+            ),
+        )
+
+    # Resume offset: new -> (1, False), existing <= remote -> (size+1, False),
+    # shrank remote -> (1, True)
+    assert mirror_mod.compute_resume_offset(local_target, remote_size=2048) == (
+        1,
+        False,
+    )
+    local_target.parent.mkdir(parents=True, exist_ok=True)
+    local_target.write_text("CREATE_GAME\n", encoding="utf-8")
+    written_len = local_target.stat().st_size
+    assert mirror_mod.compute_resume_offset(local_target, remote_size=2048) == (
+        written_len + 1,
+        False,
+    )
+    assert mirror_mod.compute_resume_offset(local_target, remote_size=2) == (1, True)
+
+    # Mirrored subdir structure is directly discovered by discover_latest_power_log
+    # and PowerLogTailer, including rotation to a newer Hearthstone_* subdir
+    assert discover_latest_power_log(local_logs) == local_target
+    tailer = PowerLogTailer(local_logs, from_end=False)
+    tailer.poll_once()
+    assert tailer.current_log_path() == local_target
+
+    newer_entry = mirror_mod.RemotePowerLogEntry(
+        remote_path=f"{remote_dir}/Hearthstone_2026_12_19_18_00_00/Power.log",
+        subdir_name="Hearthstone_2026_12_19_18_00_00",
+        mtime=1700001000.0,
+        size_bytes=128,
+    )
+    newer_local = mirror_mod.local_mirror_path_for(local_logs, newer_entry)
+    newer_local.parent.mkdir(parents=True, exist_ok=True)
+    newer_local.write_text("CREATE_GAME\n", encoding="utf-8")
+    os.utime(newer_local, (time.time() + 5, time.time() + 5))
+    tailer.poll_once()
+    assert tailer.current_log_path() == newer_local
+
+
+def test_stream_bilibili_room_validation_duplex_payload_and_remote_vm_focus_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import sqlite3
+
+    from nano_areal.battlegrounds.duplex import (
+        build_duplex_telemetry,
+        build_stream_telemetry,
+        validate_bilibili_room_id,
+    )
+    from scripts.run_bg_online_rl import (
+        build_arg_parser,
+        parse_bilibili_room_id,
+        run_online_rl,
+    )
+
+    # 1. Strictly numeric Bilibili room ID validation
+    assert validate_bilibili_room_id(None) is None
+    assert validate_bilibili_room_id("22637261") == "22637261"
+    assert validate_bilibili_room_id("  12345  ") == "12345"
+    assert parse_bilibili_room_id("987654") == "987654"
+
+    bad_rooms = (
+        "",
+        "   ",
+        "0",
+        "-123",
+        "abc",
+        "123abc",
+        "123?foo=1",
+        "https://live.bilibili.com/123",
+    )
+    for bad in bad_rooms:
+        with pytest.raises(ValueError):
+            validate_bilibili_room_id(bad)
+
+    parser = build_arg_parser()
+    ok_args = parser.parse_args(["--stream-bilibili-room", "22637261"])
+    assert ok_args.stream_bilibili_room == "22637261"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--stream-bilibili-room", "room-abc"])
+
+    # 2. duplex.stream telemetry contract (Bilibili, YouTube, Both)
+    bili_stream = build_stream_telemetry(bilibili_room_id="22637261")
+    assert bili_stream == {
+        "provider": "bilibili",
+        "bilibili_room_id": "22637261",
+        "youtube_video_id": None,
+    }
+    yt_stream = build_stream_telemetry(youtube_video_id="dQw4w9WgXcQ")
+    assert yt_stream == {
+        "provider": "youtube",
+        "bilibili_room_id": None,
+        "youtube_video_id": "dQw4w9WgXcQ",
+    }
+    both_stream = build_stream_telemetry(
+        bilibili_room_id="22637261", youtube_video_id="dQw4w9WgXcQ"
+    )
+    assert both_stream == {
+        "provider": "bilibili",
+        "bilibili_room_id": "22637261",
+        "youtube_video_id": "dQw4w9WgXcQ",
+    }
+    duplex_tel = build_duplex_telemetry(enabled=True, stream=bili_stream)
+    assert duplex_tel["stream"] == bili_stream
+
+    # 3. End-to-end bg_agent_status heartbeat carries current_board.duplex.stream
+    server, thread, url = _start_mock_openai()
+    try:
+        out_dir = tmp_path / "bili_rl_run"
+        run_args = parser.parse_args(
+            [
+                "--mode",
+                "dry-run",
+                "--dry-run-mock-url",
+                url,
+                "--dry-run-turns",
+                "1",
+                "--update-every-matches",
+                "1",
+                "--max-cycles",
+                "1",
+                "--stream-bilibili-room",
+                "22637261",
+                "--stream-youtube-id",
+                "ytLive12345",
+                "--output",
+                str(out_dir),
+            ]
+        )
+        asyncio.run(run_online_rl(run_args))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    with sqlite3.connect(str(out_dir / "battlegrounds.sqlite3")) as conn:
+        row = conn.execute(
+            "SELECT stream_youtube_id, current_board "
+            "FROM bg_agent_status WHERE id = 'primary'"
+        ).fetchone()
+    assert row is not None
+    assert row[0] == "ytLive12345"
+    board_payload = json.loads(row[1])
+    assert board_payload["duplex"]["stream"] == {
+        "provider": "bilibili",
+        "bilibili_room_id": "22637261",
+        "youtube_video_id": "ytLive12345",
+    }
+
+    # 4. Remote VM URL (e.g. http://192.168.64.2:8765) NEVER runs host
+    #    `open -a Hearthstone` even when auto_focus_hearthstone=True is passed.
+    spawned_cmds: list[tuple[str, ...]] = []
+
+    class _FakeProc:
+        returncode = 0
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _fake_exec(*args: str, **_kwargs: Any) -> _FakeProc:
+        spawned_cmds.append(tuple(args))
+        return _FakeProc()
+
+    monkeypatch.setattr("nano_areal.battlegrounds.executor.sys.platform", "darwin")
+    monkeypatch.setattr(
+        "nano_areal.battlegrounds.executor.get_frontmost_app_name",
+        lambda: "Terminal",
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+    async def _verify_remote_no_host_focus() -> None:
+        def _ok_transport(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"ok": True, "interrupted": False})
+
+        remote_ex = VMHttpExecutor(
+            "http://192.168.64.2:8765",
+            auto_focus_hearthstone=True,
+        )
+        assert remote_ex.auto_focus_hearthstone is False
+        await remote_ex.aclose()
+        remote_ex._client = httpx.AsyncClient(
+            base_url="http://192.168.64.2:8765",
+            transport=httpx.MockTransport(_ok_transport),
+        )
+        try:
+            # Even if mutated directly, _ensure_hearthstone_focused guards remote URL
+            remote_ex.auto_focus_hearthstone = True
+            res_click = await remote_ex.click(640.0, 360.0)
+            res_drag = await remote_ex.drag(100.0, 200.0, 300.0, 400.0)
+            assert res_click.ok is True
+            assert res_drag.ok is True
+            assert spawned_cmds == []
+        finally:
+            await remote_ex.aclose()
+
+        # Contrast: local 127.0.0.1 VM URL with auto_focus_hearthstone=True focuses
+        local_ex = VMHttpExecutor(
+            "http://127.0.0.1:8765",
+            auto_focus_hearthstone=True,
+        )
+        assert local_ex.auto_focus_hearthstone is True
+        await local_ex.aclose()
+        local_ex._client = httpx.AsyncClient(
+            base_url="http://127.0.0.1:8765",
+            transport=httpx.MockTransport(_ok_transport),
+        )
+        try:
+            res_local = await local_ex.click(640.0, 360.0)
+            assert res_local.ok is True
+            assert len(spawned_cmds) == 1
+            assert spawned_cmds[0][:2] == ("open", "-a")
+        finally:
+            await local_ex.aclose()
+
+    asyncio.run(_verify_remote_no_host_focus())

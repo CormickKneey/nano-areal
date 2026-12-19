@@ -36,7 +36,11 @@ import torch
 from nano_areal.archon.losses import compute_policy_loss, group_advantages
 from nano_areal.archon.trainer import Trajectory
 from nano_areal.battlegrounds.agent import BattlegroundsAgent
-from nano_areal.battlegrounds.duplex import build_duplex_telemetry
+from nano_areal.battlegrounds.duplex import (
+    build_duplex_telemetry,
+    build_stream_telemetry,
+    validate_bilibili_room_id,
+)
 from nano_areal.battlegrounds.executor import create_executor
 from nano_areal.battlegrounds.playbook import PlaybookStore
 from nano_areal.battlegrounds.power_log import PowerLogTailer
@@ -477,16 +481,28 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
     scene_cut_threshold = float(getattr(args, "scene_cut_threshold", 0.12))
     max_idle_interval_s = float(getattr(args, "max_idle_interval_s", 4.0))
     visual_ui_grounding = bool(getattr(args, "visual_ui_grounding", True))
+    stream_bilibili_room = validate_bilibili_room_id(
+        getattr(args, "stream_bilibili_room", None)
+    )
+    stream_telemetry = build_stream_telemetry(
+        bilibili_room_id=stream_bilibili_room,
+        youtube_video_id=getattr(args, "stream_youtube_id", None),
+    )
 
     def _base_status_board() -> dict[str, Any]:
-        if not duplex_enabled:
+        if not duplex_enabled and stream_telemetry is None:
             return {}
         return {
             "duplex": build_duplex_telemetry(
-                enabled=True,
-                capture_hz=capture_hz,
+                enabled=duplex_enabled,
+                capture_hz=capture_hz if duplex_enabled else 0.0,
                 multimodal_train=multimodal_train,
-                visual_mode="hybrid" if attach_frames else "text",
+                visual_mode=(
+                    ("hybrid" if attach_frames else "text")
+                    if duplex_enabled
+                    else "text"
+                ),
+                stream=stream_telemetry,
             )
         }
 
@@ -541,6 +557,7 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                     policy_version=version_label,
                     training_step=training_step,
                     stream_youtube_id=args.stream_youtube_id,
+                    stream_bilibili_room=stream_bilibili_room,
                     max_prompt_tokens=args.max_prompt_tokens,
                     max_output_tokens=args.max_output_tokens,
                     start_monotonic=start_mono,
@@ -649,6 +666,7 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                         policy_version=version_label,
                         training_step=training_step,
                         stream_youtube_id=args.stream_youtube_id,
+                        stream_bilibili_room=stream_bilibili_room,
                         max_prompt_tokens=args.max_prompt_tokens,
                         max_output_tokens=args.max_output_tokens,
                         tokenizer=tokenizer,
@@ -870,12 +888,24 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
             training_step=training_step,
             uptime_seconds=time.monotonic() - start_mono,
             executor_mode=args.mode,
+            current_board=_base_status_board(),
         )
     finally:
         await executor.aclose()
         await telemetry.aclose()
 
     return summary
+
+
+def parse_bilibili_room_id(value: str) -> str:
+    """Argparse validator for `--stream-bilibili-room` (strictly numeric digits)."""
+    try:
+        validated = validate_bilibili_room_id(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    if validated is None:
+        raise argparse.ArgumentTypeError("Bilibili room ID cannot be empty")
+    return validated
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -983,6 +1013,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--proxy-port", type=int, default=8021)
     parser.add_argument("--output", type=Path, default=Path("artifacts/battlegrounds"))
     parser.add_argument("--stream-youtube-id", default=None)
+    parser.add_argument(
+        "--stream-bilibili-room",
+        type=parse_bilibili_room_id,
+        default=None,
+        help="Bilibili live room ID (strictly numeric digits) for dashboard telemetry",
+    )
     parser.add_argument(
         "--dry-run-mock-url",
         default=None,

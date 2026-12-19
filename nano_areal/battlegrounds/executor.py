@@ -869,13 +869,11 @@ class VMHttpExecutor(BaseExecutor):
         self.token = (
             token if token is not None else os.environ.get("BG_VM_EXECUTOR_TOKEN", "")
         )
+        local_url = is_local_vm_url(self.base_url)
         self.auto_focus_hearthstone = (
-            (
-                is_local_vm_url(self.base_url)
-                and not os.environ.get("PYTEST_CURRENT_TEST")
-            )
+            (local_url and not os.environ.get("PYTEST_CURRENT_TEST"))
             if auto_focus_hearthstone is None
-            else bool(auto_focus_hearthstone)
+            else (bool(auto_focus_hearthstone) and local_url)
         )
         self.focus_throttle_s = max(0.0, float(focus_throttle_s))
         self._last_focus_ts: float = 0.0
@@ -886,7 +884,11 @@ class VMHttpExecutor(BaseExecutor):
         )
 
     async def _ensure_hearthstone_focused(self) -> None:
-        if not self.auto_focus_hearthstone or sys.platform != "darwin":
+        if (
+            not self.auto_focus_hearthstone
+            or not is_local_vm_url(self.base_url)
+            or sys.platform != "darwin"
+        ):
             return
         now = time.monotonic()
         frontmost = get_frontmost_app_name()

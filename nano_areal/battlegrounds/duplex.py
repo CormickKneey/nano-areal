@@ -1029,6 +1029,58 @@ def ui_action_to_overlay(
     }
 
 
+_BILIBILI_ROOM_RE = re.compile(r"^[0-9]+$")
+
+
+def validate_bilibili_room_id(room_id: str | int | None) -> str | None:
+    """Validate a Bilibili live room ID (strictly positive ASCII numeric digits)."""
+    if room_id is None:
+        return None
+    if isinstance(room_id, bool):
+        raise ValueError("Bilibili room ID must be numeric digits, not bool")
+    cleaned = str(room_id).strip()
+    if not cleaned or not _BILIBILI_ROOM_RE.fullmatch(cleaned) or int(cleaned) <= 0:
+        raise ValueError(
+            f"Invalid Bilibili room ID {room_id!r}: must contain strictly positive "
+            "numeric digits (e.g. '22637261')"
+        )
+    return cleaned
+
+
+def build_stream_telemetry(
+    *,
+    bilibili_room_id: str | int | None = None,
+    youtube_video_id: str | None = None,
+    provider: Literal["bilibili", "youtube"] | None = None,
+) -> dict[str, Any] | None:
+    """Build the `current_board.duplex.stream` JSONB telemetry block.
+
+    Returns `None` if neither Bilibili room ID nor YouTube video ID is provided.
+    """
+    clean_bili = validate_bilibili_room_id(bilibili_room_id)
+    clean_yt = (
+        str(youtube_video_id).strip() or None
+        if youtube_video_id is not None
+        else None
+    )
+    if clean_bili is None and clean_yt is None:
+        return None
+    if provider is not None:
+        if provider not in ("bilibili", "youtube"):
+            raise ValueError(
+                f"Unsupported stream provider {provider!r}; "
+                "expected 'bilibili' or 'youtube'"
+            )
+        resolved_provider: Literal["bilibili", "youtube"] = provider
+    else:
+        resolved_provider = "bilibili" if clean_bili is not None else "youtube"
+    return {
+        "provider": resolved_provider,
+        "bilibili_room_id": clean_bili,
+        "youtube_video_id": clean_yt,
+    }
+
+
 def build_duplex_telemetry(
     *,
     enabled: bool = True,
@@ -1040,6 +1092,7 @@ def build_duplex_telemetry(
     visual_mode: Literal["hybrid", "visual", "text"] = "hybrid",
     overlay: dict[str, Any] | None = None,
     last_think: str = "",
+    stream: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Construct the zero-migration `duplex` JSONB contract for Supabase HUD."""
     clean_overlay: dict[str, Any] | None = None
@@ -1072,7 +1125,14 @@ def build_duplex_telemetry(
             "guardrail_applied": bool(overlay.get("guardrail_applied", False)),
             "timestamp": str(overlay.get("timestamp") or _utc_now()),
         }
-    return {
+    clean_stream: dict[str, Any] | None = None
+    if isinstance(stream, dict):
+        clean_stream = build_stream_telemetry(
+            bilibili_room_id=stream.get("bilibili_room_id"),
+            youtube_video_id=stream.get("youtube_video_id"),
+            provider=stream.get("provider"),
+        )
+    payload: dict[str, Any] = {
         "enabled": bool(enabled),
         "capture_hz": round(float(capture_hz), 2),
         "vision_latency_ms": max(0, int(round(float(vision_latency_ms)))),
@@ -1083,6 +1143,9 @@ def build_duplex_telemetry(
         "overlay": clean_overlay,
         "last_think": str(last_think or "").strip(),
     }
+    if clean_stream is not None:
+        payload["stream"] = clean_stream
+    return payload
 
 
 @dataclass
@@ -1749,6 +1812,7 @@ class DuplexStreamController:
         visual_mode: Literal["hybrid", "visual", "text"] = "hybrid",
         overlay: dict[str, Any] | None = None,
         last_think: str | None = None,
+        stream: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build the `duplex` JSONB block for `current_board` and `board_snapshot`."""
         return build_duplex_telemetry(
@@ -1761,4 +1825,5 @@ class DuplexStreamController:
             visual_mode=visual_mode,
             overlay=overlay if overlay is not None else self.last_overlay,
             last_think=self.last_think if last_think is None else last_think,
+            stream=stream,
         )
