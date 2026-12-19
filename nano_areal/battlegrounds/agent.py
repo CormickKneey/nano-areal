@@ -18,10 +18,13 @@ from openai import AsyncOpenAI
 
 from nano_areal.agent.base import AgentBase
 from nano_areal.battlegrounds.duplex import (
+    GAME_OVER_CONTINUE_COORDS,
     DuplexStreamController,
     FrameDiffGate,
+    ParsedUIAction,
     RollingFrameBuffer,
     build_hybrid_multimodal_prompt,
+    extract_placement_from_text,
 )
 from nano_areal.battlegrounds.executor import (
     BaseExecutor,
@@ -57,6 +60,22 @@ logger = logging.getLogger(__name__)
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _is_placeholder_hero(card_id: str | None, name: str | None) -> bool:
+    cid = (card_id or "").strip()
+    nm = (name or "").strip()
+    if not cid and not nm:
+        return True
+    if "HERO_PH" in cid.upper():
+        return True
+    low = nm.lower()
+    return (
+        "bartender bob" in low
+        or "unknown" in low
+        or "placeholder" in low
+        or "鲍勃" in nm
+    )
 
 
 def _recruiting_state_key(state: BattlegroundsState) -> tuple[Any, ...]:
@@ -371,6 +390,7 @@ class BattlegroundsAgent(AgentBase):
         temperature: float = 0.7,
         top_p: float = 0.85,
         repetition_penalty: float = 1.05,
+        power_idle_check_s: float = 45.0,
     ):
         self.executor = executor or DryRunExecutor()
         self.tailer = tailer
@@ -405,6 +425,7 @@ class BattlegroundsAgent(AgentBase):
         self.temperature = float(temperature)
         self.top_p = float(top_p)
         self.repetition_penalty = float(repetition_penalty)
+        self.power_idle_check_s = max(0.0, float(power_idle_check_s))
         self._last_think: str = ""
         self.last_match_summary: MatchSummary | None = None
 
@@ -819,13 +840,47 @@ class BattlegroundsAgent(AgentBase):
             or self.tailer.state.phase in ("hero_select", "recruiting", "combat")
         )
         registered_match_ids: set[str] = set()
+        match_hero_keys: dict[str, str] = {}
+
+        async def _sync_match_row(mid: str, st: BattlegroundsState) -> None:
+            hero = st.hero
+            if mid not in registered_match_ids:
+                await self._upsert_match_start(
+                    match_id=mid,
+                    started_at=started_at,
+                    state=st,
+                )
+                registered_match_ids.add(mid)
+                if hero is not None and not _is_placeholder_hero(
+                    hero.card_id, hero.name
+                ):
+                    match_hero_keys[mid] = f"{hero.card_id}:{hero.name}"
+                logger.info(
+                    "Match registered: match_id=%s hero=%s (%s) phase=%s",
+                    mid,
+                    hero.name if hero else "Unknown Hero",
+                    hero.card_id if hero else "",
+                    st.phase,
+                )
+                return
+            if hero is not None and not _is_placeholder_hero(hero.card_id, hero.name):
+                hkey = f"{hero.card_id}:{hero.name}"
+                if match_hero_keys.get(mid) != hkey:
+                    await self._upsert_match_start(
+                        match_id=mid,
+                        started_at=started_at,
+                        state=st,
+                    )
+                    match_hero_keys[mid] = hkey
+                    logger.info(
+                        "Updated bg_matches hero: match_id=%s hero=%s (%s)",
+                        mid,
+                        hero.name,
+                        hero.card_id,
+                    )
+
         if explicit_match_id or self.tailer.state.phase not in ("lobby", "game_over"):
-            await self._upsert_match_start(
-                match_id=match_id,
-                started_at=started_at,
-                state=self.tailer.state,
-            )
-            registered_match_ids.add(match_id)
+            await _sync_match_row(match_id, self.tailer.state)
 
         controller = self._get_or_create_controller()
         started_controller = False
@@ -836,6 +891,8 @@ class BattlegroundsAgent(AgentBase):
         consecutive_errors = 0
         last_recruit_state_key: tuple[Any, ...] | None = None
         stalled_recruit_steps = 0
+        last_power_event_ts = time.monotonic()
+        last_idle_visual_check_ts = 0.0
 
         def _error_backoff_s(err_count: int) -> float:
             if self.action_settle_s < 0.25:
@@ -847,7 +904,12 @@ class BattlegroundsAgent(AgentBase):
             while step_idx < self.max_total_steps:
                 if stop_event is not None and stop_event.is_set():
                     break
+                prev_offset = self.tailer._offset
                 events = self.tailer.poll_once()
+                if events or self.tailer._offset != prev_offset:
+                    last_power_event_ts = time.monotonic()
+                elif self.tailer.last_data_ts > last_power_event_ts:
+                    last_power_event_ts = self.tailer.last_data_ts
                 state = self.tailer.state
                 saw_game_over_event = False
                 for ev in events:
@@ -855,13 +917,7 @@ class BattlegroundsAgent(AgentBase):
                         match_active = True
                         if not explicit_match_id:
                             match_id = state.game_id
-                        if match_id not in registered_match_ids:
-                            await self._upsert_match_start(
-                                match_id=match_id,
-                                started_at=started_at,
-                                state=state,
-                            )
-                            registered_match_ids.add(match_id)
+                        await _sync_match_row(match_id, state)
                     elif ev.kind == "combat_ended":
                         turn_combat_deltas[ev.turn] = int(
                             ev.detail.get("combat_hp_delta", 0)
@@ -873,17 +929,13 @@ class BattlegroundsAgent(AgentBase):
                 if not explicit_match_id and state.game_id != initial_game_id:
                     match_active = True
                     match_id = state.game_id
-                    if match_id not in registered_match_ids:
-                        await self._upsert_match_start(
-                            match_id=match_id,
-                            started_at=started_at,
-                            state=state,
-                        )
-                        registered_match_ids.add(match_id)
+                    await _sync_match_row(match_id, state)
                 if state.phase in ("hero_select", "recruiting", "combat"):
                     match_active = True
                     if not explicit_match_id:
                         match_id = state.game_id
+                    if match_id in registered_match_ids:
+                        await _sync_match_row(match_id, state)
 
                 if state.phase == "game_over":
                     if (
@@ -985,13 +1037,7 @@ class BattlegroundsAgent(AgentBase):
                     if steps_in_turn < self.max_steps_per_turn:
                         legal = generate_legal_actions(state)
                         if legal:
-                            if match_id not in registered_match_ids:
-                                await self._upsert_match_start(
-                                    match_id=match_id,
-                                    started_at=started_at,
-                                    state=state,
-                                )
-                                registered_match_ids.add(match_id)
+                            await _sync_match_row(match_id, state)
                             try:
                                 outcome, chosen, record = await self._decide_and_act(
                                     client,
@@ -1028,11 +1074,38 @@ class BattlegroundsAgent(AgentBase):
                                 last_recruit_state_key = state_key
                                 stalled_recruit_steps = 1
 
+                            logger.info(
+                                "Live turn action: match=%s turn=%d step=%d "
+                                "phase=%s action=%s (%.0fms)",
+                                match_id,
+                                state.turn,
+                                step_idx,
+                                state.phase,
+                                chosen.label,
+                                record["latency_ms"],
+                            )
                             steps.append(outcome)
                             turn_records.append(record)
                             step_idx += 1
                             steps_in_turn += 1
                             if self.telemetry is not None:
+                                await self.telemetry.insert_turn(
+                                    match_id=record["match_id"],
+                                    turn=record["turn"],
+                                    step_idx=record["step_idx"],
+                                    phase=record["phase"],
+                                    board_snapshot=record["board_snapshot"],
+                                    legal_actions=record["legal_actions"],
+                                    think_text=record["think_text"],
+                                    chosen_action_id=record["chosen_action_id"],
+                                    chosen_action_label=record["chosen_action_label"],
+                                    action_probs=record["action_probs"],
+                                    combat_hp_delta=0,
+                                    step_reward=0.0,
+                                    latency_ms=record["latency_ms"],
+                                    policy_version=record["policy_version"],
+                                )
+                                record["_persisted"] = True
                                 current_board = self._attach_duplex_snapshot(
                                     state.snapshot(),
                                     controller=controller,
@@ -1051,6 +1124,101 @@ class BattlegroundsAgent(AgentBase):
                                     current_match_id=match_id,
                                     current_board=current_board,
                                 )
+                            await asyncio.sleep(self.action_settle_s)
+                            continue
+
+                # Visual game-over fallback: 8-player BG elimination stops writing
+                # Power.log without emitting STATE=COMPLETE or PLAYSTATE=LOST.
+                now_mono = time.monotonic()
+                idle_s = now_mono - last_power_event_ts
+                idle_recheck_s = min(15.0, max(self.power_idle_check_s * 0.25, 0.02))
+                if (
+                    match_active
+                    and controller is not None
+                    and self.visual_ui_grounding
+                    and self.power_idle_check_s > 0.0
+                    and idle_s >= self.power_idle_check_s
+                    and (now_mono - last_idle_visual_check_ts) >= idle_recheck_s
+                ):
+                    last_idle_visual_check_ts = now_mono
+                    idle_hint = (
+                        "Power.log has been idle during an active match. Inspect if "
+                        "the match ended: classify GAME_OVER if a desaturated "
+                        "placement crest (第一名..第八名 / 1st..8th / +0 / +XP) is "
+                        "shown and state the placement in <think>, BG_LOBBY if back "
+                        "in the Battlegrounds lobby, MAIN_MENU if on the main menu, "
+                        "TUTORIAL_POPUP if blocked by 好！, or IN_MATCH otherwise."
+                    )
+                    try:
+                        idle_res = await controller.step_visual_ui_grounding(
+                            client,
+                            self.model_name,
+                            max_tokens=min(self.max_output_tokens, 120),
+                            phase="game_over",
+                            context_hint=idle_hint,
+                            force=True,
+                            execute=False,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Idle visual game-over check failed: %s: %s",
+                            type(exc).__name__,
+                            exc,
+                        )
+                        idle_res = {"ok": False}
+
+                    if idle_res.get("ok"):
+                        idle_screen = idle_res.get("screen")
+                        idle_think = str(
+                            idle_res.get("think_text") or controller.last_think or ""
+                        )
+                        if idle_think:
+                            self._last_think = idle_think
+                        if idle_screen in ("GAME_OVER", "BG_LOBBY", "MAIN_MENU"):
+                            placement = (
+                                extract_placement_from_text(idle_think)
+                                or state.placement
+                                or 8
+                            )
+                            logger.info(
+                                "Visual game-over detected after %.1fs Power.log idle: "
+                                "match=%s screen=%s placement=%d",
+                                idle_s,
+                                match_id,
+                                idle_screen,
+                                placement,
+                            )
+                            self.tailer.parser._placement = placement
+                            self.tailer.parser._phase = "game_over"
+                            if idle_screen == "GAME_OVER":
+                                dismiss_delay = (
+                                    0.02 if self.action_settle_s < 0.25 else 1.5
+                                )
+                                gx, gy = GAME_OVER_CONTINUE_COORDS
+                                dismiss_action = ParsedUIAction(
+                                    kind="click",
+                                    x1=gx,
+                                    y1=gy,
+                                    x2=gx,
+                                    y2=gy,
+                                    think_text=idle_think,
+                                    valid=True,
+                                    raw_action=f"CLICK {gx:.2f} {gy:.2f}",
+                                    screen="GAME_OVER",
+                                    guardrail_applied=True,
+                                    label_override=(
+                                        "DISMISS GAME_OVER -> Click to Continue"
+                                    ),
+                                )
+                                await controller.execute_ui_action(dismiss_action)
+                                await asyncio.sleep(dismiss_delay)
+                                await controller.execute_ui_action(dismiss_action)
+                            break
+                        if (
+                            idle_screen == "TUTORIAL_POPUP"
+                            and idle_res.get("parsed") is not None
+                        ):
+                            await controller.execute_ui_action(idle_res["parsed"])
                             await asyncio.sleep(self.action_settle_s)
                             continue
 
@@ -1197,22 +1365,32 @@ class BattlegroundsAgent(AgentBase):
         if self.telemetry is not None:
             for outcome, rec in zip(steps, turn_records):
                 delta = turn_combat_deltas.get(outcome.turn, 0)
-                await self.telemetry.insert_turn(
-                    match_id=rec["match_id"],
-                    turn=rec["turn"],
-                    step_idx=rec["step_idx"],
-                    phase=rec["phase"],
-                    board_snapshot=rec["board_snapshot"],
-                    legal_actions=rec["legal_actions"],
-                    think_text=rec["think_text"],
-                    chosen_action_id=rec["chosen_action_id"],
-                    chosen_action_label=rec["chosen_action_label"],
-                    action_probs=rec["action_probs"],
-                    combat_hp_delta=delta,
-                    step_reward=step_rewards.get(outcome.response_id, 0.0),
-                    latency_ms=rec["latency_ms"],
-                    policy_version=rec["policy_version"],
-                )
+                reward_val = step_rewards.get(outcome.response_id, 0.0)
+                if rec.get("_persisted"):
+                    await self.telemetry.update_turn_reward(
+                        match_id=rec["match_id"],
+                        turn=rec["turn"],
+                        step_idx=rec["step_idx"],
+                        combat_hp_delta=delta,
+                        step_reward=reward_val,
+                    )
+                else:
+                    await self.telemetry.insert_turn(
+                        match_id=rec["match_id"],
+                        turn=rec["turn"],
+                        step_idx=rec["step_idx"],
+                        phase=rec["phase"],
+                        board_snapshot=rec["board_snapshot"],
+                        legal_actions=rec["legal_actions"],
+                        think_text=rec["think_text"],
+                        chosen_action_id=rec["chosen_action_id"],
+                        chosen_action_label=rec["chosen_action_label"],
+                        action_probs=rec["action_probs"],
+                        combat_hp_delta=delta,
+                        step_reward=reward_val,
+                        latency_ms=rec["latency_ms"],
+                        policy_version=rec["policy_version"],
+                    )
             await self.telemetry.upsert_match(
                 match_id=match_id,
                 started_at=started_at,
@@ -1231,6 +1409,16 @@ class BattlegroundsAgent(AgentBase):
                     "1st place victory" if final_state.placement == 1 else None
                 ),
             )
+        logger.info(
+            "Match finalized: match_id=%s hero=%s placement=%s turns=%d "
+            "steps=%d total_reward=%.3f",
+            match_id,
+            hero_name,
+            final_state.placement,
+            final_state.turn,
+            len(steps),
+            total_reward,
+        )
 
         if (
             self.playbook is not None

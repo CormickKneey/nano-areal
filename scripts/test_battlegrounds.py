@@ -3570,7 +3570,7 @@ def test_guaranteed_cot_think_text_fallback_and_duplex_last_think(tmp_path: Path
         data = json.loads(request.content.decode("utf-8"))
         if table == "bg_agent_status":
             status_payloads.append(data)
-        elif table == "bg_turns":
+        elif table == "bg_turns" and request.method == "POST":
             turn_payloads.append(data)
         return httpx.Response(201)
 
@@ -4603,6 +4603,344 @@ def test_auto_focus_hearthstone_and_hero_select_game_over_transitions(
     assert popup_guarded.kind == "click"
     assert (popup_guarded.x1, popup_guarded.y1) == GAME_OVER_CONTINUE_COORDS
     assert popup_guarded.guardrail_applied is True
+
+
+def test_visual_game_over_fallback_stale_resume_live_turns_and_buy_play(
+    tmp_path: Path,
+):
+    import os
+    import sqlite3
+
+    from nano_areal.battlegrounds.duplex import (
+        GAME_OVER_CONTINUE_COORDS,
+        DuplexStreamController,
+        extract_placement_from_text,
+    )
+
+    # 1. Placement extraction & CONCEDED game_over parsing
+    assert extract_placement_from_text("Desaturated crest shows 第七名 (+0).") == 7
+    assert extract_placement_from_text("Finished 1st place victory!") == 1
+    assert extract_placement_from_text("You placed #4 in Battlegrounds") == 4
+    assert extract_placement_from_text("Still recruiting in tavern") is None
+
+    parser = PowerLogParser()
+    parser.feed_lines(REALISTIC_POWER_LOG.splitlines())
+    evs = parser.feed_line(
+        _gs("TAG_CHANGE Entity=TestHero tag=PLAYSTATE value=CONCEDED")
+    )
+    assert any(ev.kind == "game_over" for ev in evs)
+    assert parser.state.phase == "game_over"
+
+    # 2. PowerLogTailer skips stale (>120s unmodified) unfinished games on startup
+    stale_log = tmp_path / "stale_Power.log"
+    stale_log.write_text(REALISTIC_POWER_LOG, encoding="utf-8")
+    old_mtime = time.time() - 300.0
+    os.utime(stale_log, (old_mtime, old_mtime))
+    stale_tailer = PowerLogTailer(stale_log, from_end=True, stale_game_seconds=120.0)
+    assert stale_tailer.poll_once() == []
+    assert stale_tailer.state.phase == "lobby"
+
+    # 3. Shop includes BATTLEGROUND_SPELL cards; BUY targets hero (0.50, 0.77) and
+    #    VMHttpExecutor uses reliable click-pickup + click-drop
+    spell_shop_log = "\n".join(
+        [
+            REALISTIC_POWER_LOG.rstrip("\n"),
+            _gs("FULL_ENTITY - Creating ID=80 CardID=BG28_500"),
+            _gs("    tag=CONTROLLER value=2"),
+            _gs("    tag=CARDTYPE value=BATTLEGROUND_SPELL"),
+            _gs("    tag=ZONE value=PLAY"),
+            _gs("    tag=ZONE_POSITION value=3"),
+            _gs("    tag=COST value=2"),
+        ]
+    )
+    sp_parser = PowerLogParser()
+    sp_parser.feed_lines(spell_shop_log.splitlines())
+    sp_state = sp_parser.state
+    assert len(sp_state.shop) == 3
+    assert sp_state.shop[2].card_type == "BATTLEGROUND_SPELL"
+
+    geom = BoardGeometry()
+    assert geom.hand_buy_drop_zone() == Point(640.0, 554.4)
+    buy_actions = [
+        a for a in generate_legal_actions(sp_state) if a.action_type == "BUY"
+    ]
+    assert len(buy_actions) == 3
+    assert buy_actions[0].params["shop_count"] == 3
+    buy_cmds = action_to_commands(buy_actions[0], sp_state, geom)
+    assert len(buy_cmds) == 1
+    assert (buy_cmds[0].x2, buy_cmds[0].y2) == (640.0, 554.4)
+    expected_slot0 = geom.shop_slot(0, 3)
+    assert (buy_cmds[0].x1, buy_cmds[0].y1) == (expected_slot0.x, expected_slot0.y)
+
+    # Verify VMHttpExecutor uses click-pickup + click-drop for BUY & PLAY
+    vm_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _pickup_transport(request: httpx.Request) -> httpx.Response:
+        vm_calls.append((request.url.path, json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(200, json={"ok": True, "interrupted": False})
+
+    async def _test_pickup_drop() -> None:
+        ex = VMHttpExecutor("http://127.0.0.1:8765", auto_focus_hearthstone=False)
+        ex.pickup_drop_delay_s = 0.0
+        await ex.aclose()
+        ex._client = httpx.AsyncClient(
+            base_url="http://127.0.0.1:8765",
+            transport=httpx.MockTransport(_pickup_transport),
+        )
+        try:
+            res = await ex.execute_action(buy_actions[0], sp_state)
+            assert res.ok is True
+            assert res.detail.get("pickup_drop") is True
+            assert [c[0] for c in vm_calls] == ["/click", "/click"]
+            assert (vm_calls[0][1]["x"], vm_calls[0][1]["y"]) == (
+                expected_slot0.x,
+                expected_slot0.y,
+            )
+            assert (vm_calls[1][1]["x"], vm_calls[1][1]["y"]) == (640.0, 554.4)
+        finally:
+            await ex.aclose()
+
+    asyncio.run(_test_pickup_drop())
+
+    # 4. Live end-to-end test:
+    #    - Starts with placeholder hero (Bartender Bob / TB_BaconShop_HERO_PH),
+    #      then resolves to Mr. Bigglesworth (TB_BaconShop_HERO_70) -> bg_matches!
+    #    - Persists bg_turns IMMEDIATELY during live recruiting turn!
+    #    - Enters combat and freezes Power.log (NO STATE=COMPLETE / NO PLAYSTATE=LOST)
+    #      with PLAYER_LEADERBOARD_PLACE=7 -> after power_idle_check_s, visual check
+    #      detects GAME_OVER ("第七名"), clicks (0.20, 0.50) twice, finalizes match with
+    #      placement=7 and hero="Mr. Bigglesworth", and returns trajectory rewards!
+    live_log = tmp_path / "live_elim_Power.log"
+    placeholder_start = "\n".join(
+        [
+            _gs("CREATE_GAME"),
+            _gs("    GameEntity EntityID=1"),
+            _gs("        tag=CARDTYPE value=GAME"),
+            _gs("        tag=TURN value=1"),
+            _gs("        tag=STEP value=MAIN_ACTION"),
+            _gs("    Player EntityID=2 PlayerID=1 GameAccountId=[hi=1 lo=1]"),
+            _gs("        tag=RESOURCES value=3"),
+            _gs("        tag=PLAYER_TECH_LEVEL value=1"),
+            _gs("    Player EntityID=3 PlayerID=2 GameAccountId=[hi=0 lo=0]"),
+            _gs("PlayerID=1, PlayerName=TestHero", "GameState.DebugPrintGame"),
+            _gs("PlayerID=2, PlayerName=Bartender Bob", "GameState.DebugPrintGame"),
+            _gs("FULL_ENTITY - Creating ID=64 CardID=TB_BaconShop_HERO_PH"),
+            _gs("    tag=CONTROLLER value=1"),
+            _gs("    tag=CARDTYPE value=HERO"),
+            _gs("    tag=HEALTH value=30"),
+            _gs("    tag=ZONE value=PLAY"),
+            _gs("FULL_ENTITY - Creating ID=70 CardID=CFM_315"),
+            _gs("    tag=CONTROLLER value=2"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs("    tag=ATK value=1"),
+            _gs("    tag=HEALTH value=1"),
+            _gs("    tag=COST value=3"),
+            _gs("    tag=ZONE value=PLAY"),
+            _gs("    tag=ZONE_POSITION value=1"),
+        ]
+    ) + "\n"
+    live_log.write_text(placeholder_start, encoding="utf-8")
+
+    class _EliminationMockHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            user_content = body["messages"][-1]["content"]
+            user_text = (
+                "\n".join(b["text"] for b in user_content if b.get("type") == "text")
+                if isinstance(user_content, list)
+                else str(user_content)
+            )
+            if "Current UI phase:" in user_text:
+                content = (
+                    "<think>End-of-match crest showing 第七名 and +0.</think>\n"
+                    "<screen>GAME_OVER</screen>\n"
+                    "<ui_action>CLICK 0.20 0.50</ui_action>"
+                )
+            else:
+                content = (
+                    "<think>Buy minion to build board.</think>\n<action>0</action>"
+                )
+            payload = {
+                "id": f"chatcmpl-elim-{uuid.uuid4().hex[:8]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.get("model", "default"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                        "logprobs": {"content": []},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 40,
+                    "completion_tokens": 10,
+                    "total_tokens": 50,
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    elim_srv = ThreadingHTTPServer(("127.0.0.1", 0), _EliminationMockHandler)
+    elim_port = elim_srv.server_address[1]
+    elim_thread = threading.Thread(target=elim_srv.serve_forever, daemon=True)
+    elim_thread.start()
+
+    db_path = tmp_path / "live_elim.sqlite3"
+    remote_posts: list[tuple[str, str, dict[str, Any]]] = []
+    live_turn_count_before_finalize = {"count": 0}
+
+    def _remote_capture(request: httpx.Request) -> httpx.Response:
+        table = request.url.path.rsplit("/", 1)[-1]
+        remote_posts.append(
+            (request.method, table, json.loads(request.content.decode("utf-8")))
+        )
+        return httpx.Response(201)
+
+    class _ElimExecutor(DryRunExecutor):
+        def __init__(self, path: Path):
+            super().__init__()
+            self.path = path
+            self.dismiss_clicks: list[tuple[float, float]] = []
+            self._in_match = False
+
+        async def click(self, x: float, y: float) -> Any:
+            res = await super().click(x, y)
+            if not self._in_match:
+                self.dismiss_clicks.append((x, y))
+            return res
+
+        async def execute_action(self, action: Any, state: Any) -> Any:
+            self._in_match = True
+            try:
+                res = await super().execute_action(action, state)
+            finally:
+                self._in_match = False
+            # Resolve real hero + record 7th place + enter frozen fatal combat
+            # (NO STATE=COMPLETE and NO PLAYSTATE=LOST!)
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    "\n".join(
+                        [
+                            _gs(
+                                "FULL_ENTITY - Creating ID=103 "
+                                "CardID=TB_BaconShop_HERO_70"
+                            ),
+                            _gs("    tag=CONTROLLER value=1"),
+                            _gs("    tag=CARDTYPE value=HERO"),
+                            _gs("    tag=HEALTH value=30"),
+                            _gs("    tag=ZONE value=PLAY"),
+                            _gs("TAG_CHANGE Entity=TestHero tag=HERO_ENTITY value=103"),
+                            _gs(
+                                "TAG_CHANGE Entity=[entityName=Mr. Bigglesworth "
+                                "id=103 zone=PLAY zonePos=0 "
+                                "cardId=TB_BaconShop_HERO_70 player=1] "
+                                "tag=PLAYER_LEADERBOARD_PLACE value=7"
+                            ),
+                            _gs(
+                                "TAG_CHANGE Entity=TestHero tag=BACON_IN_COMBAT value=1"
+                            ),
+                        ]
+                    )
+                    + "\n"
+                )
+            return res
+
+    async def _run_elim_match() -> dict[str, float]:
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(_remote_capture))
+        tel = SupabaseTelemetryClient(
+            db_path,
+            supabase_url="https://example.supabase.co",
+            service_role_key="test-key",
+            http_client=mock_http,
+        )
+        tailer = PowerLogTailer(live_log, poll_interval_s=0.01, from_end=False)
+        ex = _ElimExecutor(live_log)
+        ctrl = DuplexStreamController(ex, tailer=tailer, capture_hz=20.0)
+        agent = BattlegroundsAgent(
+            executor=ex,
+            tailer=tailer,
+            telemetry=tel,
+            duplex_enabled=True,
+            duplex_controller=ctrl,
+            visual_ui_grounding=True,
+            action_settle_s=0.02,
+            power_idle_check_s=0.08,
+        )
+        # Spy on _finalize_match to verify bg_turns was ALREADY populated mid-match!
+        orig_finalize = agent._finalize_match
+
+        async def _spy_finalize(**kwargs: Any) -> dict[str, float]:
+            with sqlite3.connect(db_path) as conn:
+                live_turn_count_before_finalize["count"] = int(
+                    conn.execute("SELECT COUNT(*) FROM bg_turns").fetchone()[0]
+                )
+            return await orig_finalize(**kwargs)
+
+        agent._finalize_match = _spy_finalize  # type: ignore[method-assign]
+        try:
+            rewards = await agent.run(
+                {"mode": "vm"},
+                base_url=f"http://127.0.0.1:{elim_port}/v1",
+                api_key="test-key",
+            )
+            # Dismissed GAME_OVER crest with two clicks at (0.20, 0.50)
+            assert len(ex.dismiss_clicks) == 2
+            gx, gy = GAME_OVER_CONTINUE_COORDS
+            for cx, cy in ex.dismiss_clicks:
+                nx = (cx - ex.geometry.offset_x) / ex.geometry.width
+                ny = (cy - ex.geometry.offset_y) / ex.geometry.height
+                assert nx == pytest.approx(gx, abs=0.01)
+                assert ny == pytest.approx(gy, abs=0.01)
+            assert agent.last_match_summary is not None
+            assert agent.last_match_summary.placement == 7
+            assert agent.last_match_summary.hero_card_id == "TB_BaconShop_HERO_70"
+            return rewards
+        finally:
+            await tel.aclose()
+            await mock_http.aclose()
+
+    try:
+        rewards = asyncio.run(_run_elim_match())
+    finally:
+        elim_srv.shutdown()
+        elim_srv.server_close()
+        elim_thread.join(timeout=5)
+
+    assert len(rewards) == 1
+    assert live_turn_count_before_finalize["count"] == 1
+    # Verify SQLite has 1 non-duplicated bg_turns row and resolved hero in bg_matches
+    with sqlite3.connect(db_path) as conn:
+        turns_rows = conn.execute(
+            "SELECT think_text, step_reward FROM bg_turns"
+        ).fetchall()
+        assert len(turns_rows) == 1
+        assert "Buy minion" in turns_rows[0][0]
+        match_row = conn.execute(
+            "SELECT hero_card_id, placement, ended_at FROM bg_matches"
+        ).fetchone()
+        assert match_row is not None
+        assert match_row[0] == "TB_BaconShop_HERO_70"
+        assert match_row[1] == 7
+        assert match_row[2] is not None
+    # Verify Supabase received live POST bg_turns and PATCH bg_turns (no duplicate POST)
+    turn_posts = [p for p in remote_posts if p[0] == "POST" and p[1] == "bg_turns"]
+    turn_patches = [p for p in remote_posts if p[0] == "PATCH" and p[1] == "bg_turns"]
+    assert len(turn_posts) == 1
+    assert len(turn_patches) == 1
+    # Verify bg_matches was updated as soon as real hero resolved
+    match_posts = [p[2] for p in remote_posts if p[1] == "bg_matches"]
+    assert any(m.get("hero_card_id") == "TB_BaconShop_HERO_70" for m in match_posts)
+
 
 
 

@@ -84,7 +84,7 @@ BATTLEGROUNDS_MENU_COORDS: tuple[float, float] = (0.50, 0.375)
 BG_INTRO_GO_COORDS: tuple[float, float] = (0.70, 0.90)
 BG_LOBBY_PLAY_COORDS: tuple[float, float] = (0.805, 0.795)
 HERO_CONFIRM_COORDS: tuple[float, float] = (0.50, 0.77)
-GAME_OVER_CONTINUE_COORDS: tuple[float, float] = (0.50, 0.55)
+GAME_OVER_CONTINUE_COORDS: tuple[float, float] = (0.20, 0.50)
 TUTORIAL_OK_COORDS: tuple[float, float] = (0.50, 0.72)
 SAFE_BACK_COORDS: tuple[float, float] = (0.91, 0.92)
 DANGER_ZONE_MIN_Y: float = 0.78
@@ -105,8 +105,9 @@ VISUAL_UI_SYSTEM_PROMPT = (
     "(炉石传说 / 酒馆战棋 / 竞技场 / 其他模式).\n"
     "- HERO_SELECT: Battlegrounds hero selection showing 2-4 hero portraits "
     "and a Confirm (确认) button.\n"
-    "- GAME_OVER: Post-match victory/defeat placement banner or rating-change screen "
-    "(点击继续 / Click to Continue).\n"
+    "- GAME_OVER: Desaturated end-of-match placement crest or victory/defeat banner "
+    "showing 第一名..第八名 / 1st..8th / +0 / +XP / 点击继续 / Click to Continue. "
+    "State the placement number in <think> if visible.\n"
     "- TUTORIAL_POPUP: Modal Battlegrounds tutorial dialog box with a centered "
     "好！ / OK / 继续 button.\n"
     "- POPUP: Other modal dialog, reconnect banner, or reward claim overlay.\n"
@@ -130,6 +131,39 @@ VISUAL_UI_SYSTEM_PROMPT = (
     "<screen>POPUP</screen>\n"
     "<ui_action>WAIT</ui_action>"
 )
+
+_CN_PLACEMENTS: dict[str, int] = {
+    "一": 1,
+    "二": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+}
+_CN_PLACE_RE = re.compile(r"第\s*([一二三四五六七八1-8])\s*名")
+_EN_ORDINAL_RE = re.compile(r"\b([1-8])(?:st|nd|rd|th)\b", re.IGNORECASE)
+_EN_PLACE_RE = re.compile(
+    r"(?:place|rank|finished|placed)\s*#?\s*([1-8])\b", re.IGNORECASE
+)
+
+
+def extract_placement_from_text(text: str) -> int | None:
+    """Extract a Battlegrounds placement (1..8) from VLM `<think>` or OCR text."""
+    if not text:
+        return None
+    m_cn = _CN_PLACE_RE.search(text)
+    if m_cn:
+        tok = m_cn.group(1)
+        return _CN_PLACEMENTS.get(tok, int(tok) if tok.isdigit() else None)
+    m_ord = _EN_ORDINAL_RE.search(text)
+    if m_ord:
+        return int(m_ord.group(1))
+    m_en = _EN_PLACE_RE.search(text)
+    if m_en:
+        return int(m_en.group(1))
+    return None
 
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 _THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
@@ -1242,8 +1276,23 @@ class DuplexStreamController:
                 except Exception:
                     pass
 
-    async def ensure_latest_frame(self) -> BufferedFrame | None:
-        """Return latest buffered keyframe, capturing immediately if buffer is empty."""
+    async def ensure_latest_frame(self, *, force: bool = False) -> BufferedFrame | None:
+        """Return latest buffered keyframe, capturing immediately if empty or forced."""
+        if force:
+            frame = await self.executor.capture_frame(
+                width=self.frame_width,
+                height=self.frame_height,
+                quality=self.jpeg_quality,
+            )
+            if frame is not None:
+                self.frames_captured += 1
+                self.frames_accepted += 1
+                self.last_vision_latency_ms = float(frame.latency_ms)
+                return self.frame_buffer.push(
+                    frame,
+                    diff=self.last_frame_diff,
+                    scene_cut=False,
+                )
         latest = self.frame_buffer.latest()
         if latest is not None:
             return latest
@@ -1515,9 +1564,11 @@ class DuplexStreamController:
         temperature: float = 0.15,
         top_p: float = 0.9,
         repetition_penalty: float = 1.05,
+        force: bool = False,
+        execute: bool = True,
     ) -> dict[str, Any]:
         """Run one Visual UI Grounding step using the latest 640x360 keyframe."""
-        buffered = await self.ensure_latest_frame()
+        buffered = await self.ensure_latest_frame(force=force)
         if buffered is None:
             return {"ok": False, "error": "No frame available for visual UI grounding"}
         messages = build_visual_ui_prompt(
@@ -1562,6 +1613,23 @@ class DuplexStreamController:
         parsed = apply_lobby_safety_guardrail(parse_ui_action(content), phase=phase)
 
         stuck_recovery = False
+        if not execute:
+            self.last_think = parsed.think_text
+            overlay = ui_action_to_overlay(parsed)
+            return {
+                "ok": True,
+                "response_id": response.id,
+                "parsed": parsed,
+                "execution": None,
+                "overlay": overlay,
+                "think_text": parsed.think_text,
+                "screen": parsed.screen,
+                "guardrail_applied": parsed.guardrail_applied,
+                "stuck_recovery": False,
+                "latency_ms": latency_ms,
+                "visual_mode": "visual",
+            }
+
         if allow_screens is not None and parsed.screen not in allow_screens:
             # In-match popup-only check: never execute stray clicks outside allowed
             parsed = ParsedUIAction(

@@ -17,6 +17,7 @@ import argparse
 import asyncio
 import gc
 import json
+import logging
 import os
 import resource
 import secrets
@@ -45,6 +46,8 @@ from nano_areal.battlegrounds.telemetry import (
     normalize_telemetry_algorithm,
 )
 from nano_areal.engine.proxy import OpenAIProxyServer, OpenAIProxyWorkflow
+
+logger = logging.getLogger(__name__)
 
 ALGORITHM_MAP: dict[str, str] = {
     "grpo": "grpo",
@@ -669,6 +672,13 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                 break
 
             # Phase 2: Sequential bounded LoRA training update (inference is OFF)
+            logger.info(
+                "Starting %s training step %d (%d trajectories, placements=%s)",
+                args.algorithm,
+                training_step + 1,
+                len(collected_trajectories),
+                cycle_placements,
+            )
             await telemetry.upsert_agent_status(
                 phase="training",
                 is_live=True,
@@ -732,6 +742,17 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
             )
             summary["cycles_completed"] = cycle
             summary["training_steps"].append(step_row)
+            logger.info(
+                "Training step %d complete: policy=%s loss=%.4f avg_reward=%.4f "
+                "avg_placement=%s duration=%.1fs peak_mem=%.2fGB",
+                training_step,
+                new_label,
+                train_stats["policy_loss"],
+                train_stats["avg_reward"],
+                avg_place,
+                train_stats["duration_seconds"],
+                train_stats["peak_memory_gb"],
+            )
             print(
                 json.dumps({"event": "training_step_complete", **step_row}), flush=True
             )
@@ -858,10 +879,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     if args.update_every_matches < 1:
         parser.error("--update-every-matches must be >= 1")
+    logger.info(
+        "Starting Battlegrounds online RL runner: mode=%s algorithm=%s "
+        "duplex=%s multimodal_train=%s update_every_matches=%d max_cycles=%d",
+        args.mode,
+        args.algorithm,
+        args.duplex,
+        args.multimodal_train,
+        args.update_every_matches,
+        args.max_cycles,
+    )
     result = asyncio.run(run_online_rl(args))
     print(json.dumps(result, indent=2), flush=True)
     return 0

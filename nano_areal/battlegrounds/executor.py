@@ -260,7 +260,7 @@ class BoardGeometry:
     def board_drop_slot(self, insert_pos_1based: int, current_count: int) -> Point:
         """Drop target for playing a minion at 1-based position `insert_pos_1based`."""
         if current_count <= 0:
-            return self._pt(640.0, 420.0)
+            return self._pt(640.0, 403.2)
         n = min(current_count, 7)
         spacing = 110.0 if n <= 6 else 98.0
         left_edge = 640.0 - ((n - 1) * spacing) / 2.0
@@ -271,7 +271,7 @@ class BoardGeometry:
         else:
             x = left_edge + (insert_pos_1based - 1.5) * spacing
         x = max(230.0, min(1050.0, x))
-        return self._pt(x, 420.0)
+        return self._pt(x, 403.2)
 
     def hand_slot(self, index: int, count: int) -> Point:
         """Center coordinate of hand card `index` (0-based) for `count` in 1..10."""
@@ -280,7 +280,7 @@ class BoardGeometry:
         span = min(440.0, max(72.0, (n - 1) * 68.0))
         spacing = span / max(1, n - 1) if n > 1 else 0.0
         x = self._centered_x(index, n, center_x=615.0, spacing=spacing)
-        return self._pt(x, 675.0)
+        return self._pt(x, 669.6)
 
     def discover_slot(self, index: int, count: int) -> Point:
         """Center coordinate for discover / hero-select option `index` (0-based)."""
@@ -309,8 +309,8 @@ class BoardGeometry:
         return self._pt(640.0, 165.0)
 
     def hand_buy_drop_zone(self) -> Point:
-        """Drag target over the player's hero/hand area to purchase a shop card."""
-        return self._pt(640.0, 620.0)
+        """Drop target over the player's hero portrait (0.50, 0.77) to buy a card."""
+        return self._pt(640.0, 554.4)
 
     def spell_cast_zone(self) -> Point:
         """Neutral board center target for untargeted spells."""
@@ -654,14 +654,14 @@ def action_to_commands(
         count = int(p.get("shop_count", max(1, len(state.shop))))
         src = geom.shop_slot(idx, count)
         dst = geom.hand_buy_drop_zone()
-        return [ExecutorCommand("drag", src.x, src.y, dst.x, dst.y, 260, action.label)]
+        return [ExecutorCommand("drag", src.x, src.y, dst.x, dst.y, 380, action.label)]
 
     if action.action_type == "SELL":
         idx = int(p.get("board_index", 0))
         count = int(p.get("board_count", max(1, len(state.board))))
         src = geom.board_slot(idx, count)
         dst = geom.bob_sell_zone()
-        return [ExecutorCommand("drag", src.x, src.y, dst.x, dst.y, 260, action.label)]
+        return [ExecutorCommand("drag", src.x, src.y, dst.x, dst.y, 380, action.label)]
 
     if action.action_type == "PLAY":
         h_idx = int(p.get("hand_index", 0))
@@ -674,7 +674,7 @@ def action_to_commands(
             dst = geom.board_drop_slot(int(p.get("board_pos", b_count + 1)), b_count)
         else:
             dst = geom.spell_cast_zone()
-        return [ExecutorCommand("drag", src.x, src.y, dst.x, dst.y, 280, action.label)]
+        return [ExecutorCommand("drag", src.x, src.y, dst.x, dst.y, 380, action.label)]
 
     if action.action_type == "REORDER":
         from_idx = int(p.get("from_index", 0))
@@ -682,7 +682,7 @@ def action_to_commands(
         count = int(p.get("board_count", max(2, len(state.board))))
         src = geom.board_slot(from_idx, count)
         dst = geom.board_slot(to_idx, count)
-        return [ExecutorCommand("drag", src.x, src.y, dst.x, dst.y, 240, action.label)]
+        return [ExecutorCommand("drag", src.x, src.y, dst.x, dst.y, 380, action.label)]
 
     if action.action_type == "UPGRADE":
         pt = geom.upgrade_button()
@@ -711,6 +711,8 @@ class BaseExecutor(ABC):
     """Abstract interface for Battlegrounds action executors."""
 
     mode: str = "base"
+    click_pickup_drop: bool = False
+    pickup_drop_delay_s: float = 0.18
 
     def __init__(self, geometry: BoardGeometry | None = None):
         self.geometry = geometry or BoardGeometry()
@@ -724,6 +726,39 @@ class BaseExecutor(ABC):
         for cmd in commands:
             if cmd.kind == "click":
                 last_result = await self.click(cmd.x1, cmd.y1)
+            elif self.click_pickup_drop and action.action_type in (
+                "BUY",
+                "PLAY",
+                "SELL",
+            ):
+                assert cmd.x2 is not None and cmd.y2 is not None
+                pick_res = await self.click(cmd.x1, cmd.y1)
+                if not pick_res.ok:
+                    return ExecutionResult(
+                        ok=False,
+                        mode=self.mode,
+                        latency_ms=(time.monotonic() - t0) * 1000.0,
+                        commands=commands,
+                        detail=pick_res.detail,
+                        error=pick_res.error,
+                        interrupted=pick_res.interrupted,
+                    )
+                if self.pickup_drop_delay_s > 0:
+                    await asyncio.sleep(self.pickup_drop_delay_s)
+                last_result = await self.click(cmd.x2, cmd.y2)
+                if last_result.ok:
+                    last_result.detail = {
+                        **last_result.detail,
+                        "pickup_drop": True,
+                        "normalized_overlay": normalize_overlay(
+                            cmd,
+                            self.geometry,
+                            label=action.label,
+                            interrupted=bool(
+                                pick_res.interrupted or last_result.interrupted
+                            ),
+                        ),
+                    }
             else:
                 assert cmd.x2 is not None and cmd.y2 is not None
                 last_result = await self.drag(
@@ -814,6 +849,7 @@ class VMHttpExecutor(BaseExecutor):
     """Forwards click/drag/screenshot over HTTP to `scripts/bg_vm_executor.py`."""
 
     mode = "vm"
+    click_pickup_drop = True
 
     def __init__(
         self,
@@ -1007,6 +1043,7 @@ class LocalMacExecutor(BaseExecutor):
     """Local macOS executor using Quartz CGEvent with Bezier motion & idle guard."""
 
     mode = "local"
+    click_pickup_drop = True
 
     def __init__(
         self,

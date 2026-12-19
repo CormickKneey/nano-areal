@@ -633,6 +633,45 @@ class SupabaseTelemetryClient:
         await self._push_remote("bg_turns", payload, method="POST", upsert=False)
         return payload
 
+    async def update_turn_reward(
+        self,
+        *,
+        match_id: str,
+        turn: int,
+        step_idx: int,
+        combat_hp_delta: int,
+        step_reward: float,
+    ) -> dict[str, Any]:
+        """Patch combat delta and final reward onto an already-persisted live turn."""
+        patch = {
+            "match_id": match_id,
+            "combat_hp_delta": int(combat_hp_delta),
+            "step_reward": round(float(step_reward), 4),
+        }
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE bg_turns
+                SET combat_hp_delta = ?, step_reward = ?
+                WHERE match_id = ? AND turn = ? AND step_idx = ?
+                """,
+                (
+                    patch["combat_hp_delta"],
+                    patch["step_reward"],
+                    match_id,
+                    int(turn),
+                    int(step_idx),
+                ),
+            )
+            conn.commit()
+        query = (
+            f"?match_id=eq.{match_id}&turn=eq.{int(turn)}&step_idx=eq.{int(step_idx)}"
+        )
+        await self._push_remote(
+            "bg_turns", patch, method="PATCH", upsert=False, query=query
+        )
+        return patch
+
     async def insert_training_step(
         self,
         *,
