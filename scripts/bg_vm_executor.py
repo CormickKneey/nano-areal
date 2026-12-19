@@ -25,6 +25,7 @@ import json
 import math
 import os
 import random
+import signal
 import subprocess
 import sys
 import threading
@@ -539,6 +540,7 @@ class PointerBackend:
 
 class VMExecutorHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
+    daemon_threads = True
 
     def __init__(
         self,
@@ -739,6 +741,16 @@ def main() -> int:
         ),
         flush=True,
     )
+    shutdown_started = threading.Event()
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        if not shutdown_started.is_set():
+            shutdown_started.set()
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:

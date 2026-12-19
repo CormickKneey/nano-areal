@@ -28,6 +28,7 @@ DEFAULT_BUNDLE_ID = "tech.cormick.bg-executor"
 DEFAULT_APP_NAME = "BGExecutor"
 DEFAULT_VENV_PYTHON = Path("/Volumes/workspace/github/nano-areal/.venv/bin/python")
 DEFAULT_OUT_PATH = Path("/Volumes/workspace/bg-rl-live/BGExecutor.app")
+DEFAULT_LOG_PATH = "/tmp/bg-executor.log"
 
 
 def _c_escape(value: str) -> str:
@@ -37,6 +38,383 @@ def _c_escape(value: str) -> str:
         .replace("\n", "\\n")
         .replace("\r", "\\r")
     )
+
+
+def _render_objc_cocoa_host(
+    *,
+    python_path: str,
+    script_path: str,
+    repo_root: str,
+    default_host: str,
+    default_port: int,
+    log_path: str = DEFAULT_LOG_PATH,
+) -> str:
+    """Render native Objective-C Cocoa menu-bar host app source.
+
+    Runs a real `NSApplication` run loop with an `NSStatusBar` menu bar item and
+    spawns `scripts/bg_vm_executor.py` as a child `NSTask` so macOS LaunchServices
+    never marks `BGExecutor.app` as "Not Responding" and `BGExecutor.app` stays
+    the TCC Responsible Process for Accessibility and Screen Recording grants.
+    """
+    return f'''#import <Cocoa/Cocoa.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <fcntl.h>
+#import <signal.h>
+#import <unistd.h>
+
+@interface BGExecutorAppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate>
+@property (nonatomic, copy) NSString *pythonPath;
+@property (nonatomic, copy) NSString *scriptPath;
+@property (nonatomic, copy) NSString *repoRoot;
+@property (nonatomic, copy) NSString *host;
+@property (nonatomic, copy) NSString *port;
+@property (nonatomic, copy) NSString *logPath;
+@property (nonatomic, strong) NSArray<NSString *> *extraArgs;
+@property (nonatomic, strong) NSStatusItem *statusItem;
+@property (nonatomic, strong) NSMenuItem *statusHeaderItem;
+@property (nonatomic, strong) NSMenuItem *permissionsItem;
+@property (nonatomic, strong) NSTask *executorTask;
+@property (nonatomic, strong) NSFileHandle *logFileHandle;
+@property (nonatomic, strong) NSTimer *refreshTimer;
+@property (nonatomic, strong) dispatch_source_t sigtermSource;
+@property (nonatomic, strong) dispatch_source_t sigintSource;
+- (instancetype)initWithArgc:(int)argc
+                        argv:(const char * _Nonnull const * _Nonnull)argv;
+@end
+
+@implementation BGExecutorAppDelegate
+
+- (instancetype)initWithArgc:(int)argc
+                        argv:(const char * _Nonnull const * _Nonnull)argv {{
+    self = [super init];
+    if (self != nil) {{
+        _pythonPath = @"{_c_escape(python_path)}";
+        _scriptPath = @"{_c_escape(script_path)}";
+        _repoRoot = @"{_c_escape(repo_root)}";
+        _host = @"{_c_escape(default_host)}";
+        _port = @"{int(default_port)}";
+        _logPath = @"{_c_escape(log_path)}";
+
+        NSMutableArray<NSString *> *extra = [NSMutableArray array];
+        for (int i = 1; i < argc; ++i) {{
+            if (argv[i] == NULL) {{
+                continue;
+            }}
+            NSString *arg = [NSString stringWithUTF8String:argv[i]];
+            if (arg == nil || [arg hasPrefix:@"-psn_"]) {{
+                continue;
+            }}
+            if ([arg isEqualToString:@"--host"]
+                && (i + 1) < argc
+                && argv[i + 1] != NULL) {{
+                NSString *val = [NSString stringWithUTF8String:argv[++i]];
+                if (val != nil && val.length > 0) {{
+                    _host = val;
+                }}
+                continue;
+            }}
+            if ([arg isEqualToString:@"--port"]
+                && (i + 1) < argc
+                && argv[i + 1] != NULL) {{
+                NSString *val = [NSString stringWithUTF8String:argv[++i]];
+                if (val != nil && val.length > 0) {{
+                    _port = val;
+                }}
+                continue;
+            }}
+            if ([arg isEqualToString:@"--log-path"]
+                && (i + 1) < argc
+                && argv[i + 1] != NULL) {{
+                NSString *val = [NSString stringWithUTF8String:argv[++i]];
+                if (val != nil && val.length > 0) {{
+                    _logPath = val;
+                }}
+                continue;
+            }}
+            [extra addObject:arg];
+        }}
+        _extraArgs = [extra copy];
+    }}
+    return self;
+}}
+
+- (void)setupStatusBarMenu {{
+    NSStatusBar *bar = [NSStatusBar systemStatusBar];
+    self.statusItem = [bar statusItemWithLength:NSVariableStatusItemLength];
+    if (self.statusItem.button != nil) {{
+        self.statusItem.button.title = @"BG";
+        self.statusItem.button.toolTip = @"BGExecutor — Battlegrounds RL Executor";
+    }}
+
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"BGExecutor"];
+    menu.autoenablesItems = NO;
+    menu.delegate = self;
+
+    self.statusHeaderItem = [[NSMenuItem alloc] initWithTitle:@"BGExecutor"
+                                                       action:nil
+                                                keyEquivalent:@""];
+    self.statusHeaderItem.enabled = NO;
+    [menu addItem:self.statusHeaderItem];
+
+    self.permissionsItem = [[NSMenuItem alloc] initWithTitle:@"Permissions: Checking..."
+                                                      action:nil
+                                               keyEquivalent:@""];
+    self.permissionsItem.enabled = NO;
+    [menu addItem:self.permissionsItem];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *axItem = [[NSMenuItem alloc]
+        initWithTitle:@"Request Accessibility Permission..."
+               action:@selector(requestAccessibilityPermission:)
+        keyEquivalent:@""];
+    axItem.target = self;
+    [menu addItem:axItem];
+
+    NSMenuItem *screenItem = [[NSMenuItem alloc]
+        initWithTitle:@"Request Screen Recording Permission..."
+               action:@selector(requestScreenRecordingPermission:)
+        keyEquivalent:@""];
+    screenItem.target = self;
+    [menu addItem:screenItem];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *restartItem = [[NSMenuItem alloc]
+        initWithTitle:@"Restart Executor"
+               action:@selector(restartExecutor:)
+        keyEquivalent:@"r"];
+    restartItem.target = self;
+    [menu addItem:restartItem];
+
+    NSMenuItem *quitItem = [[NSMenuItem alloc]
+        initWithTitle:@"Quit BGExecutor"
+               action:@selector(quitApp:)
+        keyEquivalent:@"q"];
+    quitItem.target = self;
+    [menu addItem:quitItem];
+
+    self.statusItem.menu = menu;
+}}
+
+- (void)refreshStatusUI {{
+    BOOL running = (self.executorTask != nil && self.executorTask.isRunning);
+    BOOL axTrusted = AXIsProcessTrusted() ? YES : NO;
+    BOOL screenTrusted = CGPreflightScreenCaptureAccess() ? YES : NO;
+
+    if (self.statusItem.button != nil) {{
+        self.statusItem.button.title = running ? @"BG ●" : @"BG";
+    }}
+
+    if (running) {{
+        self.statusHeaderItem.title = [NSString stringWithFormat:
+            @"BGExecutor (%@:%@) — Running (PID %d)",
+            self.host, self.port, self.executorTask.processIdentifier];
+    }} else {{
+        self.statusHeaderItem.title = [NSString stringWithFormat:
+            @"BGExecutor (%@:%@) — Stopped",
+            self.host, self.port];
+    }}
+
+    self.permissionsItem.title = [NSString stringWithFormat:
+        @"Accessibility: %@ | Screen Recording: %@",
+        axTrusted ? @"OK" : @"Missing",
+        screenTrusted ? @"OK" : @"Missing"];
+}}
+
+- (void)stopExecutorTask {{
+    NSTask *task = self.executorTask;
+    self.executorTask = nil;
+    if (task != nil && task.isRunning) {{
+        task.terminationHandler = nil;
+        [task terminate];
+        for (int i = 0; i < 30 && task.isRunning; ++i) {{
+            usleep(50000);
+        }}
+        if (task.isRunning) {{
+            kill(task.processIdentifier, SIGKILL);
+            [task waitUntilExit];
+        }}
+    }}
+    self.logFileHandle = nil;
+}}
+
+- (void)launchExecutorTask {{
+    [self stopExecutorTask];
+
+    int fd = open([self.logPath fileSystemRepresentation],
+                  O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {{
+        self.logFileHandle = [[NSFileHandle alloc] initWithFileDescriptor:fd
+                                                           closeOnDealloc:YES];
+    }} else {{
+        self.logFileHandle = nil;
+    }}
+
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:self.pythonPath];
+    task.currentDirectoryURL = [NSURL fileURLWithPath:self.repoRoot];
+
+    NSMutableArray<NSString *> *args = [NSMutableArray arrayWithArray:@[
+        self.scriptPath,
+        @"--host", self.host,
+        @"--port", self.port,
+    ]];
+    if (self.extraArgs.count > 0) {{
+        [args addObjectsFromArray:self.extraArgs];
+    }}
+    task.arguments = args;
+
+    NSMutableDictionary<NSString *, NSString *> *env =
+        [[[NSProcessInfo processInfo] environment] mutableCopy];
+    NSString *existingPyPath = env[@"PYTHONPATH"];
+    if (existingPyPath != nil && existingPyPath.length > 0) {{
+        env[@"PYTHONPATH"] = [NSString stringWithFormat:@"%@:%@",
+                              self.repoRoot, existingPyPath];
+    }} else {{
+        env[@"PYTHONPATH"] = self.repoRoot;
+    }}
+    env[@"PYTHONUNBUFFERED"] = @"1";
+    task.environment = env;
+
+    if (self.logFileHandle != nil) {{
+        task.standardOutput = self.logFileHandle;
+        task.standardError = self.logFileHandle;
+    }}
+
+    __weak typeof(self) weakSelf = self;
+    task.terminationHandler = ^(NSTask *terminatedTask) {{
+        dispatch_async(dispatch_get_main_queue(), ^{{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) {{
+                return;
+            }}
+            if (strongSelf.executorTask == terminatedTask) {{
+                strongSelf.executorTask = nil;
+            }}
+            [strongSelf refreshStatusUI];
+        }});
+    }};
+
+    NSError *launchError = nil;
+    if ([task launchAndReturnError:&launchError]) {{
+        self.executorTask = task;
+    }} else {{
+        NSLog(@"BGExecutor failed to launch child python process: %@", launchError);
+        if (self.logFileHandle != nil) {{
+            NSString *msg = [NSString stringWithFormat:
+                @"[BGExecutor] launch failed: %@\\n",
+                launchError.localizedDescription ?: @"unknown error"];
+            NSData *data = [msg dataUsingEncoding:NSUTF8StringEncoding];
+            if (data != nil) {{
+                NSError *writeErr = nil;
+                [self.logFileHandle writeData:data error:&writeErr];
+            }}
+        }}
+        self.executorTask = nil;
+    }}
+    [self refreshStatusUI];
+}}
+
+- (void)installSignalHandlers {{
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGINT, SIG_IGN);
+
+    __weak typeof(self) weakSelf = self;
+    self.sigtermSource = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(self.sigtermSource, ^{{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        [strongSelf stopExecutorTask];
+        [NSApp terminate:nil];
+    }});
+    dispatch_resume(self.sigtermSource);
+
+    self.sigintSource = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(self.sigintSource, ^{{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        [strongSelf stopExecutorTask];
+        [NSApp terminate:nil];
+    }});
+    dispatch_resume(self.sigintSource);
+}}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {{
+    (void)notification;
+    [self installSignalHandlers];
+    [self setupStatusBarMenu];
+    [self launchExecutorTask];
+    self.refreshTimer = [NSTimer scheduledTimerWithTimeInterval:5.0
+                                                         target:self
+                                                       selector:@selector(refreshStatusUI)
+                                                       userInfo:nil
+                                                        repeats:YES];
+}}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender
+                    hasVisibleWindows:(BOOL)flag {{
+    (void)sender;
+    (void)flag;
+    [self refreshStatusUI];
+    return NO;
+}}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {{
+    (void)notification;
+    [self.refreshTimer invalidate];
+    self.refreshTimer = nil;
+    [self stopExecutorTask];
+}}
+
+- (void)menuWillOpen:(NSMenu *)menu {{
+    (void)menu;
+    [self refreshStatusUI];
+}}
+
+- (void)requestAccessibilityPermission:(id)sender {{
+    (void)sender;
+    NSDictionary *options = @{{(__bridge id)kAXTrustedCheckOptionPrompt: @YES}};
+    (void)AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+    [self refreshStatusUI];
+    [self performSelector:@selector(refreshStatusUI) withObject:nil afterDelay:1.0];
+}}
+
+- (void)requestScreenRecordingPermission:(id)sender {{
+    (void)sender;
+    (void)CGRequestScreenCaptureAccess();
+    [self refreshStatusUI];
+    [self performSelector:@selector(refreshStatusUI) withObject:nil afterDelay:1.0];
+}}
+
+- (void)restartExecutor:(id)sender {{
+    (void)sender;
+    [self stopExecutorTask];
+    [self launchExecutorTask];
+    [self refreshStatusUI];
+}}
+
+- (void)quitApp:(id)sender {{
+    (void)sender;
+    [self stopExecutorTask];
+    [NSApp terminate:nil];
+}}
+
+@end
+
+int main(int argc, const char *argv[]) {{
+    @autoreleasepool {{
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        BGExecutorAppDelegate *delegate =
+            [[BGExecutorAppDelegate alloc] initWithArgc:argc argv:argv];
+        [app setDelegate:delegate];
+        [app run];
+    }}
+    return 0;
+}}
+'''
 
 
 def _render_c_stub(
@@ -170,6 +548,7 @@ def build_bg_executor_app(
     app_name: str = DEFAULT_APP_NAME,
     host: str = "127.0.0.1",
     port: int = 8765,
+    log_path: str = DEFAULT_LOG_PATH,
     use_shell_stub: bool = False,
     codesign: bool = True,
 ) -> dict[str, Any]:
@@ -208,8 +587,46 @@ def build_bg_executor_app(
     executable_path = macos_dir / app_name
     clang = None if use_shell_stub else shutil.which("clang")
     compiled_macho = False
+    compiled_cocoa = False
 
-    if clang:
+    if clang and sys.platform == "darwin":
+        objc_source = _render_objc_cocoa_host(
+            python_path=str(resolved_python),
+            script_path=str(resolved_script),
+            repo_root=str(resolved_root),
+            default_host=host,
+            default_port=port,
+            log_path=str(log_path),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_file = Path(tmpdir) / "bg_executor_host.m"
+            src_file.write_text(objc_source, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    clang,
+                    "-O2",
+                    "-fobjc-arc",
+                    "-Wall",
+                    "-Wextra",
+                    "-framework",
+                    "Cocoa",
+                    "-framework",
+                    "ApplicationServices",
+                    "-framework",
+                    "CoreGraphics",
+                    str(src_file),
+                    "-o",
+                    str(executable_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0 and executable_path.is_file():
+                compiled_macho = _is_macho_binary(executable_path)
+                compiled_cocoa = compiled_macho
+
+    if clang and not compiled_macho:
         c_source = _render_c_stub(
             python_path=str(resolved_python),
             script_path=str(resolved_script),
@@ -268,11 +685,13 @@ def build_bg_executor_app(
         "executable": str(executable_path),
         "bundle_id": bundle_id,
         "is_macho": compiled_macho,
+        "cocoa_host": compiled_cocoa,
         "signed": signed,
         "python_path": str(resolved_python),
         "script_path": str(resolved_script),
         "host": host,
         "port": int(port),
+        "log_path": str(log_path),
     }
 
 
@@ -300,9 +719,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument(
+        "--log-path",
+        default=DEFAULT_LOG_PATH,
+        help="Stdout/stderr log file path for the child bg_vm_executor.py process",
+    )
+    parser.add_argument(
         "--use-shell-stub",
         action="store_true",
-        help="Emit a shell launcher instead of compiling a Mach-O stub with clang",
+        help="Emit a shell launcher instead of compiling a Mach-O host binary",
     )
     parser.add_argument(
         "--no-codesign",
@@ -322,6 +746,7 @@ def main(argv: list[str] | None = None) -> int:
         bundle_id=args.bundle_id,
         host=args.host,
         port=args.port,
+        log_path=args.log_path,
         use_shell_stub=args.use_shell_stub,
         codesign=not args.no_codesign,
     )
