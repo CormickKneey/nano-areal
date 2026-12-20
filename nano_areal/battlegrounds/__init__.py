@@ -113,6 +113,8 @@ from nano_areal.battlegrounds.telemetry import (
     SupabaseTelemetryClient,
     normalize_agent_phase,
     normalize_telemetry_algorithm,
+    read_live_stream_url,
+    validate_live_stream_url,
 )
 
 __all__ = [
@@ -212,8 +214,10 @@ __all__ = [
     "parse_ui_action",
     "placement_reward",
     "read_jsonl_records",
+    "read_live_stream_url",
     "sanitize_match_id",
     "turn_bucket",
     "ui_action_to_overlay",
     "validate_bilibili_room_id",
+    "validate_live_stream_url",
 ]

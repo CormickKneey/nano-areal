@@ -58,7 +58,10 @@ from nano_areal.battlegrounds.state_prompt import (
     generate_legal_actions,
     parse_decision,
 )
-from nano_areal.battlegrounds.telemetry import SupabaseTelemetryClient
+from nano_areal.battlegrounds.telemetry import (
+    SupabaseTelemetryClient,
+    read_live_stream_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -450,6 +453,8 @@ class BattlegroundsAgent(AgentBase):
         training_step: int = 0,
         stream_youtube_id: str | None = None,
         stream_bilibili_room: str | None = None,
+        stream_url_file: Path | str | None = None,
+        stream_live_url: str | None = None,
         max_prompt_tokens: int = 1200,
         max_output_tokens: int = 150,
         max_steps_per_turn: int = 12,
@@ -494,10 +499,10 @@ class BattlegroundsAgent(AgentBase):
         self.training_step = training_step
         self.stream_youtube_id = stream_youtube_id
         self.stream_bilibili_room = validate_bilibili_room_id(stream_bilibili_room)
-        self._stream_telemetry = build_stream_telemetry(
-            bilibili_room_id=self.stream_bilibili_room,
-            youtube_video_id=self.stream_youtube_id,
+        self.stream_url_file: Path | None = (
+            Path(stream_url_file) if stream_url_file is not None else None
         )
+        self.stream_live_url = stream_live_url
         self.max_prompt_tokens = max_prompt_tokens
         self.max_output_tokens = max_output_tokens
         self.max_steps_per_turn = max_steps_per_turn
@@ -640,6 +645,18 @@ class BattlegroundsAgent(AgentBase):
             )
         return self._active_controller
 
+    @property
+    def _stream_telemetry(self) -> dict[str, Any] | None:
+        return self._current_stream_telemetry()
+
+    def _current_stream_telemetry(self) -> dict[str, Any] | None:
+        live_url = read_live_stream_url(self.stream_url_file, self.stream_live_url)
+        return build_stream_telemetry(
+            bilibili_room_id=self.stream_bilibili_room,
+            youtube_video_id=self.stream_youtube_id,
+            live_mjpeg_url=live_url,
+        )
+
     def _attach_duplex_snapshot(
         self,
         snapshot: dict[str, Any],
@@ -649,8 +666,9 @@ class BattlegroundsAgent(AgentBase):
         overlay: dict[str, Any] | None = None,
         last_think: str | None = None,
     ) -> dict[str, Any]:
+        stream_telemetry = self._current_stream_telemetry()
         if controller is None:
-            if self._stream_telemetry is None:
+            if stream_telemetry is None:
                 return snapshot
             enriched = dict(snapshot)
             enriched["duplex"] = build_duplex_telemetry(
@@ -659,7 +677,7 @@ class BattlegroundsAgent(AgentBase):
                 multimodal_train=self.multimodal_train,
                 visual_mode="text",
                 last_think=last_think if last_think is not None else self._last_think,
-                stream=self._stream_telemetry,
+                stream=stream_telemetry,
             )
             return enriched
         enriched = dict(snapshot)
@@ -676,7 +694,7 @@ class BattlegroundsAgent(AgentBase):
             visual_mode=mode,
             overlay=overlay,
             last_think=effective_think,
-            stream=self._stream_telemetry,
+            stream=stream_telemetry,
         )
         return enriched
 
