@@ -13,13 +13,17 @@ pushes whenever `SUPABASE_URL` or `SUPABASE_SERVICE_ROLE_KEY` are unset.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
+import re
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -171,6 +175,102 @@ def _json_dump(value: Any) -> str | None:
     if value is None:
         return None
     return json.dumps(value, ensure_ascii=False)
+
+
+_LIVE_STREAM_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
+_LIVE_STREAM_ALLOWED_PATHS: tuple[str, ...] = ("/stream.mjpg", "/frame.jpg")
+_LIVE_STREAM_URL_LOCK = threading.Lock()
+_LIVE_STREAM_URL_CACHE: dict[str, tuple[int, int, int, str | None]] = {}
+
+
+def validate_live_stream_url(url: str | None) -> str | None:
+    """Validate a public HTTPS live-view URL (trycloudflare, cormick.tech, MJPEG/JPEG).
+
+    Returns the trimmed URL if valid, or ``None`` if empty or invalid.
+    """
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip()
+    if not cleaned:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https":
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not hostname or "." not in hostname or ".." in hostname:
+        return None
+    if not _LIVE_STREAM_HOST_RE.fullmatch(hostname):
+        return None
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip = None
+    if ip is not None and (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_unspecified
+        or ip.is_reserved
+        or ip.is_multicast
+    ):
+        return None
+
+    is_trycloudflare = hostname.endswith(".trycloudflare.com") and len(hostname) > len(
+        ".trycloudflare.com"
+    )
+    is_cormick = hostname == "cormick.tech" or hostname.endswith(".cormick.tech")
+    path_lower = (parsed.path or "").lower()
+    is_custom_stream_path = path_lower.endswith(_LIVE_STREAM_ALLOWED_PATHS)
+    if not (is_trycloudflare or is_cormick or is_custom_stream_path):
+        return None
+    return cleaned
+
+
+def read_live_stream_url(
+    url_file: Path | str | None = None,
+    static_url: str | None = None,
+) -> str | None:
+    """Read and validate the active live stream HTTPS URL with mtime caching.
+
+    Checks ``url_file`` first (caching by ``(st_mtime_ns, st_size, st_ino)``) and
+    falls back to ``static_url`` when ``url_file`` is unset, missing, empty, or
+    invalid. Returns ``None`` when neither yields a valid HTTPS URL.
+    """
+    if url_file is not None and str(url_file).strip():
+        path = Path(url_file).expanduser()
+        cache_key = str(path)
+        try:
+            st = os.stat(path)
+        except OSError:
+            with _LIVE_STREAM_URL_LOCK:
+                _LIVE_STREAM_URL_CACHE.pop(cache_key, None)
+        else:
+            sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+            need_read = True
+            file_url: str | None = None
+            with _LIVE_STREAM_URL_LOCK:
+                cached = _LIVE_STREAM_URL_CACHE.get(cache_key)
+                if cached is not None and cached[:3] == sig:
+                    file_url = cached[3]
+                    need_read = False
+            if need_read:
+                try:
+                    raw = path.read_text(encoding="utf-8").strip()
+                except OSError:
+                    raw = ""
+                file_url = validate_live_stream_url(raw)
+                with _LIVE_STREAM_URL_LOCK:
+                    _LIVE_STREAM_URL_CACHE[cache_key] = (*sig, file_url)
+            if file_url is not None:
+                return file_url
+    return validate_live_stream_url(static_url)
 
 
 class SupabaseTelemetryClient:

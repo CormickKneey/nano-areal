@@ -51,6 +51,8 @@ from nano_areal.battlegrounds.reward import build_turn_group_ids
 from nano_areal.battlegrounds.telemetry import (
     SupabaseTelemetryClient,
     normalize_telemetry_algorithm,
+    read_live_stream_url,
+    validate_live_stream_url,
 )
 from nano_areal.engine.proxy import OpenAIProxyServer, OpenAIProxyWorkflow
 from nano_areal.engine.types import cleanup_tensor_file, load_tensor_file
@@ -826,12 +828,24 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
     stream_bilibili_room = validate_bilibili_room_id(
         getattr(args, "stream_bilibili_room", None)
     )
-    stream_telemetry = build_stream_telemetry(
-        bilibili_room_id=stream_bilibili_room,
-        youtube_video_id=getattr(args, "stream_youtube_id", None),
-    )
+    stream_url_file = getattr(args, "stream_url_file", None)
+    stream_live_url = getattr(args, "stream_live_url", None)
+    if stream_live_url and validate_live_stream_url(stream_live_url) is None:
+        logger.warning(
+            "Ignoring invalid --stream-live-url %r (must be HTTPS trycloudflare.com, "
+            "cormick.tech, or /stream.mjpg|/frame.jpg)",
+            stream_live_url,
+        )
+
+    def _current_stream_telemetry() -> dict[str, Any] | None:
+        return build_stream_telemetry(
+            bilibili_room_id=stream_bilibili_room,
+            youtube_video_id=getattr(args, "stream_youtube_id", None),
+            live_mjpeg_url=read_live_stream_url(stream_url_file, stream_live_url),
+        )
 
     def _base_status_board() -> dict[str, Any]:
+        stream_telemetry = _current_stream_telemetry()
         if not duplex_enabled and stream_telemetry is None:
             return {}
         return {
@@ -935,6 +949,8 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                     training_step=training_step,
                     stream_youtube_id=args.stream_youtube_id,
                     stream_bilibili_room=stream_bilibili_room,
+                    stream_url_file=stream_url_file,
+                    stream_live_url=stream_live_url,
                     max_prompt_tokens=args.max_prompt_tokens,
                     max_output_tokens=args.max_output_tokens,
                     start_monotonic=start_mono,
@@ -1047,6 +1063,8 @@ async def run_online_rl(args: argparse.Namespace) -> dict[str, Any]:
                         training_step=training_step,
                         stream_youtube_id=args.stream_youtube_id,
                         stream_bilibili_room=stream_bilibili_room,
+                        stream_url_file=stream_url_file,
+                        stream_live_url=stream_live_url,
                         max_prompt_tokens=args.max_prompt_tokens,
                         max_output_tokens=args.max_output_tokens,
                         tokenizer=tokenizer,
@@ -1467,6 +1485,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=parse_bilibili_room_id,
         default=None,
         help="Bilibili live room ID (strictly numeric digits) for dashboard telemetry",
+    )
+    parser.add_argument(
+        "--stream-url-file",
+        type=Path,
+        default=None,
+        help=(
+            "Optional file path containing a dynamic live HTTPS stream URL "
+            "(e.g. /Volumes/workspace/bg-rl-live/live-stream-url.txt); "
+            "cached by mtime and published on every heartbeat"
+        ),
+    )
+    parser.add_argument(
+        "--stream-live-url",
+        default=None,
+        help=(
+            "Optional static HTTPS live stream URL "
+            "(trycloudflare.com, cormick.tech, or HTTPS /stream.mjpg|/frame.jpg)"
+        ),
     )
     parser.add_argument(
         "--dry-run-mock-url",

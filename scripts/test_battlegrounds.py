@@ -9019,3 +9019,1124 @@ def test_timewarped_exit_combat_cleanup_and_empty_offer_safety_invariant():
     prompt_txt = format_state_text(stale_tw_state)
     assert "Gold=9/9" in prompt_txt
     assert "TIMEWARPED" not in prompt_txt
+
+
+def _make_test_jpeg(color: tuple[int, int, int]) -> bytes:
+    import io
+
+    from PIL import Image
+
+    img = Image.new("RGB", (64, 36), color=color)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=75)
+    return buf.getvalue()
+
+
+def test_live_view_relay_read_only_health_frame_mjpeg_fanout_and_viewer_cap():
+    """Verify relay read-only boundary, /health, /frame.jpg, fan-out & viewer cap."""
+    import base64
+    from http import HTTPStatus
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    from scripts.bg_live_view_relay import FrameRelayHub, create_relay_server
+
+    jpegs = [
+        _make_test_jpeg((20, 40, 80)),
+        _make_test_jpeg((80, 40, 20)),
+        _make_test_jpeg((30, 90, 50)),
+    ]
+    vm_state: dict[str, Any] = {
+        "calls": 0,
+        "fail": False,
+        "last_query": {},
+    }
+    vm_lock = threading.Lock()
+
+    class _MockVMHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path != "/frame":
+                self.send_response(HTTPStatus.NOT_FOUND)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            with vm_lock:
+                vm_state["calls"] += 1
+                idx = vm_state["calls"] - 1
+                vm_state["last_query"] = parse_qs(parsed.query)
+                should_fail = bool(vm_state["fail"])
+            if should_fail:
+                body = json.dumps({"error": "vm busy"}).encode("utf-8")
+                self.send_response(HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            frame_bytes = jpegs[idx % len(jpegs)]
+            payload = json.dumps(
+                {"image_b64": base64.b64encode(frame_bytes).decode("ascii")}
+            ).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+
+    vm_server = ThreadingHTTPServer(("127.0.0.1", 0), _MockVMHandler)
+    vm_server.daemon_threads = True
+    vm_port = vm_server.server_address[1]
+    vm_thread = threading.Thread(target=vm_server.serve_forever, daemon=True)
+    vm_thread.start()
+
+    hub = FrameRelayHub(
+        vm_url=f"http://127.0.0.1:{vm_port}",
+        active_fps=12.0,
+        idle_fps=0.5,
+        stale_after_seconds=0.35,
+        frame_active_window_seconds=0.25,
+        max_viewers=2,
+        upstream_timeout_s=1.0,
+    )
+    relay = create_relay_server(host="127.0.0.1", port=0, hub=hub)
+    relay_port = relay.server_address[1]
+    relay_url = f"http://127.0.0.1:{relay_port}"
+    hub.start()
+    relay_thread = threading.Thread(
+        target=relay.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    relay_thread.start()
+
+    try:
+        with httpx.Client(timeout=3.0, trust_env=False) as client:
+            # 1. Read-only boundary: mutating methods -> 405, unknown GET -> 404
+            for method, path in (
+                ("POST", "/click"),
+                ("POST", "/drag"),
+                ("POST", "/launch-hearthstone"),
+                ("POST", "/health"),
+                ("PUT", "/frame.jpg"),
+                ("DELETE", "/stream.mjpg"),
+                ("PATCH", "/health"),
+            ):
+                r = client.request(method, f"{relay_url}{path}", json={"x": 1, "y": 2})
+                assert r.status_code == 405, f"{method} {path} returned {r.status_code}"
+                assert r.headers.get("allow") == "GET, OPTIONS"
+                assert "no-store" in (r.headers.get("cache-control") or "")
+                assert r.headers.get("access-control-allow-origin") == "*"
+                assert r.headers.get("x-content-type-options") == "nosniff"
+
+            for bad_path in (
+                "/click",
+                "/drag",
+                "/launch-hearthstone",
+                "/",
+                "/screenshot",
+            ):
+                r = client.get(f"{relay_url}{bad_path}")
+                assert r.status_code == 404, f"GET {bad_path} returned {r.status_code}"
+                assert r.headers.get("x-content-type-options") == "nosniff"
+
+            opt_ok = client.options(f"{relay_url}/stream.mjpg")
+            assert opt_ok.status_code == 204
+            assert opt_ok.headers.get("access-control-allow-origin") == "*"
+            assert "GET" in (opt_ok.headers.get("access-control-allow-methods") or "")
+            opt_bad = client.options(f"{relay_url}/click")
+            assert opt_bad.status_code == 404
+
+            # 2. /frame.jpg returns valid JPEG bytes and queries 960x540 q=72
+            r_frame = client.get(f"{relay_url}/frame.jpg")
+            assert r_frame.status_code == 200
+            assert r_frame.headers.get("content-type") == "image/jpeg"
+            assert (
+                r_frame.headers.get("cache-control")
+                == "no-store, no-cache, must-revalidate"
+            )
+            assert r_frame.headers.get("access-control-allow-origin") == "*"
+            assert r_frame.headers.get("x-content-type-options") == "nosniff"
+            assert r_frame.content[:2] == b"\xff\xd8"
+            assert r_frame.content[-2:] == b"\xff\xd9"
+            with vm_lock:
+                assert vm_state["last_query"] == {
+                    "width": ["960"],
+                    "height": ["540"],
+                    "quality": ["72"],
+                }
+
+            # 3. /health reports upstream_ok, frame_age_ms, and active poll FPS
+            r_health = client.get(f"{relay_url}/health")
+            assert r_health.status_code == 200
+            health = r_health.json()
+            assert health["ok"] is True
+            assert health["read_only"] is True
+            assert health["upstream_ok"] is True
+            assert isinstance(health["frame_age_ms"], int)
+            assert health["frame_age_ms"] >= 0
+            assert health["active_viewers"] == 0
+            assert health["max_viewers"] == 2
+            assert health["current_poll_fps"] == pytest.approx(12.0)
+
+            # Adaptive throttling back to idle_fps once frame_active_window expires
+            time.sleep(0.30)
+            health_idle = client.get(f"{relay_url}/health").json()
+            assert health_idle["current_poll_fps"] == pytest.approx(0.5)
+
+            # 4. /stream.mjpg multipart fan-out + viewer cap (max=2 -> 3rd gets 503)
+            viewer_frames: list[list[bytes]] = [[], []]
+            viewer_ready = [threading.Event(), threading.Event()]
+            viewer_release = threading.Event()
+            viewer_errors: list[str] = []
+
+            def _read_stream(slot: int) -> None:
+                try:
+                    with httpx.Client(timeout=4.0, trust_env=False) as sclient:
+                        with sclient.stream("GET", f"{relay_url}/stream.mjpg") as resp:
+                            assert resp.status_code == 200
+                            ctype = resp.headers.get("content-type") or ""
+                            assert "multipart/x-mixed-replace" in ctype
+                            assert "boundary=frame" in ctype
+                            assert (
+                                resp.headers.get("access-control-allow-origin") == "*"
+                            )
+                            assert (
+                                resp.headers.get("x-content-type-options") == "nosniff"
+                            )
+                            buf = bytearray()
+                            for chunk in resp.iter_bytes():
+                                buf.extend(chunk)
+                                while True:
+                                    marker = buf.find(b"--frame\r\n")
+                                    if marker < 0:
+                                        break
+                                    hdr_end = buf.find(b"\r\n\r\n", marker)
+                                    if hdr_end < 0:
+                                        break
+                                    hdr_txt = buf[marker:hdr_end].decode("ascii")
+                                    cl = 0
+                                    for line in hdr_txt.splitlines():
+                                        if line.lower().startswith("content-length:"):
+                                            cl = int(line.split(":", 1)[1].strip())
+                                    body_start = hdr_end + 4
+                                    body_end = body_start + cl
+                                    if len(buf) < body_end + 2:
+                                        break
+                                    jpeg_part = bytes(buf[body_start:body_end])
+                                    del buf[: body_end + 2]
+                                    viewer_frames[slot].append(jpeg_part)
+                                if len(viewer_frames[slot]) >= 2:
+                                    viewer_ready[slot].set()
+                                    if viewer_release.wait(timeout=3.0):
+                                        return
+                except Exception as exc:
+                    viewer_errors.append(f"slot {slot}: {type(exc).__name__}: {exc}")
+                    viewer_ready[slot].set()
+
+            with vm_lock:
+                calls_before_stream = vm_state["calls"]
+
+            t0 = threading.Thread(target=_read_stream, args=(0,), daemon=True)
+            t1 = threading.Thread(target=_read_stream, args=(1,), daemon=True)
+            t0.start()
+            t1.start()
+            assert viewer_ready[0].wait(timeout=3.0)
+            assert viewer_ready[1].wait(timeout=3.0)
+            assert not viewer_errors
+
+            # While 2 viewers are connected, a 3rd viewer must receive 503
+            r_cap = client.get(f"{relay_url}/stream.mjpg")
+            assert r_cap.status_code == 503
+            health_live = client.get(f"{relay_url}/health").json()
+            assert health_live["active_viewers"] == 2
+            assert health_live["current_poll_fps"] == pytest.approx(12.0)
+
+            viewer_release.set()
+            t0.join(timeout=3.0)
+            t1.join(timeout=3.0)
+
+            for slot in (0, 1):
+                assert len(viewer_frames[slot]) >= 2
+                for img_bytes in viewer_frames[slot]:
+                    assert img_bytes[:2] == b"\xff\xd8"
+                    assert img_bytes[-2:] == b"\xff\xd9"
+
+            with vm_lock:
+                calls_during_stream = vm_state["calls"] - calls_before_stream
+            # Single upstream poller shared across both viewers
+            assert calls_during_stream >= 1
+
+            # Wait briefly for disconnect cleanup
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if client.get(f"{relay_url}/health").json()["active_viewers"] == 0:
+                    break
+                time.sleep(0.05)
+            assert client.get(f"{relay_url}/health").json()["active_viewers"] == 0
+
+            # 5. Transient upstream error: serves cached frame until stale threshold
+            with vm_lock:
+                vm_state["fail"] = True
+            assert hub.fetch_once() is None
+            h_err = client.get(f"{relay_url}/health").json()
+            assert h_err["ok"] is True
+            assert h_err["upstream_ok"] is False
+            assert h_err["consecutive_errors"] >= 1
+            # Still fresh (< 0.35s) -> serves cached JPEG
+            r_cached = client.get(f"{relay_url}/frame.jpg")
+            assert r_cached.status_code == 200
+            assert r_cached.content[:2] == b"\xff\xd8"
+
+            # After stale_after_seconds -> returns 503 and reports frame_stale=True
+            time.sleep(0.45)
+            r_stale = client.get(f"{relay_url}/frame.jpg")
+            assert r_stale.status_code == 503
+            h_stale = client.get(f"{relay_url}/health").json()
+            assert h_stale["frame_stale"] is True
+            assert h_stale["upstream_ok"] is False
+    finally:
+        hub.stop()
+        relay.shutdown()
+        relay.server_close()
+        relay_thread.join(timeout=3.0)
+        vm_server.shutdown()
+        vm_server.server_close()
+        vm_thread.join(timeout=3.0)
+
+
+def test_live_view_relay_trycloudflare_extraction_atomic_url_file_and_supervisor(
+    tmp_path: Path,
+):
+    """Verify trycloudflare regex, atomic url-file write/clear, and supervisor."""
+    import stat
+    import sys
+
+    from scripts.bg_live_view_relay import (
+        CloudflaredSupervisor,
+        clear_stream_url_file,
+        extract_trycloudflare_url,
+        write_stream_url_file,
+    )
+
+    sample_stderr = (
+        "2026-12-20T08:00:00Z INF +------------------------------------------------+\n"
+        "2026-12-20T08:00:00Z INF |  Your quick Tunnel has been created! Visit it: |\n"
+        "2026-12-20T08:00:00Z INF |  https://hearth-rl-live-42.trycloudflare.com  |\n"
+        "2026-12-20T08:00:00Z INF +------------------------------------------------+\n"
+    )
+    assert (
+        extract_trycloudflare_url(sample_stderr)
+        == "https://hearth-rl-live-42.trycloudflare.com"
+    )
+    assert extract_trycloudflare_url("no tunnel url here") is None
+    assert extract_trycloudflare_url("http://insecure.trycloudflare.com") is None
+
+    url_file = tmp_path / "nested" / "live-stream-url.txt"
+    written = write_stream_url_file(
+        url_file, "https://hearth-rl-live-42.trycloudflare.com"
+    )
+    assert written == "https://hearth-rl-live-42.trycloudflare.com/stream.mjpg"
+    assert url_file.read_text(encoding="utf-8") == f"{written}\n"
+    # No leftover temp files in directory
+    assert [p.name for p in url_file.parent.iterdir()] == ["live-stream-url.txt"]
+
+    clear_stream_url_file(url_file)
+    assert url_file.read_text(encoding="utf-8") == ""
+
+    # End-to-end supervisor test with a tiny fake cloudflared script:
+    # run #1 emits URL #1 and exits; run #2 emits URL #2 and stays alive until SIGTERM.
+    state_counter = tmp_path / "cf_runs.txt"
+    fake_cf = tmp_path / "fake_cloudflared.py"
+    fake_cf.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, signal, sys, time\n"
+        f"counter = pathlib.Path({str(state_counter)!r})\n"
+        "run_idx = int(counter.read_text()) + 1 if counter.exists() else 1\n"
+        "counter.write_text(str(run_idx))\n"
+        "if run_idx == 1:\n"
+        "    print('INF | https://alpha-run-1.trycloudflare.com |',\n"
+        "          file=sys.stderr, flush=True)\n"
+        "    time.sleep(0.05)\n"
+        "    sys.exit(1)\n"
+        "print('INF | https://beta-run-2.trycloudflare.com |',\n"
+        "      file=sys.stderr, flush=True)\n"
+        "stop = False\n"
+        "def _term(_s, _f):\n"
+        "    global stop\n"
+        "    stop = True\n"
+        "signal.signal(signal.SIGTERM, _term)\n"
+        "while not stop:\n"
+        "    time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    fake_cf.chmod(fake_cf.stat().st_mode | stat.S_IXUSR)
+
+    seen_urls: list[str | None] = []
+    supervisor = CloudflaredSupervisor(
+        target_url="http://127.0.0.1:8788",
+        url_file=url_file,
+        cloudflared_bin=str(fake_cf),
+        on_url=seen_urls.append,
+        initial_backoff_s=0.05,
+        max_backoff_s=0.2,
+    )
+    supervisor.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if (
+                url_file.is_file()
+                and url_file.read_text(encoding="utf-8").strip()
+                == "https://beta-run-2.trycloudflare.com/stream.mjpg"
+            ):
+                break
+            time.sleep(0.05)
+        assert (
+            url_file.read_text(encoding="utf-8")
+            == "https://beta-run-2.trycloudflare.com/stream.mjpg\n"
+        )
+        assert "https://alpha-run-1.trycloudflare.com/stream.mjpg" in seen_urls
+        assert "https://beta-run-2.trycloudflare.com/stream.mjpg" in seen_urls
+        assert supervisor.restart_count >= 1
+    finally:
+        supervisor.stop()
+
+    assert url_file.read_text(encoding="utf-8") == ""
+    assert seen_urls[-1] is None
+
+
+def test_read_live_stream_url_mtime_cache_and_dynamic_heartbeat_publishing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify mtime-cached read_live_stream_url & zero-restart heartbeat updates."""
+    from nano_areal.battlegrounds.agent import BattlegroundsAgent
+    from nano_areal.battlegrounds.duplex import (
+        build_duplex_telemetry,
+        build_stream_telemetry,
+    )
+    from nano_areal.battlegrounds.telemetry import (
+        SupabaseTelemetryClient,
+        read_live_stream_url,
+        validate_live_stream_url,
+    )
+    from scripts.bg_live_view_relay import clear_stream_url_file, write_stream_url_file
+    from scripts.run_bg_online_rl import build_arg_parser, run_online_rl
+
+    # 1. URL validation allow-list & rejections
+    for ok_url in (
+        "https://abc-123.trycloudflare.com/stream.mjpg",
+        "https://live.cormick.tech/stream.mjpg",
+        "https://cormick.tech/bg",
+        "https://stream.example.org/bg/stream.mjpg",
+        "https://stream.example.org/bg/frame.jpg",
+    ):
+        assert validate_live_stream_url(ok_url) == ok_url
+
+    for bad_url in (
+        None,
+        "",
+        "   ",
+        "http://abc-123.trycloudflare.com/stream.mjpg",
+        "https://127.0.0.1:8788/stream.mjpg",
+        "https://192.168.64.2:8765/frame.jpg",
+        "https://evil.example.org/login",
+        "javascript:alert(1)",
+        "https://user:pass@abc.trycloudflare.com/stream.mjpg",
+    ):
+        assert validate_live_stream_url(bad_url) is None
+
+    # 2. mtime cache skips re-reading unchanged file & reloads on atomic rewrite
+    url_file = tmp_path / "live-stream-url.txt"
+    assert read_live_stream_url(url_file, None) is None
+    assert (
+        read_live_stream_url(url_file, "https://live.cormick.tech/stream.mjpg")
+        == "https://live.cormick.tech/stream.mjpg"
+    )
+
+    write_stream_url_file(url_file, "https://first-tunnel.trycloudflare.com")
+    read_calls = 0
+    orig_read_text = Path.read_text
+
+    def _counting_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal read_calls
+        if self == url_file:
+            read_calls += 1
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _counting_read_text)
+
+    assert (
+        read_live_stream_url(url_file, None)
+        == "https://first-tunnel.trycloudflare.com/stream.mjpg"
+    )
+    assert read_calls == 1
+    assert (
+        read_live_stream_url(url_file, None)
+        == "https://first-tunnel.trycloudflare.com/stream.mjpg"
+    )
+    assert read_calls == 1  # served from mtime cache
+
+    # Atomic replace with new tunnel URL immediately invalidates cache
+    write_stream_url_file(url_file, "https://second-tunnel.trycloudflare.com")
+    assert (
+        read_live_stream_url(url_file, None)
+        == "https://second-tunnel.trycloudflare.com/stream.mjpg"
+    )
+    assert read_calls == 2
+
+    # Clearing file returns None (standby)
+    clear_stream_url_file(url_file)
+    assert read_live_stream_url(url_file, None) is None
+    assert read_calls == 3
+
+    # 3. build_stream_telemetry & build_duplex_telemetry carry live_mjpeg_url cleanly
+    mjpeg_only = build_stream_telemetry(
+        live_mjpeg_url="https://second-tunnel.trycloudflare.com/stream.mjpg"
+    )
+    assert mjpeg_only == {
+        "provider": "mjpeg",
+        "bilibili_room_id": None,
+        "youtube_video_id": None,
+        "live_mjpeg_url": "https://second-tunnel.trycloudflare.com/stream.mjpg",
+    }
+    combined = build_stream_telemetry(
+        bilibili_room_id="22637261",
+        live_mjpeg_url="https://second-tunnel.trycloudflare.com/stream.mjpg",
+    )
+    assert combined == {
+        "provider": "bilibili",
+        "bilibili_room_id": "22637261",
+        "youtube_video_id": None,
+        "live_mjpeg_url": "https://second-tunnel.trycloudflare.com/stream.mjpg",
+    }
+    assert build_duplex_telemetry(enabled=True, stream=combined)["stream"] == combined
+
+    # 4. Dynamic hot-reload inside BattlegroundsAgent heartbeats (zero restart)
+    write_stream_url_file(url_file, "https://hb-one.trycloudflare.com")
+    agent = BattlegroundsAgent(
+        stream_bilibili_room="22637261",
+        stream_url_file=url_file,
+    )
+    snap_1 = agent._attach_duplex_snapshot({"turn": 1}, controller=None)
+    assert snap_1["duplex"]["stream"]["bilibili_room_id"] == "22637261"
+    assert (
+        snap_1["duplex"]["stream"]["live_mjpeg_url"]
+        == "https://hb-one.trycloudflare.com/stream.mjpg"
+    )
+
+    write_stream_url_file(url_file, "https://hb-two.trycloudflare.com")
+    snap_2 = agent._attach_duplex_snapshot({"turn": 2}, controller=None)
+    assert (
+        snap_2["duplex"]["stream"]["live_mjpeg_url"]
+        == "https://hb-two.trycloudflare.com/stream.mjpg"
+    )
+
+    clear_stream_url_file(url_file)
+    snap_3 = agent._attach_duplex_snapshot({"turn": 3}, controller=None)
+    assert "live_mjpeg_url" not in snap_3["duplex"]["stream"]
+    assert snap_3["duplex"]["stream"]["bilibili_room_id"] == "22637261"
+
+    # 5. End-to-end run_bg_online_rl CLI flags & Supabase heartbeat publication
+    parser = build_arg_parser()
+    parsed_cli = parser.parse_args(
+        [
+            "--stream-url-file",
+            str(url_file),
+            "--stream-live-url",
+            "https://live.cormick.tech/stream.mjpg",
+        ]
+    )
+    assert parsed_cli.stream_url_file == url_file
+    assert parsed_cli.stream_live_url == "https://live.cormick.tech/stream.mjpg"
+
+    write_stream_url_file(url_file, "https://runner-live.trycloudflare.com")
+    status_posts: list[dict[str, Any]] = []
+
+    def _capture_status(request: httpx.Request) -> httpx.Response:
+        table = request.url.path.rsplit("/", 1)[-1]
+        if table == "bg_agent_status":
+            status_posts.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(201)
+
+    orig_client_cls = SupabaseTelemetryClient
+
+    def _patched_telemetry_client(db_path: Path | str, **kwargs: Any) -> Any:
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(_capture_status))
+        return orig_client_cls(
+            db_path,
+            supabase_url="https://example.supabase.co",
+            service_role_key="test-key",
+            http_client=mock_http,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(
+        "scripts.run_bg_online_rl.SupabaseTelemetryClient",
+        _patched_telemetry_client,
+    )
+
+    server, thread, mock_url = _start_mock_openai()
+    try:
+        out_dir = tmp_path / "live_url_rl_run"
+        run_args = parser.parse_args(
+            [
+                "--mode",
+                "dry-run",
+                "--dry-run-mock-url",
+                mock_url,
+                "--dry-run-turns",
+                "1",
+                "--update-every-matches",
+                "1",
+                "--max-cycles",
+                "1",
+                "--stream-bilibili-room",
+                "22637261",
+                "--stream-url-file",
+                str(url_file),
+                "--output",
+                str(out_dir),
+            ]
+        )
+        asyncio.run(run_online_rl(run_args))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    assert len(status_posts) >= 2
+    for post in status_posts:
+        stream_block = post["current_board"]["duplex"]["stream"]
+        assert stream_block["bilibili_room_id"] == "22637261"
+        assert (
+            stream_block["live_mjpeg_url"]
+            == "https://runner-live.trycloudflare.com/stream.mjpg"
+        )
+
+
+def test_supabase_realtime_presence_ping_ttl_and_frame_size_bound():
+    """Verify Phoenix presence/ping TTL tracking, CLI flags, and <=200KB frame cap."""
+    import base64
+    import io
+
+    import numpy as np
+    from PIL import Image
+
+    from scripts.bg_live_view_relay import (
+        MAX_BROADCAST_B64_BYTES,
+        FrameRelayHub,
+        SupabaseRealtimeVideoPublisher,
+        build_arg_parser,
+        build_supabase_realtime_ws_url,
+        prepare_broadcast_jpeg,
+    )
+
+    # 1. CLI flags & defaults
+    parser = build_arg_parser()
+    args = parser.parse_args(
+        [
+            "--supabase-broadcast",
+            "--supabase-url",
+            "https://demo-proj.supabase.co",
+            "--supabase-key",
+            "sb_test_key_123",
+            "--supabase-channel",
+            "bg-live-video",
+            "--broadcast-fps",
+            "9.0",
+            "--broadcast-width",
+            "800",
+            "--broadcast-height",
+            "450",
+            "--broadcast-quality",
+            "62",
+            "--viewer-ttl-seconds",
+            "15.0",
+        ]
+    )
+    assert args.supabase_broadcast is True
+    assert args.supabase_channel == "bg-live-video"
+    assert args.broadcast_width == 800
+    assert args.broadcast_height == 450
+    assert args.broadcast_quality == 62
+    assert args.viewer_ttl_seconds == 15.0
+
+    # 2. WS URL builder & secret redaction
+    full_ws, redacted_ws = build_supabase_realtime_ws_url(
+        "https://demo-proj.supabase.co", "sb_secret_xyz"
+    )
+    assert full_ws == (
+        "wss://demo-proj.supabase.co/realtime/v1/websocket"
+        "?apikey=sb_secret_xyz&vsn=1.0.0"
+    )
+    assert "sb_secret_xyz" not in redacted_ws
+    assert redacted_ws.startswith(
+        "wss://demo-proj.supabase.co/realtime/v1/websocket?"
+    )
+
+    # 3. Presence + viewer_ping TTL tracking (excluding self "relay-host")
+    hub = FrameRelayHub(
+        vm_url="http://127.0.0.1:1",
+        active_fps=3.0,
+        idle_fps=0.25,
+    )
+    pub = SupabaseRealtimeVideoPublisher(
+        hub=hub,
+        supabase_url="https://demo-proj.supabase.co",
+        supabase_key="sb_secret_xyz",
+        channel="bg-live-video",
+        broadcast_fps=9.0,  # clamped to max safe 4.0
+        viewer_ttl_seconds=20.0,
+    )
+    try:
+        assert pub.broadcast_fps == pytest.approx(4.0)
+        pub._connected = True
+        t = 100.0
+
+        # Own presence key "relay-host" must NOT count as a viewer
+        assert (
+            pub.handle_message(
+                {
+                    "event": "presence_state",
+                    "payload": {"relay-host": {"metas": [{"phx_ref": "1"}]}},
+                },
+                now=t,
+            )
+            == 0
+        )
+        assert hub.current_poll_fps(now=t) == pytest.approx(0.25)
+
+        # Presence join -> 1 viewer, wakes VM demand to broadcast_fps
+        assert (
+            pub.handle_message(
+                {
+                    "event": "presence_state",
+                    "payload": {
+                        "relay-host": {"metas": [{"phx_ref": "1"}]},
+                        "viewer-a": {"metas": [{"phx_ref": "2"}]},
+                    },
+                },
+                now=t,
+            )
+            == 1
+        )
+        assert hub.current_poll_fps(now=t) == pytest.approx(4.0)
+
+        # presence_diff join + viewer_ping (deduped for viewer-a, new for viewer-c)
+        assert (
+            pub.handle_message(
+                {
+                    "event": "presence_diff",
+                    "payload": {
+                        "joins": {
+                            "viewer-b": {"metas": [{"phx_ref": "3"}]},
+                            "relay-host": {"metas": [{"phx_ref": "1"}]},
+                        },
+                        "leaves": {},
+                    },
+                },
+                now=t + 1.0,
+            )
+            == 2
+        )
+        assert (
+            pub.handle_message(
+                {
+                    "event": "broadcast",
+                    "payload": {
+                        "type": "broadcast",
+                        "event": "viewer_ping",
+                        "payload": {"viewer_id": "viewer-a"},
+                    },
+                },
+                now=t + 2.0,
+            )
+            == 2
+        )
+        assert (
+            pub.handle_message(
+                {
+                    "event": "broadcast",
+                    "payload": {
+                        "type": "broadcast",
+                        "event": "viewer_ping",
+                        "payload": {"viewer_id": "viewer-c"},
+                    },
+                },
+                now=t + 2.0,
+            )
+            == 3
+        )
+
+        # Leave viewer-b -> 2 viewers
+        assert (
+            pub.handle_message(
+                {
+                    "event": "presence_diff",
+                    "payload": {
+                        "joins": {},
+                        "leaves": {"viewer-b": {"metas": [{"phx_ref": "3"}]}},
+                    },
+                },
+                now=t + 3.0,
+            )
+            == 2
+        )
+
+        # After TTL (t + 22.5 > t + 2.0 + 20.0), viewer-c expires; viewer-a remains
+        assert pub.sync_demand(now=t + 22.5) == 1
+        assert hub.current_poll_fps(now=t + 22.5) == pytest.approx(4.0)
+
+        # Leave viewer-a -> 0 viewers -> hub returns to idle_fps
+        assert (
+            pub.handle_message(
+                {
+                    "event": "presence_diff",
+                    "payload": {
+                        "joins": {},
+                        "leaves": {"viewer-a": {"metas": [{"phx_ref": "2"}]}},
+                    },
+                },
+                now=t + 23.0,
+            )
+            == 0
+        )
+        assert hub.current_poll_fps(now=t + 23.0) == pytest.approx(0.25)
+
+        # 4. Frame broadcast JSON contract & strict <= 200 KB base64 bound
+        rng = np.random.default_rng(7)
+        noisy = rng.integers(0, 256, size=(720, 1280, 3), dtype=np.uint8)
+        raw_buf = io.BytesIO()
+        Image.fromarray(noisy, mode="RGB").save(raw_buf, format="JPEG", quality=95)
+        big_jpeg = raw_buf.getvalue()
+
+        msg = pub.build_frame_broadcast_message(
+            big_jpeg, seq=42, viewers=2, ts=1700000000.5
+        )
+        assert msg["topic"] == "realtime:bg-live-video"
+        assert msg["event"] == "broadcast"
+        assert msg["ref"] is None
+        outer = msg["payload"]
+        assert outer["type"] == "broadcast"
+        assert outer["event"] == "frame"
+        inner = outer["payload"]
+        assert inner["mime"] == "image/jpeg"
+        assert inner["w"] <= 800
+        assert inner["h"] <= 450
+        assert inner["seq"] == 42
+        assert inner["ts"] == pytest.approx(1700000000.5)
+        assert inner["fps"] == pytest.approx(4.0)
+        assert inner["viewers"] == 2
+        assert len(inner["b64"]) <= MAX_BROADCAST_B64_BYTES
+        decoded = base64.b64decode(inner["b64"])
+        assert decoded[:2] == b"\xff\xd8"
+        assert decoded[-2:] == b"\xff\xd9"
+
+        # Tight cap triggers iterative quality/size reduction
+        tight_b64, tw, th = prepare_broadcast_jpeg(
+            big_jpeg, max_width=800, max_height=450, quality=80, max_b64_bytes=16000
+        )
+        assert len(tight_b64) <= 16000
+        assert tw <= 800 and th <= 450
+    finally:
+        hub.stop()
+
+
+def test_supabase_realtime_ws_idle_gating_broadcast_and_health_secret_safety():
+    """End-to-end Phoenix WS: idle gating, presence/ping broadcast, safe /health."""
+    import base64
+    from http import HTTPStatus
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import websockets
+
+    from scripts.bg_live_view_relay import (
+        MAX_BROADCAST_B64_BYTES,
+        FrameRelayHub,
+        SupabaseRealtimeVideoPublisher,
+        create_relay_server,
+    )
+
+    secret_key = "sb_service_role_SUPER_SECRET_987654321"
+    jpegs = [
+        _make_test_jpeg((15, 30, 60)),
+        _make_test_jpeg((70, 25, 30)),
+        _make_test_jpeg((20, 80, 40)),
+    ]
+    vm_calls = {"count": 0}
+    vm_lock = threading.Lock()
+
+    class _MockVMHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            with vm_lock:
+                idx = vm_calls["count"]
+                vm_calls["count"] += 1
+            payload = json.dumps(
+                {
+                    "image_b64": base64.b64encode(jpegs[idx % len(jpegs)]).decode(
+                        "ascii"
+                    )
+                }
+            ).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+
+    vm_server = ThreadingHTTPServer(("127.0.0.1", 0), _MockVMHandler)
+    vm_server.daemon_threads = True
+    vm_port = vm_server.server_address[1]
+    vm_thread = threading.Thread(target=vm_server.serve_forever, daemon=True)
+    vm_thread.start()
+
+    # Local mock Phoenix WebSocket server running on its own asyncio thread
+    ws_records: dict[str, Any] = {
+        "joins": [],
+        "heartbeats": [],
+        "broadcasts": [],
+        "path": "",
+        "active_ws": None,
+    }
+    ws_ready = threading.Event()
+    ws_joined = threading.Event()
+    ws_stop_holder: dict[str, Any] = {"loop": None, "stop_ev": None, "port": 0}
+
+    def _run_mock_phoenix() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        stop_ev = asyncio.Event()
+        ws_stop_holder["loop"] = loop
+        ws_stop_holder["stop_ev"] = stop_ev
+
+        async def _handler(websocket: Any) -> None:
+            ws_records["active_ws"] = websocket
+            ws_records["path"] = getattr(websocket.request, "path", "")
+            async for raw in websocket:
+                msg = json.loads(raw)
+                ev = msg.get("event")
+                if ev == "phx_join":
+                    ws_records["joins"].append(msg)
+                    await websocket.send(
+                        json.dumps(
+                            {
+                                "topic": msg["topic"],
+                                "event": "phx_reply",
+                                "payload": {"status": "ok", "response": {}},
+                                "ref": msg.get("ref"),
+                            }
+                        )
+                    )
+                    await websocket.send(
+                        json.dumps(
+                            {
+                                "topic": msg["topic"],
+                                "event": "presence_state",
+                                "payload": {
+                                    "relay-host": {"metas": [{"phx_ref": "self"}]}
+                                },
+                                "ref": None,
+                            }
+                        )
+                    )
+                    ws_joined.set()
+                elif ev == "heartbeat":
+                    ws_records["heartbeats"].append(msg)
+                    await websocket.send(
+                        json.dumps(
+                            {
+                                "topic": "phoenix",
+                                "event": "phx_reply",
+                                "payload": {"status": "ok", "response": {}},
+                                "ref": msg.get("ref"),
+                            }
+                        )
+                    )
+                elif ev == "broadcast":
+                    ws_records["broadcasts"].append(msg)
+
+        async def _serve() -> None:
+            async with websockets.serve(_handler, "127.0.0.1", 0) as srv:
+                ws_stop_holder["port"] = srv.sockets[0].getsockname()[1]
+                ws_ready.set()
+                await stop_ev.wait()
+
+        try:
+            loop.run_until_complete(_serve())
+        finally:
+            loop.close()
+
+    ws_thread = threading.Thread(target=_run_mock_phoenix, daemon=True)
+    ws_thread.start()
+    assert ws_ready.wait(timeout=3.0)
+    ws_port = ws_stop_holder["port"]
+
+    def _push_to_client(payload: dict[str, Any]) -> None:
+        loop = ws_stop_holder["loop"]
+        ws = ws_records["active_ws"]
+        assert loop is not None and ws is not None
+        fut = asyncio.run_coroutine_threadsafe(ws.send(json.dumps(payload)), loop)
+        fut.result(timeout=2.0)
+
+    hub = FrameRelayHub(
+        vm_url=f"http://127.0.0.1:{vm_port}",
+        active_fps=3.0,
+        idle_fps=0.25,
+        stale_after_seconds=10.0,
+        upstream_timeout_s=1.0,
+    )
+    pub = SupabaseRealtimeVideoPublisher(
+        hub=hub,
+        supabase_url=f"http://127.0.0.1:{ws_port}",
+        supabase_key=secret_key,
+        channel="bg-live-video",
+        broadcast_fps=4.0,
+        broadcast_width=800,
+        broadcast_height=450,
+        broadcast_quality=62,
+        viewer_ttl_seconds=0.35,
+        heartbeat_interval_s=0.5,
+        initial_backoff_s=0.1,
+        max_backoff_s=0.5,
+    )
+    relay = create_relay_server(host="127.0.0.1", port=0, hub=hub)
+    relay_port = relay.server_address[1]
+    relay_url = f"http://127.0.0.1:{relay_port}"
+
+    hub.start()
+    pub.start()
+    relay_thread = threading.Thread(
+        target=relay.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    relay_thread.start()
+
+    try:
+        assert ws_joined.wait(timeout=4.0)
+        assert f"apikey={secret_key}" in ws_records["path"]
+        assert "vsn=1.0.0" in ws_records["path"]
+        assert len(ws_records["joins"]) == 1
+        join_msg = ws_records["joins"][0]
+        assert join_msg["topic"] == "realtime:bg-live-video"
+        assert join_msg["payload"] == {
+            "config": {
+                "broadcast": {"self": False, "ack": False},
+                "presence": {"key": "relay-host"},
+            }
+        }
+
+        with httpx.Client(timeout=3.0, trust_env=False) as client:
+            # 1. Zero-viewer idle gating: 0 broadcasts sent & hub remains at idle_fps
+            time.sleep(0.6)
+            assert len(ws_records["broadcasts"]) == 0
+            assert len(ws_records["heartbeats"]) >= 1
+            h_idle_resp = client.get(f"{relay_url}/health")
+            assert h_idle_resp.status_code == 200
+            h_idle = h_idle_resp.json()
+            assert h_idle["supabase_enabled"] is True
+            assert h_idle["supabase_connected"] is True
+            assert h_idle["supabase_viewers"] == 0
+            assert h_idle["supabase_frames_sent"] == 0
+            assert h_idle["current_poll_fps"] == pytest.approx(0.25)
+            assert secret_key not in h_idle_resp.text
+            assert "apikey" not in h_idle_resp.text
+
+            # 2. Viewer joins via presence_diff + viewer_ping -> starts broadcasting
+            _push_to_client(
+                {
+                    "topic": "realtime:bg-live-video",
+                    "event": "presence_diff",
+                    "payload": {
+                        "joins": {"viewer-1": {"metas": [{"phx_ref": "v1"}]}},
+                        "leaves": {},
+                    },
+                    "ref": None,
+                }
+            )
+            _push_to_client(
+                {
+                    "topic": "realtime:bg-live-video",
+                    "event": "broadcast",
+                    "payload": {
+                        "type": "broadcast",
+                        "event": "viewer_ping",
+                        "payload": {"viewer_id": "viewer-2"},
+                    },
+                    "ref": None,
+                }
+            )
+
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and len(ws_records["broadcasts"]) < 2:
+                time.sleep(0.05)
+
+            assert len(ws_records["broadcasts"]) >= 2
+            frame_msg = ws_records["broadcasts"][0]
+            assert frame_msg["topic"] == "realtime:bg-live-video"
+            assert frame_msg["event"] == "broadcast"
+            assert frame_msg["ref"] is None
+            assert frame_msg["payload"]["type"] == "broadcast"
+            assert frame_msg["payload"]["event"] == "frame"
+            fp = frame_msg["payload"]["payload"]
+            assert fp["mime"] == "image/jpeg"
+            assert len(fp["b64"]) <= MAX_BROADCAST_B64_BYTES
+            raw_jpg = base64.b64decode(fp["b64"])
+            assert raw_jpg[:2] == b"\xff\xd8"
+            assert raw_jpg[-2:] == b"\xff\xd9"
+            assert fp["w"] <= 800 and fp["h"] <= 450
+            assert fp["fps"] == pytest.approx(4.0)
+            assert fp["viewers"] >= 1
+
+            h_live_resp = client.get(f"{relay_url}/health")
+            h_live = h_live_resp.json()
+            assert h_live["supabase_enabled"] is True
+            assert h_live["supabase_connected"] is True
+            assert h_live["supabase_viewers"] >= 1
+            assert h_live["supabase_frames_sent"] >= 2
+            assert h_live["current_poll_fps"] == pytest.approx(4.0)
+            assert secret_key not in h_live_resp.text
+
+            # 3. Presence leaves + ping TTL expires -> returns to 0 viewers & idle_fps
+            _push_to_client(
+                {
+                    "topic": "realtime:bg-live-video",
+                    "event": "presence_diff",
+                    "payload": {
+                        "joins": {},
+                        "leaves": {"viewer-1": {"metas": [{"phx_ref": "v1"}]}},
+                    },
+                    "ref": None,
+                }
+            )
+            time.sleep(0.55)
+            h_back = client.get(f"{relay_url}/health").json()
+            assert h_back["supabase_viewers"] == 0
+            assert h_back["current_poll_fps"] == pytest.approx(0.25)
+            sent_after_idle = len(ws_records["broadcasts"])
+            time.sleep(0.4)
+            assert len(ws_records["broadcasts"]) == sent_after_idle
+    finally:
+        pub.stop()
+        hub.stop()
+        relay.shutdown()
+        relay.server_close()
+        relay_thread.join(timeout=3.0)
+        if ws_stop_holder["loop"] is not None and ws_stop_holder["stop_ev"] is not None:
+            ws_stop_holder["loop"].call_soon_threadsafe(ws_stop_holder["stop_ev"].set)
+        ws_thread.join(timeout=3.0)
+        vm_server.shutdown()
+        vm_server.server_close()
+        vm_thread.join(timeout=3.0)

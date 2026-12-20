@@ -41,6 +41,7 @@ from nano_areal.battlegrounds.executor import (
     normalized_to_pixel,
 )
 from nano_areal.battlegrounds.power_log import PowerLogTailer
+from nano_areal.battlegrounds.telemetry import validate_live_stream_url
 
 logger = logging.getLogger(__name__)
 
@@ -1084,11 +1085,13 @@ def build_stream_telemetry(
     *,
     bilibili_room_id: str | int | None = None,
     youtube_video_id: str | None = None,
-    provider: Literal["bilibili", "youtube"] | None = None,
+    live_mjpeg_url: str | None = None,
+    provider: Literal["bilibili", "youtube", "mjpeg"] | None = None,
 ) -> dict[str, Any] | None:
     """Build the `current_board.duplex.stream` JSONB telemetry block.
 
-    Returns `None` if neither Bilibili room ID nor YouTube video ID is provided.
+    Returns `None` if none of Bilibili room ID, YouTube video ID, or a valid
+    HTTPS `live_mjpeg_url` is provided.
     """
     clean_bili = validate_bilibili_room_id(bilibili_room_id)
     clean_yt = (
@@ -1096,22 +1099,30 @@ def build_stream_telemetry(
         if youtube_video_id is not None
         else None
     )
-    if clean_bili is None and clean_yt is None:
+    clean_live = validate_live_stream_url(live_mjpeg_url)
+    if clean_bili is None and clean_yt is None and clean_live is None:
         return None
     if provider is not None:
-        if provider not in ("bilibili", "youtube"):
+        if provider not in ("bilibili", "youtube", "mjpeg"):
             raise ValueError(
                 f"Unsupported stream provider {provider!r}; "
-                "expected 'bilibili' or 'youtube'"
+                "expected 'bilibili', 'youtube', or 'mjpeg'"
             )
-        resolved_provider: Literal["bilibili", "youtube"] = provider
+        resolved_provider: Literal["bilibili", "youtube", "mjpeg"] = provider
+    elif clean_bili is not None:
+        resolved_provider = "bilibili"
+    elif clean_yt is not None:
+        resolved_provider = "youtube"
     else:
-        resolved_provider = "bilibili" if clean_bili is not None else "youtube"
-    return {
+        resolved_provider = "mjpeg"
+    payload: dict[str, Any] = {
         "provider": resolved_provider,
         "bilibili_room_id": clean_bili,
         "youtube_video_id": clean_yt,
     }
+    if clean_live is not None:
+        payload["live_mjpeg_url"] = clean_live
+    return payload
 
 
 def build_duplex_telemetry(
@@ -1163,6 +1174,7 @@ def build_duplex_telemetry(
         clean_stream = build_stream_telemetry(
             bilibili_room_id=stream.get("bilibili_room_id"),
             youtube_video_id=stream.get("youtube_video_id"),
+            live_mjpeg_url=stream.get("live_mjpeg_url"),
             provider=stream.get("provider"),
         )
     payload: dict[str, Any] = {
