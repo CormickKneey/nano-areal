@@ -9620,3 +9620,523 @@ def test_read_live_stream_url_mtime_cache_and_dynamic_heartbeat_publishing(
             stream_block["live_mjpeg_url"]
             == "https://runner-live.trycloudflare.com/stream.mjpg"
         )
+
+
+def test_supabase_realtime_presence_ping_ttl_and_frame_size_bound():
+    """Verify Phoenix presence/ping TTL tracking, CLI flags, and <=200KB frame cap."""
+    import base64
+    import io
+
+    import numpy as np
+    from PIL import Image
+
+    from scripts.bg_live_view_relay import (
+        MAX_BROADCAST_B64_BYTES,
+        FrameRelayHub,
+        SupabaseRealtimeVideoPublisher,
+        build_arg_parser,
+        build_supabase_realtime_ws_url,
+        prepare_broadcast_jpeg,
+    )
+
+    # 1. CLI flags & defaults
+    parser = build_arg_parser()
+    args = parser.parse_args(
+        [
+            "--supabase-broadcast",
+            "--supabase-url",
+            "https://demo-proj.supabase.co",
+            "--supabase-key",
+            "sb_test_key_123",
+            "--supabase-channel",
+            "bg-live-video",
+            "--broadcast-fps",
+            "9.0",
+            "--broadcast-width",
+            "800",
+            "--broadcast-height",
+            "450",
+            "--broadcast-quality",
+            "62",
+            "--viewer-ttl-seconds",
+            "15.0",
+        ]
+    )
+    assert args.supabase_broadcast is True
+    assert args.supabase_channel == "bg-live-video"
+    assert args.broadcast_width == 800
+    assert args.broadcast_height == 450
+    assert args.broadcast_quality == 62
+    assert args.viewer_ttl_seconds == 15.0
+
+    # 2. WS URL builder & secret redaction
+    full_ws, redacted_ws = build_supabase_realtime_ws_url(
+        "https://demo-proj.supabase.co", "sb_secret_xyz"
+    )
+    assert full_ws == (
+        "wss://demo-proj.supabase.co/realtime/v1/websocket"
+        "?apikey=sb_secret_xyz&vsn=1.0.0"
+    )
+    assert "sb_secret_xyz" not in redacted_ws
+    assert redacted_ws.startswith(
+        "wss://demo-proj.supabase.co/realtime/v1/websocket?"
+    )
+
+    # 3. Presence + viewer_ping TTL tracking (excluding self "relay-host")
+    hub = FrameRelayHub(
+        vm_url="http://127.0.0.1:1",
+        active_fps=3.0,
+        idle_fps=0.25,
+    )
+    pub = SupabaseRealtimeVideoPublisher(
+        hub=hub,
+        supabase_url="https://demo-proj.supabase.co",
+        supabase_key="sb_secret_xyz",
+        channel="bg-live-video",
+        broadcast_fps=9.0,  # clamped to max safe 4.0
+        viewer_ttl_seconds=20.0,
+    )
+    try:
+        assert pub.broadcast_fps == pytest.approx(4.0)
+        pub._connected = True
+        t = 100.0
+
+        # Own presence key "relay-host" must NOT count as a viewer
+        assert (
+            pub.handle_message(
+                {
+                    "event": "presence_state",
+                    "payload": {"relay-host": {"metas": [{"phx_ref": "1"}]}},
+                },
+                now=t,
+            )
+            == 0
+        )
+        assert hub.current_poll_fps(now=t) == pytest.approx(0.25)
+
+        # Presence join -> 1 viewer, wakes VM demand to broadcast_fps
+        assert (
+            pub.handle_message(
+                {
+                    "event": "presence_state",
+                    "payload": {
+                        "relay-host": {"metas": [{"phx_ref": "1"}]},
+                        "viewer-a": {"metas": [{"phx_ref": "2"}]},
+                    },
+                },
+                now=t,
+            )
+            == 1
+        )
+        assert hub.current_poll_fps(now=t) == pytest.approx(4.0)
+
+        # presence_diff join + viewer_ping (deduped for viewer-a, new for viewer-c)
+        assert (
+            pub.handle_message(
+                {
+                    "event": "presence_diff",
+                    "payload": {
+                        "joins": {
+                            "viewer-b": {"metas": [{"phx_ref": "3"}]},
+                            "relay-host": {"metas": [{"phx_ref": "1"}]},
+                        },
+                        "leaves": {},
+                    },
+                },
+                now=t + 1.0,
+            )
+            == 2
+        )
+        assert (
+            pub.handle_message(
+                {
+                    "event": "broadcast",
+                    "payload": {
+                        "type": "broadcast",
+                        "event": "viewer_ping",
+                        "payload": {"viewer_id": "viewer-a"},
+                    },
+                },
+                now=t + 2.0,
+            )
+            == 2
+        )
+        assert (
+            pub.handle_message(
+                {
+                    "event": "broadcast",
+                    "payload": {
+                        "type": "broadcast",
+                        "event": "viewer_ping",
+                        "payload": {"viewer_id": "viewer-c"},
+                    },
+                },
+                now=t + 2.0,
+            )
+            == 3
+        )
+
+        # Leave viewer-b -> 2 viewers
+        assert (
+            pub.handle_message(
+                {
+                    "event": "presence_diff",
+                    "payload": {
+                        "joins": {},
+                        "leaves": {"viewer-b": {"metas": [{"phx_ref": "3"}]}},
+                    },
+                },
+                now=t + 3.0,
+            )
+            == 2
+        )
+
+        # After TTL (t + 22.5 > t + 2.0 + 20.0), viewer-c expires; viewer-a remains
+        assert pub.sync_demand(now=t + 22.5) == 1
+        assert hub.current_poll_fps(now=t + 22.5) == pytest.approx(4.0)
+
+        # Leave viewer-a -> 0 viewers -> hub returns to idle_fps
+        assert (
+            pub.handle_message(
+                {
+                    "event": "presence_diff",
+                    "payload": {
+                        "joins": {},
+                        "leaves": {"viewer-a": {"metas": [{"phx_ref": "2"}]}},
+                    },
+                },
+                now=t + 23.0,
+            )
+            == 0
+        )
+        assert hub.current_poll_fps(now=t + 23.0) == pytest.approx(0.25)
+
+        # 4. Frame broadcast JSON contract & strict <= 200 KB base64 bound
+        rng = np.random.default_rng(7)
+        noisy = rng.integers(0, 256, size=(720, 1280, 3), dtype=np.uint8)
+        raw_buf = io.BytesIO()
+        Image.fromarray(noisy, mode="RGB").save(raw_buf, format="JPEG", quality=95)
+        big_jpeg = raw_buf.getvalue()
+
+        msg = pub.build_frame_broadcast_message(
+            big_jpeg, seq=42, viewers=2, ts=1700000000.5
+        )
+        assert msg["topic"] == "realtime:bg-live-video"
+        assert msg["event"] == "broadcast"
+        assert msg["ref"] is None
+        outer = msg["payload"]
+        assert outer["type"] == "broadcast"
+        assert outer["event"] == "frame"
+        inner = outer["payload"]
+        assert inner["mime"] == "image/jpeg"
+        assert inner["w"] <= 800
+        assert inner["h"] <= 450
+        assert inner["seq"] == 42
+        assert inner["ts"] == pytest.approx(1700000000.5)
+        assert inner["fps"] == pytest.approx(4.0)
+        assert inner["viewers"] == 2
+        assert len(inner["b64"]) <= MAX_BROADCAST_B64_BYTES
+        decoded = base64.b64decode(inner["b64"])
+        assert decoded[:2] == b"\xff\xd8"
+        assert decoded[-2:] == b"\xff\xd9"
+
+        # Tight cap triggers iterative quality/size reduction
+        tight_b64, tw, th = prepare_broadcast_jpeg(
+            big_jpeg, max_width=800, max_height=450, quality=80, max_b64_bytes=16000
+        )
+        assert len(tight_b64) <= 16000
+        assert tw <= 800 and th <= 450
+    finally:
+        hub.stop()
+
+
+def test_supabase_realtime_ws_idle_gating_broadcast_and_health_secret_safety():
+    """End-to-end Phoenix WS: idle gating, presence/ping broadcast, safe /health."""
+    import base64
+    from http import HTTPStatus
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import websockets
+
+    from scripts.bg_live_view_relay import (
+        MAX_BROADCAST_B64_BYTES,
+        FrameRelayHub,
+        SupabaseRealtimeVideoPublisher,
+        create_relay_server,
+    )
+
+    secret_key = "sb_service_role_SUPER_SECRET_987654321"
+    jpegs = [
+        _make_test_jpeg((15, 30, 60)),
+        _make_test_jpeg((70, 25, 30)),
+        _make_test_jpeg((20, 80, 40)),
+    ]
+    vm_calls = {"count": 0}
+    vm_lock = threading.Lock()
+
+    class _MockVMHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            with vm_lock:
+                idx = vm_calls["count"]
+                vm_calls["count"] += 1
+            payload = json.dumps(
+                {
+                    "image_b64": base64.b64encode(jpegs[idx % len(jpegs)]).decode(
+                        "ascii"
+                    )
+                }
+            ).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+
+    vm_server = ThreadingHTTPServer(("127.0.0.1", 0), _MockVMHandler)
+    vm_server.daemon_threads = True
+    vm_port = vm_server.server_address[1]
+    vm_thread = threading.Thread(target=vm_server.serve_forever, daemon=True)
+    vm_thread.start()
+
+    # Local mock Phoenix WebSocket server running on its own asyncio thread
+    ws_records: dict[str, Any] = {
+        "joins": [],
+        "heartbeats": [],
+        "broadcasts": [],
+        "path": "",
+        "active_ws": None,
+    }
+    ws_ready = threading.Event()
+    ws_joined = threading.Event()
+    ws_stop_holder: dict[str, Any] = {"loop": None, "stop_ev": None, "port": 0}
+
+    def _run_mock_phoenix() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        stop_ev = asyncio.Event()
+        ws_stop_holder["loop"] = loop
+        ws_stop_holder["stop_ev"] = stop_ev
+
+        async def _handler(websocket: Any) -> None:
+            ws_records["active_ws"] = websocket
+            ws_records["path"] = getattr(websocket.request, "path", "")
+            async for raw in websocket:
+                msg = json.loads(raw)
+                ev = msg.get("event")
+                if ev == "phx_join":
+                    ws_records["joins"].append(msg)
+                    await websocket.send(
+                        json.dumps(
+                            {
+                                "topic": msg["topic"],
+                                "event": "phx_reply",
+                                "payload": {"status": "ok", "response": {}},
+                                "ref": msg.get("ref"),
+                            }
+                        )
+                    )
+                    await websocket.send(
+                        json.dumps(
+                            {
+                                "topic": msg["topic"],
+                                "event": "presence_state",
+                                "payload": {
+                                    "relay-host": {"metas": [{"phx_ref": "self"}]}
+                                },
+                                "ref": None,
+                            }
+                        )
+                    )
+                    ws_joined.set()
+                elif ev == "heartbeat":
+                    ws_records["heartbeats"].append(msg)
+                    await websocket.send(
+                        json.dumps(
+                            {
+                                "topic": "phoenix",
+                                "event": "phx_reply",
+                                "payload": {"status": "ok", "response": {}},
+                                "ref": msg.get("ref"),
+                            }
+                        )
+                    )
+                elif ev == "broadcast":
+                    ws_records["broadcasts"].append(msg)
+
+        async def _serve() -> None:
+            async with websockets.serve(_handler, "127.0.0.1", 0) as srv:
+                ws_stop_holder["port"] = srv.sockets[0].getsockname()[1]
+                ws_ready.set()
+                await stop_ev.wait()
+
+        try:
+            loop.run_until_complete(_serve())
+        finally:
+            loop.close()
+
+    ws_thread = threading.Thread(target=_run_mock_phoenix, daemon=True)
+    ws_thread.start()
+    assert ws_ready.wait(timeout=3.0)
+    ws_port = ws_stop_holder["port"]
+
+    def _push_to_client(payload: dict[str, Any]) -> None:
+        loop = ws_stop_holder["loop"]
+        ws = ws_records["active_ws"]
+        assert loop is not None and ws is not None
+        fut = asyncio.run_coroutine_threadsafe(ws.send(json.dumps(payload)), loop)
+        fut.result(timeout=2.0)
+
+    hub = FrameRelayHub(
+        vm_url=f"http://127.0.0.1:{vm_port}",
+        active_fps=3.0,
+        idle_fps=0.25,
+        stale_after_seconds=10.0,
+        upstream_timeout_s=1.0,
+    )
+    pub = SupabaseRealtimeVideoPublisher(
+        hub=hub,
+        supabase_url=f"http://127.0.0.1:{ws_port}",
+        supabase_key=secret_key,
+        channel="bg-live-video",
+        broadcast_fps=4.0,
+        broadcast_width=800,
+        broadcast_height=450,
+        broadcast_quality=62,
+        viewer_ttl_seconds=0.35,
+        heartbeat_interval_s=0.5,
+        initial_backoff_s=0.1,
+        max_backoff_s=0.5,
+    )
+    relay = create_relay_server(host="127.0.0.1", port=0, hub=hub)
+    relay_port = relay.server_address[1]
+    relay_url = f"http://127.0.0.1:{relay_port}"
+
+    hub.start()
+    pub.start()
+    relay_thread = threading.Thread(
+        target=relay.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    relay_thread.start()
+
+    try:
+        assert ws_joined.wait(timeout=4.0)
+        assert f"apikey={secret_key}" in ws_records["path"]
+        assert "vsn=1.0.0" in ws_records["path"]
+        assert len(ws_records["joins"]) == 1
+        join_msg = ws_records["joins"][0]
+        assert join_msg["topic"] == "realtime:bg-live-video"
+        assert join_msg["payload"] == {
+            "config": {
+                "broadcast": {"self": False, "ack": False},
+                "presence": {"key": "relay-host"},
+            }
+        }
+
+        with httpx.Client(timeout=3.0, trust_env=False) as client:
+            # 1. Zero-viewer idle gating: 0 broadcasts sent & hub remains at idle_fps
+            time.sleep(0.6)
+            assert len(ws_records["broadcasts"]) == 0
+            assert len(ws_records["heartbeats"]) >= 1
+            h_idle_resp = client.get(f"{relay_url}/health")
+            assert h_idle_resp.status_code == 200
+            h_idle = h_idle_resp.json()
+            assert h_idle["supabase_enabled"] is True
+            assert h_idle["supabase_connected"] is True
+            assert h_idle["supabase_viewers"] == 0
+            assert h_idle["supabase_frames_sent"] == 0
+            assert h_idle["current_poll_fps"] == pytest.approx(0.25)
+            assert secret_key not in h_idle_resp.text
+            assert "apikey" not in h_idle_resp.text
+
+            # 2. Viewer joins via presence_diff + viewer_ping -> starts broadcasting
+            _push_to_client(
+                {
+                    "topic": "realtime:bg-live-video",
+                    "event": "presence_diff",
+                    "payload": {
+                        "joins": {"viewer-1": {"metas": [{"phx_ref": "v1"}]}},
+                        "leaves": {},
+                    },
+                    "ref": None,
+                }
+            )
+            _push_to_client(
+                {
+                    "topic": "realtime:bg-live-video",
+                    "event": "broadcast",
+                    "payload": {
+                        "type": "broadcast",
+                        "event": "viewer_ping",
+                        "payload": {"viewer_id": "viewer-2"},
+                    },
+                    "ref": None,
+                }
+            )
+
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and len(ws_records["broadcasts"]) < 2:
+                time.sleep(0.05)
+
+            assert len(ws_records["broadcasts"]) >= 2
+            frame_msg = ws_records["broadcasts"][0]
+            assert frame_msg["topic"] == "realtime:bg-live-video"
+            assert frame_msg["event"] == "broadcast"
+            assert frame_msg["ref"] is None
+            assert frame_msg["payload"]["type"] == "broadcast"
+            assert frame_msg["payload"]["event"] == "frame"
+            fp = frame_msg["payload"]["payload"]
+            assert fp["mime"] == "image/jpeg"
+            assert len(fp["b64"]) <= MAX_BROADCAST_B64_BYTES
+            raw_jpg = base64.b64decode(fp["b64"])
+            assert raw_jpg[:2] == b"\xff\xd8"
+            assert raw_jpg[-2:] == b"\xff\xd9"
+            assert fp["w"] <= 800 and fp["h"] <= 450
+            assert fp["fps"] == pytest.approx(4.0)
+            assert fp["viewers"] >= 1
+
+            h_live_resp = client.get(f"{relay_url}/health")
+            h_live = h_live_resp.json()
+            assert h_live["supabase_enabled"] is True
+            assert h_live["supabase_connected"] is True
+            assert h_live["supabase_viewers"] >= 1
+            assert h_live["supabase_frames_sent"] >= 2
+            assert h_live["current_poll_fps"] == pytest.approx(4.0)
+            assert secret_key not in h_live_resp.text
+
+            # 3. Presence leaves + ping TTL expires -> returns to 0 viewers & idle_fps
+            _push_to_client(
+                {
+                    "topic": "realtime:bg-live-video",
+                    "event": "presence_diff",
+                    "payload": {
+                        "joins": {},
+                        "leaves": {"viewer-1": {"metas": [{"phx_ref": "v1"}]}},
+                    },
+                    "ref": None,
+                }
+            )
+            time.sleep(0.55)
+            h_back = client.get(f"{relay_url}/health").json()
+            assert h_back["supabase_viewers"] == 0
+            assert h_back["current_poll_fps"] == pytest.approx(0.25)
+            sent_after_idle = len(ws_records["broadcasts"])
+            time.sleep(0.4)
+            assert len(ws_records["broadcasts"]) == sent_after_idle
+    finally:
+        pub.stop()
+        hub.stop()
+        relay.shutdown()
+        relay.server_close()
+        relay_thread.join(timeout=3.0)
+        if ws_stop_holder["loop"] is not None and ws_stop_holder["stop_ev"] is not None:
+            ws_stop_holder["loop"].call_soon_threadsafe(ws_stop_holder["stop_ev"].set)
+        ws_thread.join(timeout=3.0)
+        vm_server.shutdown()
+        vm_server.server_close()
+        vm_thread.join(timeout=3.0)
