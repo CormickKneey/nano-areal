@@ -10,6 +10,7 @@ from nano_areal.battlegrounds.power_log import BattlegroundsState
 
 ActionType = Literal[
     "BUY",
+    "BUY_TIMEWARPED",
     "SELL",
     "PLAY",
     "REORDER",
@@ -24,6 +25,9 @@ ActionType = Literal[
 SYSTEM_PROMPT = (
     "You are an expert Hearthstone Battlegrounds AI agent. "
     "Pick the single best legal action ID for the current state. "
+    "Strategy: upgrade Tavern regularly (typically T2 on Turn 2, scaling to T3-T5 in "
+    "midgame when affordable rather than staying at T1); during Special/Timewarped "
+    "Tavern, prioritize buying strong Timewarped cards with Chronum. "
     "Be concise. Always include brief reasoning inside <think>...</think> "
     "before <action>ID</action>. Respond strictly in this format:\n"
     "<think>short strategic reasoning (max 2 sentences)</think>\n"
@@ -72,6 +76,42 @@ class ParsedDecision:
 def generate_legal_actions(state: BattlegroundsState) -> list[LegalAction]:
     """Generate a deterministic, compact list of legal actions `[0..K]`."""
     raw_actions: list[tuple[ActionType, str, dict[str, Any]]] = []
+
+    # 0. Special / Timewarped Tavern locks normal board actions (UPGRADE/HP/etc.)
+    if state.is_timewarped_shop:
+        for idx, offer in enumerate(state.timewarped_cards):
+            if state.chronum_left >= offer.cost:
+                tribe = f" {offer.minion_type}" if offer.minion_type else ""
+                kw = f" [{','.join(offer.keywords)}]" if offer.keywords else ""
+                stats = (
+                    f"{offer.atk}/{offer.health}"
+                    if offer.card_type == "MINION"
+                    else offer.card_type
+                )
+                raw_actions.append(
+                    (
+                        "BUY_TIMEWARPED",
+                        f"BUY_TIMEWARPED [{idx + 1}] {offer.name} "
+                        f"({stats}{tribe}, {offer.cost} Chronum){kw}",
+                        {
+                            "shop_index": idx,
+                            "shop_count": len(state.timewarped_cards),
+                            "entity_id": offer.entity_id,
+                            "card_id": offer.card_id,
+                            "cost": offer.cost,
+                            "timewarped": True,
+                        },
+                    )
+                )
+        if not raw_actions:
+            raw_actions.append(
+                (
+                    "END_TURN",
+                    "END_TURN (finish Timewarped Tavern)",
+                    {"timewarped": True},
+                )
+            )
+        return _number_actions(raw_actions)
 
     # 1. Discover / hero selection choices mask all other actions
     if state.discover_options:
@@ -313,14 +353,33 @@ def format_state_text(state: BattlegroundsState) -> str:
         hero_line = "Hero=Unknown"
 
     upgrade_str = f"Up={state.upgrade_cost}g" if state.tavern_tier < 6 else "Up=MAX"
+    currency_str = (
+        f"TIMEWARPED Chronum={state.chronum_left}/{state.chronum_max}"
+        if state.is_timewarped_shop
+        else f"Gold={state.gold}/{state.max_gold}"
+    )
     header = (
         f"T{state.turn} [{state.phase}] | {hero_line} | "
-        f"Gold={state.gold}/{state.max_gold} | "
+        f"{currency_str} | "
         f"Tier={state.tavern_tier} ({upgrade_str}) | "
         f"LastCombatDelta={state.last_combat_hp_delta:+d}"
     )
 
     lines = [header]
+
+    if state.is_timewarped_shop:
+        if state.timewarped_cards:
+            tw_items = []
+            for i, c in enumerate(state.timewarped_cards, start=1):
+                meta = [x for x in (c.minion_type, ",".join(c.keywords)) if x]
+                suffix = f"({';'.join(meta)})" if meta else ""
+                stats = (
+                    f"{c.atk}/{c.health}" if c.card_type == "MINION" else c.card_type
+                )
+                tw_items.append(f"{i}:{c.name} {stats} {c.cost}Chronum{suffix}")
+            lines.append("TimewarpedShop: " + " | ".join(tw_items))
+        else:
+            lines.append("TimewarpedShop: (empty)")
 
     if state.board:
         board_items = []

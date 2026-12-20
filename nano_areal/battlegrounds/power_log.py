@@ -137,7 +137,11 @@ _BLOCK_START_RE = re.compile(
 _CHOICE_HEADER_RE = re.compile(
     r"^id=(?P<choice_id>\d+)\s+Player=(?P<player>.+?)\s+.*ChoiceType=(?P<choice_type>\S+)"
 )
+_CHOICE_SOURCE_RE = re.compile(r"^Source=(?P<entity>\[.+\]|\S+)")
 _CHOICE_ENTITY_RE = re.compile(r"^Entities\[(?P<idx>\d+)\]=(?P<entity>\[.+\]|\S+)")
+_ENTITIES_CHOSEN_HEADER_RE = re.compile(
+    r"^id=(?P<choice_id>\d+)\s+Player=(?P<player>.+?)\s+EntitiesCount=(?P<count>\d+)"
+)
 _SEND_CHOICES_RE = re.compile(r"^id=(?P<choice_id>\d+)\s+ChoiceType=")
 
 
@@ -390,6 +394,40 @@ class DiscoverOption:
 
 
 @dataclass
+class TimewarpedOffer:
+    """One card offered inside the Special/Timewarped Tavern (BG34 BlackMarket)."""
+
+    entity_id: int
+    card_id: str
+    name: str
+    index: int
+    card_type: str = "MINION"
+    cost: int = 1
+    atk: int = 0
+    health: int = 0
+    tech_level: int = 1
+    minion_type: str = ""
+    keywords: list[str] = field(default_factory=list)
+    text: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entity_id": self.entity_id,
+            "card_id": self.card_id,
+            "name": self.name,
+            "index": self.index,
+            "card_type": self.card_type,
+            "cost": self.cost,
+            "atk": self.atk,
+            "health": self.health,
+            "tech_level": self.tech_level,
+            "minion_type": self.minion_type,
+            "keywords": list(self.keywords),
+            "text": self.text,
+        }
+
+
+@dataclass
 class BattlegroundsState:
     """Structured snapshot of a Hearthstone Battlegrounds match."""
 
@@ -408,6 +446,10 @@ class BattlegroundsState:
     hand: list[HandCardState] = field(default_factory=list)
     shop: list[MinionState] = field(default_factory=list)
     discover_options: list[DiscoverOption] = field(default_factory=list)
+    is_timewarped_shop: bool = False
+    timewarped_cards: list[TimewarpedOffer] = field(default_factory=list)
+    chronum_left: int = 0
+    chronum_max: int = 0
     shop_frozen: bool = False
     last_combat_hp_delta: int = 0
     last_player_damage_taken: int = 0
@@ -433,6 +475,10 @@ class BattlegroundsState:
             "hand": [c.to_dict() for c in self.hand],
             "shop": [s.to_dict() for s in self.shop],
             "discover_options": [d.to_dict() for d in self.discover_options],
+            "is_timewarped_shop": self.is_timewarped_shop,
+            "timewarped_cards": [c.to_dict() for c in self.timewarped_cards],
+            "chronum_left": self.chronum_left,
+            "chronum_max": self.chronum_max,
             "last_combat_hp_delta": self.last_combat_hp_delta,
             "placement": self.placement,
         }
@@ -543,6 +589,7 @@ class PowerLogParser:
     ):
         self.card_db = card_db or CardDatabase()
         self.local_player_name = local_player_name
+        self._remembered_local_battletag: str | None = local_player_name
         self._reset_game()
 
     def _reset_game(self) -> None:
@@ -555,7 +602,13 @@ class PowerLogParser:
         self.bob_player_id: int = 2
         self._current_entity_id: int | None = None
         self._in_choice_block: bool = False
+        self._in_choice_source_is_timewarped: bool = False
+        self._in_chosen_block: bool = False
         self._pending_choice_ids: list[int] = []
+        self._alt_tavern_active: bool = False
+        self._timewarped_choice_ids: list[int] = []
+        self._client_combat_animating: bool = False
+        self._choice_waiting_for_ui: bool = False
         self._block_stack: list[tuple[str, int | None]] = []
 
         self._game_id = f"bg-{uuid.uuid4().hex[:12]}"
@@ -571,6 +624,22 @@ class PowerLogParser:
         self._last_player_damage_taken: int = 0
         self._last_opponent_damage_dealt: int = 0
         self._placement: int | None = None
+
+    @property
+    def client_combat_animating(self) -> bool:
+        return self._client_combat_animating
+
+    @property
+    def choice_waiting_for_ui(self) -> bool:
+        return self._choice_waiting_for_ui
+
+    @property
+    def is_ui_transitioning(self) -> bool:
+        return self._client_combat_animating or self._choice_waiting_for_ui
+
+    def clear_ui_transition_wait(self) -> None:
+        self._client_combat_animating = False
+        self._choice_waiting_for_ui = False
 
     def feed_lines(self, lines: list[str] | tuple[str, ...]) -> list[LogEvent]:
         events: list[LogEvent] = []
@@ -590,13 +659,25 @@ class PowerLogParser:
         if m:
             source = m.group("source")
             body = m.group("body")
-            # Ignore PowerTaskList duplicates — GameState is authoritative and earlier.
+            # PowerTaskList reflects client-side animation playback. We ignore
+            # state mutations here (GameState is authoritative), but track the
+            # client combat-animation boundaries so live play does not click
+            # blindly while combat animations or the Recruiting banner play.
             if source.startswith("PowerTaskList"):
+                self._handle_tasklist_sync(body.strip())
+                return []
+            if source.startswith("ChoiceCardMgr."):
+                self._handle_choice_card_mgr(source, body.strip())
+                return []
+            if source.startswith("PowerProcessor."):
                 return []
 
         stripped = body.strip()
         if not stripped:
             return []
+
+        if not source.endswith("DebugPrintEntitiesChosen"):
+            self._in_chosen_block = False
 
         if source.endswith("DebugPrintGame"):
             self._handle_debug_print_game(stripped)
@@ -605,11 +686,62 @@ class PowerLogParser:
         if source.endswith("DebugPrintEntityChoices"):
             return self._handle_entity_choices(stripped)
 
+        if source.endswith("DebugPrintEntitiesChosen"):
+            return self._handle_entities_chosen(stripped)
+
         if source.endswith(("SendChoices", "DebugPrintChoices")):
             return self._handle_choices_resolved(stripped)
 
         # Default: GameState.DebugPrintPower (or raw fixture lines)
         return self._handle_power_line(stripped)
+
+    def _handle_tasklist_sync(self, stripped: str) -> None:
+        m = _TAG_CHANGE_RE.match(stripped)
+        if not m:
+            return
+        if m.group("entity").strip() != "GameEntity":
+            return
+        tag = m.group("tag")
+        val = m.group("value").strip()
+        if (tag == "BOARD_VISUAL_STATE" and val == "2") or (
+            tag == "BACON_IN_COMBAT_PHASE" and val == "1"
+        ):
+            self._client_combat_animating = True
+        elif (tag == "BACON_IN_COMBAT_PHASE" and val == "0") or (
+            tag == "BOARD_VISUAL_STATE" and val == "1"
+        ):
+            self._client_combat_animating = False
+        elif tag == "STATE" and val == "COMPLETE":
+            self._client_combat_animating = False
+            self._choice_waiting_for_ui = False
+
+    def _handle_choice_card_mgr(self, source: str, stripped: str) -> None:
+        if source.endswith("WaitThenShowChoices"):
+            if "WAIT" in stripped:
+                self._choice_waiting_for_ui = True
+            elif "BEGIN" in stripped:
+                self._choice_waiting_for_ui = False
+                self._client_combat_animating = False
+        elif source.endswith(("WaitThenHideChoicesFromPacket", "WaitThenHideChoices")):
+            self._choice_waiting_for_ui = False
+
+    def _register_player_alias(self, name: str) -> None:
+        clean = name.strip()
+        if not clean:
+            return
+        local_eid = self.player_entities.get(self.local_player_id)
+        if local_eid is not None and "#" in clean:
+            self.name_to_entity_id[clean] = local_eid
+            self._remembered_local_battletag = clean
+
+    @staticmethod
+    def _is_timewarped_entity(ent: EntityState) -> bool:
+        return (
+            _as_bool(ent.tags.get("IS_A_SHOP_CHOICE_CARD"))
+            or _as_bool(ent.tags.get("BACON_TIMEWARPED"))
+            or _as_int(ent.tags.get("CARD_ALTERNATE_COST"), 0) > 0
+            or "BG34_BlackMarket" in ent.card_id
+        )
 
     def _handle_debug_print_game(self, stripped: str) -> None:
         m = _PLAYER_NAME_RE.match(stripped)
@@ -622,12 +754,38 @@ class PowerLogParser:
         if eid is not None:
             self.name_to_entity_id[name] = eid
         self._reconcile_player_roles()
+        if pid == self.local_player_id and "#" in name:
+            self._remembered_local_battletag = name
 
     def _handle_entity_choices(self, stripped: str) -> list[LogEvent]:
-        if _CHOICE_HEADER_RE.match(stripped):
+        m_hdr = _CHOICE_HEADER_RE.match(stripped)
+        if m_hdr:
+            self._register_player_alias(m_hdr.group("player"))
             self._in_choice_block = True
-            self._pending_choice_ids = []
+            self._in_choice_source_is_timewarped = self._alt_tavern_active
+            if self._alt_tavern_active:
+                self._timewarped_choice_ids = []
+                self._pending_choice_ids = []
+            else:
+                self._pending_choice_ids = []
             return []
+
+        m_src = _CHOICE_SOURCE_RE.match(stripped)
+        if m_src and self._in_choice_block:
+            spec = _parse_entity_spec(m_src.group("entity"))
+            src_card_id = spec.get("cardId", "")
+            src_name = spec.get("entityName", "")
+            if (
+                "BlackMarket" in src_card_id
+                or "时空扭曲酒馆" in src_name
+                or "Timewarped" in src_name
+            ):
+                self._in_choice_source_is_timewarped = True
+                self._alt_tavern_active = True
+                self._timewarped_choice_ids = []
+                self._pending_choice_ids = []
+            return []
+
         m = _CHOICE_ENTITY_RE.match(stripped)
         if m and self._in_choice_block:
             spec = _parse_entity_spec(m.group("entity"))
@@ -643,6 +801,23 @@ class PowerLogParser:
                     and "UNKNOWN ENTITY" not in spec["entityName"]
                 ):
                     ent.name = spec["entityName"]
+
+                if (
+                    self._in_choice_source_is_timewarped
+                    or self._alt_tavern_active
+                    or self._is_timewarped_entity(ent)
+                ):
+                    self._in_choice_source_is_timewarped = True
+                    self._alt_tavern_active = True
+                    if self._pending_choice_ids:
+                        for prev_id in self._pending_choice_ids:
+                            if prev_id not in self._timewarped_choice_ids:
+                                self._timewarped_choice_ids.append(prev_id)
+                        self._pending_choice_ids = []
+                    if eid not in self._timewarped_choice_ids:
+                        self._timewarped_choice_ids.append(eid)
+                    return []
+
                 if eid not in self._pending_choice_ids:
                     self._pending_choice_ids.append(eid)
                 # Detect hero select if options are HERO cards before turn 1
@@ -668,13 +843,37 @@ class PowerLogParser:
                     ]
         return []
 
+    def _handle_entities_chosen(self, stripped: str) -> list[LogEvent]:
+        m_hdr = _ENTITIES_CHOSEN_HEADER_RE.match(stripped)
+        if m_hdr:
+            self._register_player_alias(m_hdr.group("player"))
+            self._in_chosen_block = True
+            self._in_choice_block = False
+            if not self._alt_tavern_active:
+                had_choices = bool(self._pending_choice_ids)
+                self._pending_choice_ids = []
+                if had_choices:
+                    return [LogEvent("discover_closed", self._turn, self._phase)]
+            return []
+
+        m_ent = _CHOICE_ENTITY_RE.match(stripped)
+        if m_ent and self._in_chosen_block:
+            spec = _parse_entity_spec(m_ent.group("entity"))
+            eid = _as_int(spec.get("id"), 0)
+            if eid and eid in self._timewarped_choice_ids:
+                self._timewarped_choice_ids = [
+                    cid for cid in self._timewarped_choice_ids if cid != eid
+                ]
+        return []
+
     def _handle_choices_resolved(self, stripped: str) -> list[LogEvent]:
         if _SEND_CHOICES_RE.match(stripped) or "ChosenEntities" in stripped:
-            had_choices = bool(self._pending_choice_ids)
             self._in_choice_block = False
-            self._pending_choice_ids = []
-            if had_choices:
-                return [LogEvent("discover_closed", self._turn, self._phase)]
+            if not self._alt_tavern_active:
+                had_choices = bool(self._pending_choice_ids)
+                self._pending_choice_ids = []
+                if had_choices:
+                    return [LogEvent("discover_closed", self._turn, self._phase)]
         return []
 
     def _handle_power_line(self, stripped: str) -> list[LogEvent]:
@@ -833,6 +1032,19 @@ class PowerLogParser:
                 return self.player_entities[pid]
         if raw == "GameEntity" and self.game_entity_id is not None:
             return self.game_entity_id
+        # Mid-match reconnects in localized clients may emit PlayerName="你"
+        # while TAG_CHANGE still addresses the BattleTag ("Name#1234") or Bob.
+        if "#" in raw and self.local_player_id in self.player_entities:
+            local_eid = self.player_entities[self.local_player_id]
+            self.name_to_entity_id[raw] = local_eid
+            self._remembered_local_battletag = raw
+            return local_eid
+        if (
+            "鲍勃" in raw or "bartender" in raw.lower()
+        ) and self.bob_player_id in self.player_entities:
+            bob_eid = self.player_entities[self.bob_player_id]
+            self.name_to_entity_id[raw] = bob_eid
+            return bob_eid
         return None
 
     def _reconcile_player_roles(self) -> None:
@@ -850,6 +1062,7 @@ class PowerLogParser:
                 (ent and _as_bool(ent.tags.get("BACON_DUMMY_PLAYER")))
                 or "bartender" in pname.lower()
                 or "bob" == pname.lower()
+                or "鲍勃" in pname
                 or (
                     ent
                     and ent.tags.get("HERO_ENTITY")
@@ -874,6 +1087,14 @@ class PowerLogParser:
         else:
             self.local_player_id = pids[0]
             self.bob_player_id = pids[1]
+
+        if (
+            self._remembered_local_battletag
+            and self.local_player_id in self.player_entities
+        ):
+            self.name_to_entity_id[self._remembered_local_battletag] = (
+                self.player_entities[self.local_player_id]
+            )
 
     def _is_bob_hero(self, hero_entity_id: int) -> bool:
         ent = self.entities.get(hero_entity_id)
@@ -945,9 +1166,43 @@ class PowerLogParser:
                         events.append(
                             LogEvent("phase_changed", self._turn, self._phase)
                         )
+            elif tag == "BACON_ALT_TAVERN_IN_PROGRESS":
+                if _as_bool(value):
+                    self._alt_tavern_active = True
+                    self._pending_choice_ids = []
+                else:
+                    self._alt_tavern_active = False
+                    self._timewarped_choice_ids = []
+                    self._in_choice_source_is_timewarped = False
             elif tag == "STATE" and value == "COMPLETE":
                 events.extend(self._mark_game_over())
             return events
+
+        # Track Special/Timewarped Tavern shop-choice cards entering/leaving
+        if tag == "IS_A_SHOP_CHOICE_CARD":
+            if _as_bool(value):
+                self._alt_tavern_active = True
+                if entity_id in self._pending_choice_ids:
+                    self._pending_choice_ids = [
+                        cid for cid in self._pending_choice_ids if cid != entity_id
+                    ]
+                if entity_id not in self._timewarped_choice_ids:
+                    self._timewarped_choice_ids.append(entity_id)
+            else:
+                if entity_id in self._timewarped_choice_ids:
+                    self._timewarped_choice_ids = [
+                        cid for cid in self._timewarped_choice_ids if cid != entity_id
+                    ]
+        elif tag == "ZONE" and value in (
+            "HAND",
+            "PLAY",
+            "GRAVEYARD",
+            "REMOVEDFROMGAME",
+        ):
+            if entity_id in self._timewarped_choice_ids:
+                self._timewarped_choice_ids = [
+                    cid for cid in self._timewarped_choice_ids if cid != entity_id
+                ]
 
         # Local player transitions
         local_player_eid = self.player_entities.get(self.local_player_id)
@@ -986,6 +1241,9 @@ class PowerLogParser:
         self._phase = "combat"
         self._pending_choice_ids = []
         self._in_choice_block = False
+        self._in_choice_source_is_timewarped = False
+        self._alt_tavern_active = False
+        self._timewarped_choice_ids = []
         hero = self._build_hero_state()
         self._pre_combat_player_hp = hero.effective_hp if hero else None
         opp_hero = self._find_opponent_combat_hero()
@@ -1040,6 +1298,11 @@ class PowerLogParser:
             self._turn = max(1, self._turn - 1)
         if self._phase != "game_over":
             self._phase = "game_over"
+            self._alt_tavern_active = False
+            self._timewarped_choice_ids = []
+            self._pending_choice_ids = []
+            self._client_combat_animating = False
+            self._choice_waiting_for_ui = False
             events.append(
                 LogEvent(
                     "game_over",
@@ -1181,20 +1444,49 @@ class PowerLogParser:
             _as_int(player_ent.tags.get("TEMP_RESOURCES"), 0) if player_ent else 0
         )
         gold = max(0, max_gold + temp_gold - used_gold)
-        tavern_tier = max(
-            1, _as_int(player_ent.tags.get("PLAYER_TECH_LEVEL"), 1) if player_ent else 1
+        local_hero_id = self._local_hero_entity_id()
+        local_hero_ent = (
+            self.entities.get(local_hero_id) if local_hero_id is not None else None
         )
+        player_tier = (
+            _as_int(player_ent.tags.get("PLAYER_TECH_LEVEL"), 1) if player_ent else 1
+        )
+        hero_tier = (
+            _as_int(local_hero_ent.tags.get("PLAYER_TECH_LEVEL"), 1)
+            if local_hero_ent is not None
+            else 1
+        )
+        tavern_tier = max(1, player_tier, hero_tier)
 
-        # Look up tavern upgrade & refresh button entities if present
-        upgrade_cost = DEFAULT_UPGRADE_COSTS.get(tavern_tier, 0)
-        refresh_cost = 1
+        # Look up active local tavern upgrade & refresh button entities (newest ID wins)
+        best_tech_btn: EntityState | None = None
+        best_reroll_btn: EntityState | None = None
         for ent in self.entities.values():
             if ent.zone != "PLAY":
                 continue
-            if "TechUp" in ent.card_id and "COST" in ent.tags:
-                upgrade_cost = ent.cost
-            elif "Reroll_Button" in ent.card_id and "COST" in ent.tags:
-                refresh_cost = ent.cost
+            if ent.controller not in (0, self.local_player_id):
+                continue
+            if "TechUp" in ent.card_id:
+                if best_tech_btn is None or ent.entity_id > best_tech_btn.entity_id:
+                    best_tech_btn = ent
+            elif "Reroll_Button" in ent.card_id:
+                if (
+                    best_reroll_btn is None
+                    or ent.entity_id > best_reroll_btn.entity_id
+                ):
+                    best_reroll_btn = ent
+
+        if best_tech_btn is not None and best_tech_btn.tech_level >= 2:
+            tavern_tier = max(tavern_tier, best_tech_btn.tech_level - 1)
+
+        upgrade_cost = DEFAULT_UPGRADE_COSTS.get(tavern_tier, 0)
+        if best_tech_btn is not None and "COST" in best_tech_btn.tags:
+            upgrade_cost = best_tech_btn.cost
+        refresh_cost = (
+            best_reroll_btn.cost
+            if (best_reroll_btn is not None and "COST" in best_reroll_btn.tags)
+            else 1
+        )
 
         board_ents = [
             ent
@@ -1234,24 +1526,91 @@ class PowerLogParser:
         ]
         shop_frozen = any(item.frozen for item in shop)
 
-        discover_options: list[DiscoverOption] = []
-        for idx, cid in enumerate(self._pending_choice_ids):
-            ent = self.entities.get(cid)
-            if ent is None:
-                continue
-            info = self.card_db.resolve(ent.card_id, fallback_name=ent.name)
-            discover_options.append(
-                DiscoverOption(
-                    entity_id=ent.entity_id,
-                    card_id=ent.card_id,
-                    name=info.name,
-                    index=idx,
-                    card_type=ent.card_type or info.card_type,
-                    atk=ent.atk,
-                    health=ent.health,
-                    text=info.text,
+        # Special/Timewarped Tavern (BG34 BlackMarket / IS_A_SHOP_CHOICE_CARD)
+        timewarped_cards: list[TimewarpedOffer] = []
+        if self._phase not in ("combat", "game_over"):
+            tw_candidate_ids = list(self._timewarped_choice_ids)
+            if not tw_candidate_ids and self._alt_tavern_active:
+                tw_ents = [
+                    ent
+                    for ent in self.entities.values()
+                    if ent.controller in (0, self.local_player_id)
+                    and ent.zone == "SETASIDE"
+                    and _as_bool(ent.tags.get("IS_A_SHOP_CHOICE_CARD"))
+                ]
+                tw_ents.sort(key=lambda e: e.entity_id)
+                tw_candidate_ids = [e.entity_id for e in tw_ents]
+
+            tw_idx = 0
+            for cid in tw_candidate_ids:
+                ent = self.entities.get(cid)
+                if ent is None:
+                    continue
+                if ent.zone in ("HAND", "PLAY", "GRAVEYARD", "REMOVEDFROMGAME"):
+                    continue
+                if ent.tags.get("IS_A_SHOP_CHOICE_CARD") == "0":
+                    continue
+                info = self.card_db.resolve(ent.card_id, fallback_name=ent.name)
+                override_cost = _as_int(ent.tags.get("BACON_OVERRIDE_BG_COST"), 0)
+                if override_cost > 0:
+                    tw_cost = override_cost
+                elif "COST" in ent.tags:
+                    tw_cost = ent.cost
+                else:
+                    tw_cost = 1
+                timewarped_cards.append(
+                    TimewarpedOffer(
+                        entity_id=ent.entity_id,
+                        card_id=ent.card_id,
+                        name=info.name,
+                        index=tw_idx,
+                        card_type=ent.card_type or info.card_type or "MINION",
+                        cost=tw_cost,
+                        atk=ent.atk,
+                        health=ent.health,
+                        tech_level=ent.tech_level or info.tech_level or 1,
+                        minion_type=ent.minion_type or info.minion_type,
+                        keywords=ent.keywords(),
+                        text=info.text,
+                    )
                 )
+                tw_idx += 1
+
+        is_timewarped_shop = (
+            self._phase not in ("combat", "game_over")
+            and bool(self._alt_tavern_active or timewarped_cards)
+        )
+        if is_timewarped_shop:
+            chronum_max = max_gold if max_gold > 0 else 2
+            chronum_left = (
+                max(0, max_gold + temp_gold - used_gold)
+                if max_gold > 0
+                else max(0, chronum_max - used_gold)
             )
+        else:
+            chronum_max = 0
+            chronum_left = 0
+            timewarped_cards = []
+
+        discover_options: list[DiscoverOption] = []
+        if not is_timewarped_shop:
+            for idx, cid in enumerate(self._pending_choice_ids):
+                ent = self.entities.get(cid)
+                if ent is None:
+                    continue
+                info = self.card_db.resolve(ent.card_id, fallback_name=ent.name)
+                discover_options.append(
+                    DiscoverOption(
+                        entity_id=ent.entity_id,
+                        card_id=ent.card_id,
+                        name=info.name,
+                        index=idx,
+                        card_type=ent.card_type or info.card_type,
+                        atk=ent.atk,
+                        health=ent.health,
+                        text=info.text,
+                    )
+                )
 
         placement = self._placement
         if placement is None and player_ent is not None:
@@ -1259,10 +1618,10 @@ class PowerLogParser:
             if 1 <= raw_place <= 8:
                 placement = raw_place
         if placement is None:
-            hid = self._local_hero_entity_id()
-            hero_ent = self.entities.get(hid) if hid is not None else None
-            if hero_ent is not None:
-                raw_place = _as_int(hero_ent.tags.get("PLAYER_LEADERBOARD_PLACE"), 0)
+            if local_hero_ent is not None:
+                raw_place = _as_int(
+                    local_hero_ent.tags.get("PLAYER_LEADERBOARD_PLACE"), 0
+                )
                 if 1 <= raw_place <= 8:
                     placement = raw_place
 
@@ -1282,6 +1641,10 @@ class PowerLogParser:
             hand=hand,
             shop=shop,
             discover_options=discover_options,
+            is_timewarped_shop=is_timewarped_shop,
+            timewarped_cards=timewarped_cards,
+            chronum_left=chronum_left,
+            chronum_max=chronum_max,
             shop_frozen=shop_frozen,
             last_combat_hp_delta=self._last_combat_hp_delta,
             last_player_damage_taken=self._last_player_damage_taken,
