@@ -77,8 +77,9 @@ def generate_legal_actions(state: BattlegroundsState) -> list[LegalAction]:
     """Generate a deterministic, compact list of legal actions `[0..K]`."""
     raw_actions: list[tuple[ActionType, str, dict[str, Any]]] = []
 
-    # 0. Special / Timewarped Tavern locks normal board actions (UPGRADE/HP/etc.)
-    if state.is_timewarped_shop:
+    # 0. Special / Timewarped Tavern locks normal board actions only while
+    #    active offers exist (never mask recruiting when timewarped_cards is empty).
+    if state.is_timewarped_shop and state.timewarped_cards:
         for idx, offer in enumerate(state.timewarped_cards):
             if state.chronum_left >= offer.cost:
                 tribe = f" {offer.minion_type}" if offer.minion_type else ""
@@ -353,9 +354,10 @@ def format_state_text(state: BattlegroundsState) -> str:
         hero_line = "Hero=Unknown"
 
     upgrade_str = f"Up={state.upgrade_cost}g" if state.tavern_tier < 6 else "Up=MAX"
+    tw_active = state.is_timewarped_shop and bool(state.timewarped_cards)
     currency_str = (
         f"TIMEWARPED Chronum={state.chronum_left}/{state.chronum_max}"
-        if state.is_timewarped_shop
+        if tw_active
         else f"Gold={state.gold}/{state.max_gold}"
     )
     header = (
@@ -367,19 +369,14 @@ def format_state_text(state: BattlegroundsState) -> str:
 
     lines = [header]
 
-    if state.is_timewarped_shop:
-        if state.timewarped_cards:
-            tw_items = []
-            for i, c in enumerate(state.timewarped_cards, start=1):
-                meta = [x for x in (c.minion_type, ",".join(c.keywords)) if x]
-                suffix = f"({';'.join(meta)})" if meta else ""
-                stats = (
-                    f"{c.atk}/{c.health}" if c.card_type == "MINION" else c.card_type
-                )
-                tw_items.append(f"{i}:{c.name} {stats} {c.cost}Chronum{suffix}")
-            lines.append("TimewarpedShop: " + " | ".join(tw_items))
-        else:
-            lines.append("TimewarpedShop: (empty)")
+    if tw_active:
+        tw_items = []
+        for i, c in enumerate(state.timewarped_cards, start=1):
+            meta = [x for x in (c.minion_type, ",".join(c.keywords)) if x]
+            suffix = f"({';'.join(meta)})" if meta else ""
+            stats = f"{c.atk}/{c.health}" if c.card_type == "MINION" else c.card_type
+            tw_items.append(f"{i}:{c.name} {stats} {c.cost}Chronum{suffix}")
+        lines.append("TimewarpedShop: " + " | ".join(tw_items))
 
     if state.board:
         board_items = []

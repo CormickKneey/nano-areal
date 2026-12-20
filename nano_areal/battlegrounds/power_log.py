@@ -641,6 +641,11 @@ class PowerLogParser:
         self._client_combat_animating = False
         self._choice_waiting_for_ui = False
 
+    def _clear_timewarped_shop(self) -> None:
+        self._alt_tavern_active = False
+        self._timewarped_choice_ids = []
+        self._in_choice_source_is_timewarped = False
+
     def feed_lines(self, lines: list[str] | tuple[str, ...]) -> list[LogEvent]:
         events: list[LogEvent] = []
         for line in lines:
@@ -1148,16 +1153,16 @@ class PowerLogParser:
                         events.append(
                             LogEvent("phase_changed", self._turn, self._phase)
                         )
-                elif (
-                    value == "MAIN_COMBAT"
-                    and not self._in_combat
-                    and self._phase != "game_over"
-                ):
-                    events.extend(self._enter_combat())
+                elif value == "MAIN_COMBAT" and self._phase != "game_over":
+                    self._clear_timewarped_shop()
+                    if not self._in_combat:
+                        events.extend(self._enter_combat())
             elif tag == "BOARD_VISUAL_STATE":
                 # Hearthstone BG: 1 = Tavern (recruiting), 2 = Combat
-                if value == "2" and not self._in_combat and self._phase != "game_over":
-                    events.extend(self._enter_combat())
+                if value == "2" and self._phase != "game_over":
+                    self._clear_timewarped_shop()
+                    if not self._in_combat:
+                        events.extend(self._enter_combat())
                 elif value == "1" and self._phase != "game_over":
                     if self._in_combat:
                         events.extend(self._leave_combat())
@@ -1171,23 +1176,52 @@ class PowerLogParser:
                     self._alt_tavern_active = True
                     self._pending_choice_ids = []
                 else:
-                    self._alt_tavern_active = False
-                    self._timewarped_choice_ids = []
-                    self._in_choice_source_is_timewarped = False
+                    self._clear_timewarped_shop()
+            elif tag == "BACON_TURNS_UNTIL_ALT_TAVERN":
+                if _as_int(value, 0) > 0:
+                    self._clear_timewarped_shop()
             elif tag == "STATE" and value == "COMPLETE":
                 events.extend(self._mark_game_over())
             return events
 
-        # Track Special/Timewarped Tavern shop-choice cards entering/leaving
+        # Track Special/Timewarped Tavern shop-choice cards entering/leaving.
+        # Guard against post-combat cleanup where Hearthstone moves unbought
+        # offers to REMOVEDFROMGAME and resets their card-def tags (which
+        # re-emits IS_A_SHOP_CHOICE_CARD=1 on REMOVEDFROMGAME entities during
+        # combat after BACON_ALT_TAVERN_IN_PROGRESS=0).
         if tag == "IS_A_SHOP_CHOICE_CARD":
             if _as_bool(value):
-                self._alt_tavern_active = True
-                if entity_id in self._pending_choice_ids:
-                    self._pending_choice_ids = [
-                        cid for cid in self._pending_choice_ids if cid != entity_id
-                    ]
-                if entity_id not in self._timewarped_choice_ids:
-                    self._timewarped_choice_ids.append(entity_id)
+                game_ent = (
+                    self.entities.get(self.game_entity_id)
+                    if self.game_entity_id is not None
+                    else None
+                )
+                alt_closed = (
+                    game_ent is not None
+                    and game_ent.tags.get("BACON_ALT_TAVERN_IN_PROGRESS") == "0"
+                )
+                turns_until_alt = (
+                    _as_int(game_ent.tags.get("BACON_TURNS_UNTIL_ALT_TAVERN"), 0)
+                    if game_ent is not None
+                    else 0
+                )
+                if (
+                    not self._in_combat
+                    and self._phase not in ("combat", "game_over")
+                    and ent.zone not in ("HAND", "PLAY", "GRAVEYARD", "REMOVEDFROMGAME")
+                    and ent.controller in (0, self.local_player_id)
+                    and not alt_closed
+                    and turns_until_alt <= 0
+                ):
+                    self._alt_tavern_active = True
+                    if entity_id in self._pending_choice_ids:
+                        self._pending_choice_ids = [
+                            cid
+                            for cid in self._pending_choice_ids
+                            if cid != entity_id
+                        ]
+                    if entity_id not in self._timewarped_choice_ids:
+                        self._timewarped_choice_ids.append(entity_id)
             else:
                 if entity_id in self._timewarped_choice_ids:
                     self._timewarped_choice_ids = [
@@ -1578,7 +1612,7 @@ class PowerLogParser:
 
         is_timewarped_shop = (
             self._phase not in ("combat", "game_over")
-            and bool(self._alt_tavern_active or timewarped_cards)
+            and bool(timewarped_cards)
         )
         if is_timewarped_shop:
             chronum_max = max_gold if max_gold > 0 else 2

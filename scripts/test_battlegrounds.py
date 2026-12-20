@@ -8743,3 +8743,279 @@ def test_live_combat_anim_sync_noop_guard_and_no_ghost_matches(tmp_path: Path):
             thread_c.join(timeout=5)
 
     asyncio.run(_run_part_c())
+
+
+def test_timewarped_exit_combat_cleanup_and_empty_offer_safety_invariant():
+    """Replay live L37377-L46929 Timewarped exit + post-combat tag-reset sequence."""
+    parser = PowerLogParser()
+    # 1. Setup game + open Timewarped Tavern (BG34 BlackMarket, local pid=1, Bob pid=9)
+    parser.feed_lines(
+        [
+            _gs("CREATE_GAME"),
+            _gs("    GameEntity EntityID=13"),
+            _gs("        tag=CARDTYPE value=GAME"),
+            _gs("        tag=BACON_ALT_TAVERN_SYSTEM_ACTIVE value=1"),
+            _gs("    Player EntityID=14 PlayerID=1 GameAccountId=[hi=1 lo=2]"),
+            _gs("        tag=CONTROLLER value=1"),
+            _gs("        tag=CARDTYPE value=PLAYER"),
+            _gs("        tag=PLAYER_ID value=1"),
+            _gs("        tag=HERO_ENTITY value=100"),
+            _gs("        tag=PLAYER_TECH_LEVEL value=2"),
+            _gs("        tag=RESOURCES value=2"),
+            _gs("    Player EntityID=15 PlayerID=9 GameAccountId=[hi=0 lo=0]"),
+            _gs("        tag=CONTROLLER value=9"),
+            _gs("        tag=CARDTYPE value=PLAYER"),
+            _gs("        tag=PLAYER_ID value=9"),
+            _gs("        tag=BACON_DUMMY_PLAYER value=1"),
+            _gs("PlayerID=1, PlayerName=灵光一现#51539", "GameState.DebugPrintGame"),
+            _gs("PlayerID=9, PlayerName=调酒师鲍勃", "GameState.DebugPrintGame"),
+            _gs("FULL_ENTITY - Creating ID=100 CardID=TB_BaconShop_HERO_93"),
+            _gs("    tag=CONTROLLER value=1"),
+            _gs("    tag=CARDTYPE value=HERO"),
+            _gs("    tag=HEALTH value=30"),
+            _gs("    tag=ZONE value=PLAY"),
+            _gs("FULL_ENTITY - Creating ID=600 CardID=TB_BaconShopTechUp03_Button"),
+            _gs("    tag=CONTROLLER value=1"),
+            _gs("    tag=CARDTYPE value=GAME_MODE_BUTTON"),
+            _gs("    tag=ZONE value=PLAY"),
+            _gs("    tag=TECH_LEVEL value=3"),
+            _gs("    tag=COST value=6"),
+            _gs("TAG_CHANGE Entity=GameEntity tag=TURN value=22"),
+            _gs("TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_ACTION"),
+            _gs(
+                "TAG_CHANGE Entity=GameEntity "
+                "tag=BACON_TURNS_UNTIL_ALT_TAVERN value=0"
+            ),
+            _gs(
+                "TAG_CHANGE Entity=GameEntity "
+                "tag=BACON_ALT_TAVERN_IN_PROGRESS value=1"
+            ),
+            _gs("FULL_ENTITY - Creating ID=2508 CardID=BG34_Giant_067"),
+            _gs("    tag=CONTROLLER value=1"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs("    tag=COST value=2"),
+            _gs("    tag=ATK value=8"),
+            _gs("    tag=HEALTH value=8"),
+            _gs("    tag=ZONE value=SETASIDE"),
+            _gs("    tag=BACON_TIMEWARPED value=1"),
+            _gs("TAG_CHANGE Entity=2508 tag=IS_A_SHOP_CHOICE_CARD value=1"),
+            _gs("FULL_ENTITY - Creating ID=2509 CardID=BG34_Giant_302"),
+            _gs("    tag=CONTROLLER value=1"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs("    tag=COST value=2"),
+            _gs("    tag=ATK value=5"),
+            _gs("    tag=HEALTH value=5"),
+            _gs("    tag=ZONE value=SETASIDE"),
+            _gs("    tag=BACON_TIMEWARPED value=1"),
+            _gs("TAG_CHANGE Entity=2509 tag=IS_A_SHOP_CHOICE_CARD value=1"),
+            _gs("FULL_ENTITY - Creating ID=2511 CardID=BG37_Giant_896"),
+            _gs("    tag=CONTROLLER value=1"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs("    tag=COST value=1"),
+            _gs("    tag=ATK value=7"),
+            _gs("    tag=HEALTH value=7"),
+            _gs("    tag=ZONE value=SETASIDE"),
+            _gs("    tag=BACON_TIMEWARPED value=1"),
+            _gs("TAG_CHANGE Entity=2511 tag=IS_A_SHOP_CHOICE_CARD value=1"),
+        ]
+    )
+    assert parser.state.is_timewarped_shop is True
+    assert [c.entity_id for c in parser.state.timewarped_cards] == [2508, 2509, 2511]
+
+    # 2. Exact live L37378-L37441: buy id=2509 into HAND and exit Timewarped Tavern
+    parser.feed_lines(
+        [
+            _gs(
+                "id=2 Player=灵光一现#51539 EntitiesCount=1",
+                "GameState.DebugPrintEntitiesChosen",
+            ),
+            _gs(
+                "  Entities[0]=[entityName=时空扭曲旋翼机 id=2509 zone=SETASIDE "
+                "zonePos=0 cardId=BG34_Giant_302 player=1]",
+                "GameState.DebugPrintEntitiesChosen",
+            ),
+            _gs(
+                "TAG_CHANGE Entity=[entityName=时空扭曲旋翼机 id=2509 zone=SETASIDE "
+                "zonePos=0 cardId=BG34_Giant_302 player=1] tag=ZONE value=HAND"
+            ),
+            _gs(
+                "TAG_CHANGE Entity=[entityName=时空扭曲旋翼机 id=2509 zone=SETASIDE "
+                "zonePos=0 cardId=BG34_Giant_302 player=1] "
+                "tag=IS_A_SHOP_CHOICE_CARD value=0"
+            ),
+            _gs("TAG_CHANGE Entity=灵光一现#51539 tag=RESOURCES_USED value=2"),
+            _gs(
+                "TAG_CHANGE Entity=GameEntity "
+                "tag=BACON_ALT_TAVERN_IN_PROGRESS value=0"
+            ),
+            _gs("TAG_CHANGE Entity=灵光一现#51539 tag=RESOURCES value=0"),
+            _gs("TAG_CHANGE Entity=灵光一现#51539 tag=RESOURCES_USED value=0"),
+            _gs("TAG_CHANGE Entity=灵光一现#51539 tag=RESOURCES value=8"),
+        ]
+    )
+    assert parser.state.is_timewarped_shop is False
+    assert parser.state.timewarped_cards == []
+
+    # 3. Exact live L38055 & L41154-L41247: combat starts, then Hearthstone destroys
+    #    unbought offers (ZONE=REMOVEDFROMGAME) and resets card-def tags re-emitting
+    #    IS_A_SHOP_CHOICE_CARD=1 on REMOVEDFROMGAME entities during combat!
+    parser.feed_lines(
+        [
+            _gs("    TAG_CHANGE Entity=GameEntity tag=BOARD_VISUAL_STATE value=2"),
+            _gs(
+                "    TAG_CHANGE Entity=[entityName=时空扭曲商贩元素 id=2508 "
+                "zone=SETASIDE zonePos=0 cardId=BG34_Giant_067 player=1] "
+                "tag=ZONE value=REMOVEDFROMGAME"
+            ),
+            _gs(
+                "    TAG_CHANGE Entity=[entityName=时空扭曲商贩元素 id=2508 "
+                "zone=SETASIDE zonePos=0 cardId=BG34_Giant_067 player=1] "
+                "tag=IS_A_SHOP_CHOICE_CARD value=0"
+            ),
+            _gs(
+                "    TAG_CHANGE Entity=[entityName=时空扭曲商贩元素 id=2508 "
+                "zone=SETASIDE zonePos=0 cardId=BG34_Giant_067 player=1] "
+                "tag=IS_A_SHOP_CHOICE_CARD value=1"
+            ),
+            _gs(
+                "    TAG_CHANGE Entity=[entityName=时空扭曲反射工程师 id=2511 "
+                "zone=SETASIDE zonePos=0 cardId=BG37_Giant_896 player=1] "
+                "tag=ZONE value=REMOVEDFROMGAME"
+            ),
+            _gs(
+                "    TAG_CHANGE Entity=[entityName=时空扭曲反射工程师 id=2511 "
+                "zone=SETASIDE zonePos=0 cardId=BG37_Giant_896 player=1] "
+                "tag=IS_A_SHOP_CHOICE_CARD value=0"
+            ),
+            _gs(
+                "    TAG_CHANGE Entity=[entityName=时空扭曲反射工程师 id=2511 "
+                "zone=SETASIDE zonePos=0 cardId=BG37_Giant_896 player=1] "
+                "tag=IS_A_SHOP_CHOICE_CARD value=1"
+            ),
+            # Return to Turn 26 normal recruiting (L41247, L41965, L42018)
+            _gs("    TAG_CHANGE Entity=GameEntity tag=BOARD_VISUAL_STATE value=1"),
+            _gs("    TAG_CHANGE Entity=GameEntity tag=TURN value=26"),
+            _gs("TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_START_TRIGGERS"),
+            _gs(
+                "TAG_CHANGE Entity=GameEntity "
+                "tag=BACON_TURNS_UNTIL_ALT_TAVERN value=4"
+            ),
+            _gs("TAG_CHANGE Entity=灵光一现#51539 tag=RESOURCES value=9"),
+            _gs("FULL_ENTITY - Creating ID=2972 CardID=BG35_814"),
+            _gs("    tag=CONTROLLER value=9"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs("    tag=ATK value=4"),
+            _gs("    tag=HEALTH value=4"),
+            _gs("    tag=ZONE value=PLAY"),
+            # PowerTaskList client replay (L46449-L46930)
+            _gs(
+                "    TAG_CHANGE Entity=[entityName=时空扭曲商贩元素 id=2508 "
+                "zone=SETASIDE zonePos=0 cardId=BG34_Giant_067 player=1] "
+                "tag=IS_A_SHOP_CHOICE_CARD value=1",
+                "PowerTaskList.DebugPrintPower",
+            ),
+            _gs(
+                "    TAG_CHANGE Entity=GameEntity tag=BOARD_VISUAL_STATE value=1",
+                "PowerTaskList.DebugPrintPower",
+            ),
+            _gs(
+                "    TAG_CHANGE Entity=GameEntity "
+                "tag=BACON_TURNS_UNTIL_ALT_TAVERN value=4",
+                "PowerTaskList.DebugPrintPower",
+            ),
+        ]
+    )
+    s_t26 = parser.state
+    assert s_t26.is_timewarped_shop is False
+    assert s_t26.timewarped_cards == []
+    t26_actions = generate_legal_actions(s_t26)
+    t26_types = {a.action_type for a in t26_actions}
+    assert {"UPGRADE", "BUY", "PLAY", "REFRESH", "END_TURN"}.issubset(t26_types)
+    assert "BUY_TIMEWARPED" not in t26_types
+    assert all("finish Timewarped Tavern" not in a.label for a in t26_actions)
+
+    # 4. BACON_TURNS_UNTIL_ALT_TAVERN > 0 and STEP=MAIN_COMBAT both clear active TW
+    parser.feed_lines(
+        [
+            _gs(
+                "TAG_CHANGE Entity=GameEntity "
+                "tag=BACON_TURNS_UNTIL_ALT_TAVERN value=0"
+            ),
+            _gs(
+                "TAG_CHANGE Entity=GameEntity "
+                "tag=BACON_ALT_TAVERN_IN_PROGRESS value=1"
+            ),
+            _gs("FULL_ENTITY - Creating ID=3100 CardID=BG34_Giant_042"),
+            _gs("    tag=CONTROLLER value=1"),
+            _gs("    tag=CARDTYPE value=MINION"),
+            _gs("    tag=COST value=1"),
+            _gs("    tag=ZONE value=SETASIDE"),
+            _gs("TAG_CHANGE Entity=3100 tag=IS_A_SHOP_CHOICE_CARD value=1"),
+        ]
+    )
+    assert parser.state.is_timewarped_shop is True
+    parser.feed_line(
+        _gs("TAG_CHANGE Entity=GameEntity tag=BACON_TURNS_UNTIL_ALT_TAVERN value=4")
+    )
+    assert parser.state.is_timewarped_shop is False
+
+    parser.feed_lines(
+        [
+            _gs(
+                "TAG_CHANGE Entity=GameEntity "
+                "tag=BACON_TURNS_UNTIL_ALT_TAVERN value=0"
+            ),
+            _gs(
+                "TAG_CHANGE Entity=GameEntity "
+                "tag=BACON_ALT_TAVERN_IN_PROGRESS value=1"
+            ),
+            _gs("TAG_CHANGE Entity=3100 tag=IS_A_SHOP_CHOICE_CARD value=1"),
+        ]
+    )
+    assert parser.state.is_timewarped_shop is True
+    parser.feed_line(_gs("TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_COMBAT"))
+    assert parser.state.is_timewarped_shop is False
+
+    # 5. state_prompt.py safety invariant: empty timewarped_cards NEVER masks recruiting
+    stale_tw_state = BattlegroundsState(
+        turn=26,
+        phase="recruiting",
+        gold=9,
+        max_gold=9,
+        tavern_tier=2,
+        upgrade_cost=6,
+        is_timewarped_shop=True,
+        timewarped_cards=[],
+        hand=[
+            HandCardState(
+                entity_id=2509,
+                card_id="BG34_Giant_302",
+                name="时空扭曲旋翼机",
+                position=1,
+                card_type="MINION",
+                cost=0,
+                atk=5,
+                health=5,
+            )
+        ],
+        shop=[
+            MinionState(
+                entity_id=2972,
+                card_id="BG35_814",
+                name="Shop Minion",
+                position=1,
+                atk=4,
+                health=4,
+                max_health=4,
+                cost=3,
+            )
+        ],
+    )
+    safe_actions = generate_legal_actions(stale_tw_state)
+    safe_types = {a.action_type for a in safe_actions}
+    assert {"UPGRADE", "BUY", "PLAY", "REFRESH", "END_TURN"}.issubset(safe_types)
+    assert "BUY_TIMEWARPED" not in safe_types
+    assert all("finish Timewarped Tavern" not in a.label for a in safe_actions)
+    prompt_txt = format_state_text(stale_tw_state)
+    assert "Gold=9/9" in prompt_txt
+    assert "TIMEWARPED" not in prompt_txt
