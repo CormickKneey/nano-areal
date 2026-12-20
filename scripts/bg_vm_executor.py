@@ -47,13 +47,42 @@ if str(_REPO_ROOT) not in sys.path:
 
 from nano_areal.battlegrounds.executor import (  # noqa: E402
     BoardGeometry,
+    _is_hearthstone_app_name,
     check_accessibility_trusted,
     check_screen_recording_ready,
     detect_hearthstone_window_bounds,
     detect_hearthstone_window_info,
+    get_frontmost_app_name,
     make_synthetic_jpeg_frame,
     normalize_overlay_coords,
 )
+
+# VM-first Hearthstone app bundle paths for server-side focus activation
+VM_HEARTHSTONE_APP_PATHS: tuple[str, ...] = (
+    "/Applications/Hearthstone/Hearthstone.app",
+    "/Volumes/workspace/Hearthstone/Hearthstone.app",
+    "/Applications/Hearthstone.app",
+)
+
+BATTLE_NET_BIN_PATHS: tuple[str, ...] = (
+    "/Applications/Battle.net.app/Contents/MacOS/Battle.net",
+    "/Volumes/workspace/Battle.net.app/Contents/MacOS/Battle.net",
+)
+
+
+def is_hearthstone_running() -> bool:
+    """Return True if a `Hearthstone` process is currently running."""
+    try:
+        res = subprocess.run(
+            ["pgrep", "-x", "Hearthstone"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
 
 # Minimal valid 1x1 transparent PNG for --mock /screenshot responses
 MOCK_PNG_BYTES = (
@@ -65,6 +94,54 @@ MOCK_PNG_BYTES = (
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def activate_hearthstone_sync(
+    *,
+    app_paths: tuple[str, ...] = VM_HEARTHSTONE_APP_PATHS,
+    settle_s: float = 0.15,
+) -> bool:
+    """Bring Hearthstone to the foreground on macOS without extra TCC prompts.
+
+    Checks `/Applications/Hearthstone/Hearthstone.app` first (standard UTM VM
+    install), then `/Volumes/workspace/Hearthstone/Hearthstone.app`, then
+    `/Applications/Hearthstone.app`, with fallback to `open -a Hearthstone`.
+    Strictly non-fatal: returns False if activation fails.
+    """
+    if sys.platform != "darwin":
+        return False
+    try:
+        if _is_hearthstone_app_name(get_frontmost_app_name()):
+            return True
+    except Exception:
+        pass
+
+    candidates: list[str] = []
+    for candidate in app_paths:
+        try:
+            if Path(candidate).exists():
+                candidates.append(candidate)
+                break
+        except OSError:
+            continue
+    candidates.append("Hearthstone")
+
+    for target in candidates:
+        try:
+            proc = subprocess.run(
+                ["open", "-a", target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                if settle_s > 0:
+                    time.sleep(settle_s)
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def _bezier_points(
@@ -206,6 +283,10 @@ class PointerBackend:
         mock: bool = False,
         mock_step_delay_s: float = 0.0,
         native_bridge: NativePointerBridgeClient | None = None,
+        auto_focus_hearthstone: bool | None = None,
+        focus_throttle_s: float = 3.0,
+        focus_settle_s: float = 0.15,
+        restart_wait_s: float = 2.0,
     ):
         self.mock = mock
         self.mock_step_delay_s = max(0.0, float(mock_step_delay_s))
@@ -216,6 +297,11 @@ class PointerBackend:
         self._frame_seq = 0
         self._cancel_event = threading.Event()
         self._state_lock = threading.Lock()
+        self._focus_lock = threading.Lock()
+        self._last_focus_ts: float = 0.0
+        self.focus_throttle_s = max(0.0, float(focus_throttle_s))
+        self.focus_settle_s = max(0.0, float(focus_settle_s))
+        self.restart_wait_s = max(0.0, float(restart_wait_s))
         self._active_action_id: str | None = None
         self._geometry = BoardGeometry()
         if not mock:
@@ -232,6 +318,11 @@ class PointerBackend:
                 self._quartz = None
             if self._native_bridge is None and self._quartz is None:
                 self.mock = True
+        self.auto_focus_hearthstone = (
+            (not self.mock and not os.environ.get("PYTEST_CURRENT_TEST"))
+            if auto_focus_hearthstone is None
+            else bool(auto_focus_hearthstone)
+        )
 
     @property
     def backend_name(self) -> str:
@@ -274,6 +365,89 @@ class PointerBackend:
             "interrupted_action_id": active_id,
             "was_active": active_id is not None,
         }
+
+    def launch_hearthstone(
+        self,
+        *,
+        force_restart: bool = False,
+        bnet_paths: tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        """Launch or restart Hearthstone via Battle.net `--exec=launch WTCG`."""
+        force = bool(force_restart)
+        resolved_bnet_paths = (
+            BATTLE_NET_BIN_PATHS if bnet_paths is None else bnet_paths
+        )
+        event: dict[str, Any] = {
+            "action": "launch_hearthstone",
+            "force_restart": force,
+            "ts": time.time(),
+        }
+        self.recorded_events.append(event)
+        if self.backend_name == "mock":
+            return {
+                "ok": True,
+                "launched": True,
+                "restarted": force,
+                "backend": "mock",
+            }
+        try:
+            if force:
+                subprocess.run(
+                    ["pkill", "-x", "Hearthstone"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                    check=False,
+                )
+                if self.restart_wait_s > 0.0:
+                    time.sleep(self.restart_wait_s)
+            elif is_hearthstone_running():
+                activate_hearthstone_sync(
+                    app_paths=VM_HEARTHSTONE_APP_PATHS,
+                    settle_s=self.focus_settle_s,
+                )
+                return {
+                    "ok": True,
+                    "launched": False,
+                    "already_running": True,
+                    "restarted": False,
+                    "backend": self.backend_name,
+                }
+
+            bnet_bin = next(
+                (p for p in resolved_bnet_paths if Path(p).is_file()), None
+            )
+            if bnet_bin is not None:
+                launch_cmd = [bnet_bin, "--exec=launch WTCG"]
+            else:
+                launch_cmd = [
+                    "open",
+                    "-a",
+                    "Battle.net",
+                    "--args",
+                    "--exec=launch WTCG",
+                ]
+            subprocess.Popen(
+                launch_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {
+                "ok": True,
+                "launched": True,
+                "restarted": force,
+                "launcher": launch_cmd[0],
+                "backend": self.backend_name,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "launched": False,
+                "restarted": force,
+                "error": f"{type(exc).__name__}: {exc}",
+                "backend": self.backend_name,
+            }
 
     def _detect_window_info(self) -> dict[str, Any] | None:
         if self.backend_name == "mock":
@@ -401,6 +575,36 @@ class PointerBackend:
             return self._cancel_event.is_set()
         return self._cancel_event.wait(timeout=seconds)
 
+    def _ensure_hearthstone_focused(self) -> bool:
+        """Throttled, non-fatal macOS Hearthstone activation before click/drag."""
+        if (
+            not self.auto_focus_hearthstone
+            or sys.platform != "darwin"
+            or self.backend_name == "mock"
+        ):
+            return False
+        try:
+            frontmost = get_frontmost_app_name()
+            if _is_hearthstone_app_name(frontmost):
+                return True
+            now = time.monotonic()
+            with self._focus_lock:
+                if (
+                    self._last_focus_ts > 0.0
+                    and (now - self._last_focus_ts) < self.focus_throttle_s
+                ):
+                    return False
+                self._last_focus_ts = now
+            ok = activate_hearthstone_sync(
+                app_paths=VM_HEARTHSTONE_APP_PATHS,
+                settle_s=self.focus_settle_s,
+            )
+            with self._focus_lock:
+                self._last_focus_ts = time.monotonic()
+            return ok
+        except Exception:
+            return False
+
     def click(
         self,
         x: float,
@@ -411,6 +615,7 @@ class PointerBackend:
     ) -> dict[str, Any]:
         t0 = time.monotonic()
         action_id = self._begin_action()
+        self._ensure_hearthstone_focused()
         self._detect_window_info()
         interrupted = False
         event = {"action": "click", "x": float(x), "y": float(y), "ts": time.time()}
@@ -489,6 +694,7 @@ class PointerBackend:
     ) -> dict[str, Any]:
         t0 = time.monotonic()
         action_id = self._begin_action()
+        self._ensure_hearthstone_focused()
         self._detect_window_info()
         interrupted = False
         mouse_down = False
@@ -863,6 +1069,20 @@ class _VMExecutorHandler(BaseHTTPRequestHandler):
             result = self.server.backend.interrupt()
             self._send_json(HTTPStatus.OK, result)
             return
+        if path == "/launch-hearthstone":
+            body = self._read_json(allow_empty=True)
+            if body is None:
+                return
+            result = self.server.backend.launch_hearthstone(
+                force_restart=bool(body.get("force_restart", False))
+            )
+            status = (
+                HTTPStatus.OK
+                if result.get("ok")
+                else HTTPStatus.INTERNAL_SERVER_ERROR
+            )
+            self._send_json(status, result)
+            return
         body = self._read_json()
         if body is None:
             return
@@ -916,9 +1136,16 @@ def create_server(
     token: str = "",
     mock: bool = False,
     mock_step_delay_s: float = 0.0,
+    auto_focus_hearthstone: bool | None = None,
+    focus_throttle_s: float = 3.0,
 ) -> VMExecutorHTTPServer:
     """Create a configured VMExecutorHTTPServer (use port=0 for ephemeral port)."""
-    backend = PointerBackend(mock=mock, mock_step_delay_s=mock_step_delay_s)
+    backend = PointerBackend(
+        mock=mock,
+        mock_step_delay_s=mock_step_delay_s,
+        auto_focus_hearthstone=auto_focus_hearthstone,
+        focus_throttle_s=focus_throttle_s,
+    )
     return VMExecutorHTTPServer((host, port), token=token, backend=backend)
 
 

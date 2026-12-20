@@ -28,11 +28,13 @@ from nano_areal.battlegrounds.duplex import (
     apply_lobby_safety_guardrail,
     build_duplex_telemetry,
     build_hybrid_multimodal_prompt,
+    build_stream_telemetry,
     build_visual_ui_prompt,
     extract_placement_from_text,
     is_danger_zone,
     parse_ui_action,
     ui_action_to_overlay,
+    validate_bilibili_room_id,
 )
 from nano_areal.battlegrounds.executor import (
     DEFAULT_HEARTHSTONE_APP_PATHS,
@@ -167,6 +169,7 @@ __all__ = [
     "build_duplex_telemetry",
     "build_hybrid_multimodal_prompt",
     "build_prompt",
+    "build_stream_telemetry",
     "build_turn_group_ids",
     "build_visual_ui_prompt",
     "check_accessibility_trusted",
@@ -200,4 +203,5 @@ __all__ = [
     "placement_reward",
     "turn_bucket",
     "ui_action_to_overlay",
+    "validate_bilibili_room_id",
 ]

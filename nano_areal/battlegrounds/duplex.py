@@ -50,6 +50,7 @@ VALID_UI_SCREENS: tuple[str, ...] = (
     "BG_LOBBY",
     "HERO_SELECT",
     "TUTORIAL_POPUP",
+    "DISCONNECT_POPUP",
     "GAME_OVER",
     "POPUP",
     "COLLECTION_OR_OTHER",
@@ -65,6 +66,11 @@ _SCREEN_ALIASES: dict[str, str] = {
     "TUTORIAL": "TUTORIAL_POPUP",
     "TUTORIAL_DIALOG": "TUTORIAL_POPUP",
     "TUTORIAL_MODAL": "TUTORIAL_POPUP",
+    "DISCONNECT": "DISCONNECT_POPUP",
+    "DISCONNECTED": "DISCONNECT_POPUP",
+    "CLOSED": "DISCONNECT_POPUP",
+    "CONNECTION_LOST": "DISCONNECT_POPUP",
+    "IDLE_DISCONNECT": "DISCONNECT_POPUP",
     "POST_GAME": "GAME_OVER",
     "MATCH_END": "GAME_OVER",
     "VICTORY": "GAME_OVER",
@@ -111,6 +117,9 @@ VISUAL_UI_SYSTEM_PROMPT = (
     "State the placement number in <think> if visible.\n"
     "- TUTORIAL_POPUP: Modal Battlegrounds tutorial dialog box with a centered "
     "好！ / OK / 继续 button.\n"
+    "- DISCONNECT_POPUP: Hearthstone idle-disconnect or server-closed dialog "
+    "showing 关闭 / 游戏连接中断 / 与炉石传说的连接已断开 / Closed / Disconnected / "
+    "Playful Sprites.\n"
     "- POPUP: Other modal dialog, reconnect banner, or reward claim overlay.\n"
     "- COLLECTION_OR_OTHER: Wrong menu such as Collection (我的收藏), "
     "Tavern Brawl (乱斗模式), Deck Editor (套牌), Shop (商店), Journal (日志), "
@@ -122,7 +131,7 @@ VISUAL_UI_SYSTEM_PROMPT = (
     "Respond strictly in this format:\n"
     "<think>concise visual reasoning (1-2 sentences)</think>\n"
     "<screen>BG_LOBBY|BG_INTRO|MAIN_MENU|HERO_SELECT|GAME_OVER|TUTORIAL_POPUP|"
-    "POPUP|COLLECTION_OR_OTHER|IN_MATCH</screen>\n"
+    "DISCONNECT_POPUP|POPUP|COLLECTION_OR_OTHER|IN_MATCH</screen>\n"
     "<ui_action>CLICK x y</ui_action>\n"
     "or <ui_action>DRAG x1 y1 x2 y2</ui_action>\n"
     "or <ui_action>WAIT</ui_action>\n\n"
@@ -666,6 +675,23 @@ def apply_lobby_safety_guardrail(
             label_override="DISMISS TUTORIAL_POPUP -> OK (好！)",
         )
 
+    if action.screen == "DISCONNECT_POPUP":
+        note = (
+            "[Guardrail] DISCONNECT_POPUP detected (关闭/游戏连接中断/Disconnected) "
+            "-> pausing click for Hearthstone relaunch."
+        )
+        think_text = f"{base_think} | {note}" if base_think else note
+        return ParsedUIAction(
+            kind="wait",
+            think_text=think_text,
+            valid=True,
+            raw_action="WAIT",
+            error=None,
+            screen="DISCONNECT_POPUP",
+            guardrail_applied=True,
+            label_override="DISCONNECT_POPUP -> Relaunch Hearthstone",
+        )
+
     # Login / Daily Quests / reward POPUP overlays stall forever if the VLM
     # outputs WAIT; click the safe top dark area outside cards & bottom bar.
     if action.screen == "POPUP" and action.kind == "wait":
@@ -1029,6 +1055,58 @@ def ui_action_to_overlay(
     }
 
 
+_BILIBILI_ROOM_RE = re.compile(r"^[0-9]+$")
+
+
+def validate_bilibili_room_id(room_id: str | int | None) -> str | None:
+    """Validate a Bilibili live room ID (strictly positive ASCII numeric digits)."""
+    if room_id is None:
+        return None
+    if isinstance(room_id, bool):
+        raise ValueError("Bilibili room ID must be numeric digits, not bool")
+    cleaned = str(room_id).strip()
+    if not cleaned or not _BILIBILI_ROOM_RE.fullmatch(cleaned) or int(cleaned) <= 0:
+        raise ValueError(
+            f"Invalid Bilibili room ID {room_id!r}: must contain strictly positive "
+            "numeric digits (e.g. '22637261')"
+        )
+    return cleaned
+
+
+def build_stream_telemetry(
+    *,
+    bilibili_room_id: str | int | None = None,
+    youtube_video_id: str | None = None,
+    provider: Literal["bilibili", "youtube"] | None = None,
+) -> dict[str, Any] | None:
+    """Build the `current_board.duplex.stream` JSONB telemetry block.
+
+    Returns `None` if neither Bilibili room ID nor YouTube video ID is provided.
+    """
+    clean_bili = validate_bilibili_room_id(bilibili_room_id)
+    clean_yt = (
+        str(youtube_video_id).strip() or None
+        if youtube_video_id is not None
+        else None
+    )
+    if clean_bili is None and clean_yt is None:
+        return None
+    if provider is not None:
+        if provider not in ("bilibili", "youtube"):
+            raise ValueError(
+                f"Unsupported stream provider {provider!r}; "
+                "expected 'bilibili' or 'youtube'"
+            )
+        resolved_provider: Literal["bilibili", "youtube"] = provider
+    else:
+        resolved_provider = "bilibili" if clean_bili is not None else "youtube"
+    return {
+        "provider": resolved_provider,
+        "bilibili_room_id": clean_bili,
+        "youtube_video_id": clean_yt,
+    }
+
+
 def build_duplex_telemetry(
     *,
     enabled: bool = True,
@@ -1040,6 +1118,7 @@ def build_duplex_telemetry(
     visual_mode: Literal["hybrid", "visual", "text"] = "hybrid",
     overlay: dict[str, Any] | None = None,
     last_think: str = "",
+    stream: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Construct the zero-migration `duplex` JSONB contract for Supabase HUD."""
     clean_overlay: dict[str, Any] | None = None
@@ -1072,7 +1151,14 @@ def build_duplex_telemetry(
             "guardrail_applied": bool(overlay.get("guardrail_applied", False)),
             "timestamp": str(overlay.get("timestamp") or _utc_now()),
         }
-    return {
+    clean_stream: dict[str, Any] | None = None
+    if isinstance(stream, dict):
+        clean_stream = build_stream_telemetry(
+            bilibili_room_id=stream.get("bilibili_room_id"),
+            youtube_video_id=stream.get("youtube_video_id"),
+            provider=stream.get("provider"),
+        )
+    payload: dict[str, Any] = {
         "enabled": bool(enabled),
         "capture_hz": round(float(capture_hz), 2),
         "vision_latency_ms": max(0, int(round(float(vision_latency_ms)))),
@@ -1083,6 +1169,9 @@ def build_duplex_telemetry(
         "overlay": clean_overlay,
         "last_think": str(last_think or "").strip(),
     }
+    if clean_stream is not None:
+        payload["stream"] = clean_stream
+    return payload
 
 
 @dataclass
@@ -1150,6 +1239,7 @@ class DuplexStreamController:
         self.frames_captured = 0
         self.frames_accepted = 0
         self.frames_skipped = 0
+        self.consecutive_frame_failures = 0
         self.interrupt_count = 0
         self.last_frame_diff = 0.0
         self.last_vision_latency_ms = 0.0
@@ -1243,11 +1333,27 @@ class DuplexStreamController:
             self._last_phase = current_phase
             self._last_discover_count = discover_count
 
-        frame = await self.executor.capture_frame(
-            width=self.frame_width,
-            height=self.frame_height,
-            quality=self.jpeg_quality,
-        )
+        try:
+            frame = await self.executor.capture_frame(
+                width=self.frame_width,
+                height=self.frame_height,
+                quality=self.jpeg_quality,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.consecutive_frame_failures += 1
+            if self.consecutive_frame_failures in (1, 5, 20) or (
+                self.consecutive_frame_failures % 50 == 0
+            ):
+                logger.warning(
+                    "Frame capture failed in perceive_once (#%d): %s: %s",
+                    self.consecutive_frame_failures,
+                    type(exc).__name__,
+                    exc,
+                )
+            frame = None
+
         if frame is None:
             if phase_barge_reason and self._action_in_flight:
                 await self.trigger_barge_in(
@@ -1257,6 +1363,7 @@ class DuplexStreamController:
                 )
             return None
 
+        self.consecutive_frame_failures = 0
         self.frames_captured += 1
         self.last_vision_latency_ms = float(frame.latency_ms)
         diff_res = self.diff_gate.evaluate(frame.jpeg_bytes)
@@ -1325,14 +1432,31 @@ class DuplexStreamController:
                     pass
 
     async def ensure_latest_frame(self, *, force: bool = False) -> BufferedFrame | None:
-        """Return latest buffered keyframe, capturing immediately if empty or forced."""
+        """Return latest buffered keyframe, capturing immediately if empty or forced.
+
+        Never raises on transient `/frame` HTTP/network errors; returns the
+        last buffered frame (or `None` if none exists yet).
+        """
         if force:
-            frame = await self.executor.capture_frame(
-                width=self.frame_width,
-                height=self.frame_height,
-                quality=self.jpeg_quality,
-            )
+            try:
+                frame = await self.executor.capture_frame(
+                    width=self.frame_width,
+                    height=self.frame_height,
+                    quality=self.jpeg_quality,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.consecutive_frame_failures += 1
+                logger.warning(
+                    "Forced frame capture failed (#%d): %s: %s",
+                    self.consecutive_frame_failures,
+                    type(exc).__name__,
+                    exc,
+                )
+                frame = None
             if frame is not None:
+                self.consecutive_frame_failures = 0
                 self.frames_captured += 1
                 self.frames_accepted += 1
                 self.last_vision_latency_ms = float(frame.latency_ms)
@@ -1344,7 +1468,19 @@ class DuplexStreamController:
         latest = self.frame_buffer.latest()
         if latest is not None:
             return latest
-        return await self.perceive_once()
+        try:
+            return await self.perceive_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.consecutive_frame_failures += 1
+            logger.warning(
+                "ensure_latest_frame perceive_once failed (#%d): %s: %s",
+                self.consecutive_frame_failures,
+                type(exc).__name__,
+                exc,
+            )
+            return None
 
     async def execute_ui_action(self, action: ParsedUIAction) -> ExecutionResult:
         """Execute a normalized Visual UI Grounding CLICK or DRAG interruptibly."""
@@ -1480,40 +1616,32 @@ class DuplexStreamController:
                 ),
                 (None, "STUCK RECOVERY -> WAIT", screen),
             ]
-        elif screen == "POPUP":
+        elif screen in ("GAME_OVER", "POPUP", "TUTORIAL_POPUP"):
             candidates = [
-                (
-                    POPUP_DISMISS_COORDS,
-                    "STUCK RECOVERY -> Dismiss POPUP (safe top area)",
-                    "POPUP",
-                ),
-                (
-                    GAME_OVER_CONTINUE_COORDS,
-                    "STUCK RECOVERY -> Click to Continue (点击继续)",
-                    "GAME_OVER",
-                ),
-                (
-                    TUTORIAL_OK_COORDS,
-                    "STUCK RECOVERY -> Dismiss Popup (好！)",
-                    "TUTORIAL_POPUP",
-                ),
-            ]
-        elif screen == "GAME_OVER":
-            candidates = [
-                (
-                    GAME_OVER_CONTINUE_COORDS,
-                    "STUCK RECOVERY -> Click to Continue (点击继续)",
-                    "GAME_OVER",
-                ),
                 (
                     BG_LOBBY_PLAY_COORDS,
                     "STUCK RECOVERY -> BG_LOBBY Play (开始)",
                     "BG_LOBBY",
                 ),
                 (
+                    BATTLEGROUNDS_MENU_COORDS,
+                    "STUCK RECOVERY -> MAIN_MENU Battlegrounds (酒馆战棋)",
+                    "MAIN_MENU",
+                ),
+                (
                     TUTORIAL_OK_COORDS,
                     "STUCK RECOVERY -> Dismiss Popup (好！)",
                     "TUTORIAL_POPUP",
+                ),
+                (
+                    POPUP_DISMISS_COORDS,
+                    "STUCK RECOVERY -> Top Dismiss (POPUP)",
+                    "POPUP",
+                ),
+                (
+                    SAFE_BACK_COORDS,
+                    "STUCK RECOVERY -> Back (返回)",
+                    "COLLECTION_OR_OTHER",
                 ),
             ]
         elif screen == "HERO_SELECT":
@@ -1635,9 +1763,37 @@ class DuplexStreamController:
         skip_rl_record: bool = True,
     ) -> dict[str, Any]:
         """Run one Visual UI Grounding step using the latest 640x360 keyframe."""
-        buffered = await self.ensure_latest_frame(force=force)
+        try:
+            buffered = await self.ensure_latest_frame(force=force)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            err_msg = f"Frame capture error: {type(exc).__name__}: {exc}"
+            logger.warning(
+                "Visual UI grounding frame capture failed (phase=%s): %s",
+                phase,
+                err_msg,
+            )
+            return {
+                "ok": False,
+                "error": err_msg,
+                "frame_error": True,
+                "parsed": None,
+                "execution": None,
+                "overlay": None,
+                "think_text": self.last_think,
+                "screen": None,
+                "guardrail_applied": False,
+                "stuck_recovery": False,
+                "latency_ms": 0.0,
+                "visual_mode": "visual",
+            }
         if buffered is None:
-            return {"ok": False, "error": "No frame available for visual UI grounding"}
+            return {
+                "ok": False,
+                "error": "No frame available for visual UI grounding",
+                "frame_error": True,
+            }
         messages = build_visual_ui_prompt(
             buffered.frame.data_url,
             phase=phase,
@@ -1749,6 +1905,7 @@ class DuplexStreamController:
         visual_mode: Literal["hybrid", "visual", "text"] = "hybrid",
         overlay: dict[str, Any] | None = None,
         last_think: str | None = None,
+        stream: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build the `duplex` JSONB block for `current_board` and `board_snapshot`."""
         return build_duplex_telemetry(
@@ -1761,4 +1918,5 @@ class DuplexStreamController:
             visual_mode=visual_mode,
             overlay=overlay if overlay is not None else self.last_overlay,
             last_think=self.last_think if last_think is None else last_think,
+            stream=stream,
         )

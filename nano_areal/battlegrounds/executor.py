@@ -6,9 +6,11 @@ import asyncio
 import base64
 import ctypes
 import io
+import logging
 import math
 import os
 import random
+import subprocess
 import sys
 import tempfile
 import time
@@ -24,6 +26,13 @@ import httpx
 
 from nano_areal.battlegrounds.power_log import BattlegroundsState
 from nano_areal.battlegrounds.state_prompt import LegalAction
+
+logger = logging.getLogger(__name__)
+
+BATTLE_NET_BIN_PATHS: tuple[str, ...] = (
+    "/Applications/Battle.net.app/Contents/MacOS/Battle.net",
+    "/Volumes/workspace/Battle.net.app/Contents/MacOS/Battle.net",
+)
 
 
 @dataclass(frozen=True)
@@ -818,6 +827,11 @@ class BaseExecutor(ABC):
         """Abort any in-flight pointer action (Barge-In)."""
         return {"ok": True, "interrupted": False}
 
+    async def launch_hearthstone(self, *, force_restart: bool = False) -> bool:
+        """Attempt to launch or restart Hearthstone (no-op on base executor)."""
+        _ = force_restart
+        return False
+
     async def capture_frame(
         self,
         width: int = 640,
@@ -869,13 +883,11 @@ class VMHttpExecutor(BaseExecutor):
         self.token = (
             token if token is not None else os.environ.get("BG_VM_EXECUTOR_TOKEN", "")
         )
+        local_url = is_local_vm_url(self.base_url)
         self.auto_focus_hearthstone = (
-            (
-                is_local_vm_url(self.base_url)
-                and not os.environ.get("PYTEST_CURRENT_TEST")
-            )
+            (local_url and not os.environ.get("PYTEST_CURRENT_TEST"))
             if auto_focus_hearthstone is None
-            else bool(auto_focus_hearthstone)
+            else (bool(auto_focus_hearthstone) and local_url)
         )
         self.focus_throttle_s = max(0.0, float(focus_throttle_s))
         self._last_focus_ts: float = 0.0
@@ -886,7 +898,11 @@ class VMHttpExecutor(BaseExecutor):
         )
 
     async def _ensure_hearthstone_focused(self) -> None:
-        if not self.auto_focus_hearthstone or sys.platform != "darwin":
+        if (
+            not self.auto_focus_hearthstone
+            or not is_local_vm_url(self.base_url)
+            or sys.platform != "darwin"
+        ):
             return
         now = time.monotonic()
         frontmost = get_frontmost_app_name()
@@ -1034,6 +1050,26 @@ class VMHttpExecutor(BaseExecutor):
         resp = await self._client.get("/health", headers=self._headers())
         resp.raise_for_status()
         return resp.json()
+
+    async def launch_hearthstone(self, *, force_restart: bool = False) -> bool:
+        """Ask BGExecutor (`POST /launch-hearthstone`) to launch/restart Hearthstone."""
+        try:
+            resp = await self._client.post(
+                "/launch-hearthstone",
+                json={"force_restart": bool(force_restart)},
+                headers=self._headers(),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return bool(data.get("ok", False))
+        except Exception as exc:
+            logger.warning(
+                "POST /launch-hearthstone failed (force_restart=%s): %s: %s",
+                force_restart,
+                type(exc).__name__,
+                exc,
+            )
+            return False
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -1483,6 +1519,67 @@ class LocalMacExecutor(BaseExecutor):
                 "error": str(exc),
             }
 
+    async def launch_hearthstone(
+        self,
+        *,
+        force_restart: bool = False,
+        bnet_paths: tuple[str, ...] | None = None,
+        restart_wait_s: float = 2.0,
+    ) -> bool:
+        """Launch or restart local macOS Hearthstone via Battle.net launcher."""
+        if sys.platform != "darwin":
+            return False
+        resolved_bnet_paths = (
+            BATTLE_NET_BIN_PATHS if bnet_paths is None else bnet_paths
+        )
+        try:
+            if force_restart:
+                proc = await asyncio.create_subprocess_exec(
+                    "pkill",
+                    "-x",
+                    "Hearthstone",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+                if restart_wait_s > 0.0:
+                    await asyncio.sleep(restart_wait_s)
+            else:
+                probe = await asyncio.create_subprocess_exec(
+                    "pgrep",
+                    "-x",
+                    "Hearthstone",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                if await asyncio.wait_for(probe.wait(), timeout=3.0) == 0:
+                    await activate_hearthstone_app()
+                    return True
+
+            bnet_bin = next(
+                (p for p in resolved_bnet_paths if Path(p).is_file()), None
+            )
+            launch_cmd = (
+                [bnet_bin, "--exec=launch WTCG"]
+                if bnet_bin is not None
+                else ["open", "-a", "Battle.net", "--args", "--exec=launch WTCG"]
+            )
+            subprocess.Popen(
+                launch_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True
+        except Exception as exc:
+            logger.warning(
+                "Local Hearthstone launch failed (force_restart=%s): %s: %s",
+                force_restart,
+                type(exc).__name__,
+                exc,
+            )
+            return False
+
 
 class DryRunExecutor(BaseExecutor):
     """Deterministic in-memory executor for offline testing and CI."""
@@ -1504,6 +1601,11 @@ class DryRunExecutor(BaseExecutor):
         self._cancel_event = asyncio.Event()
         self.interrupt_count = 0
         self._action_active = False
+        self.launch_history: list[bool] = []
+
+    async def launch_hearthstone(self, *, force_restart: bool = False) -> bool:
+        self.launch_history.append(bool(force_restart))
+        return True
 
     async def interrupt(self) -> dict[str, Any]:
         was_active = self._action_active
