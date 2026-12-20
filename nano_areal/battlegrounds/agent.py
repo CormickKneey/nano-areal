@@ -84,18 +84,90 @@ def _is_placeholder_hero(card_id: str | None, name: str | None) -> bool:
 
 
 def _recruiting_state_key(state: BattlegroundsState) -> tuple[Any, ...]:
-    """Compact fingerprint to detect when an active recruiting turn is modal-blocked."""
+    """Compact fingerprint to detect when an active recruiting turn had zero change."""
     return (
         state.game_id,
         state.turn,
         state.phase,
         state.gold,
         state.tavern_tier,
+        state.shop_frozen,
+        bool(state.hero.hero_power_exhausted) if state.hero else False,
+        state.is_timewarped_shop,
+        state.chronum_left,
+        tuple(c.entity_id for c in state.timewarped_cards),
         tuple(m.entity_id for m in state.board),
         tuple(c.entity_id for c in state.hand),
         tuple(s.entity_id for s in state.shop),
         tuple(d.entity_id for d in state.discover_options),
     )
+
+
+def _action_signature(action: LegalAction) -> tuple[Any, ...]:
+    """Stable `(action_type, target_key)` signature for per-turn no-op detection."""
+    p = action.params
+    atype = action.action_type
+    if atype in ("BUY", "BUY_TIMEWARPED"):
+        return (atype, p.get("entity_id"), p.get("shop_index"))
+    if atype == "PLAY":
+        return (
+            atype,
+            p.get("entity_id"),
+            p.get("board_pos"),
+            p.get("target_entity_id"),
+        )
+    if atype == "SELL":
+        return (atype, p.get("entity_id"), p.get("board_index"))
+    if atype == "REORDER":
+        return (atype, p.get("from_index"), p.get("to_index"))
+    if atype == "DISCOVER":
+        return (atype, p.get("entity_id"), p.get("choice_index"))
+    if atype == "UPGRADE":
+        return (atype, p.get("target_tier"))
+    if atype == "FREEZE":
+        return (atype, p.get("currently_frozen"))
+    if atype == "HERO_POWER":
+        return (atype, p.get("entity_id"))
+    return (atype,)
+
+
+def _is_match_ready_to_register(state: BattlegroundsState) -> bool:
+    """Return True only once a match has actually started (turn>=1 or real hero)."""
+    if state.turn >= 1:
+        return True
+    if state.phase == "hero_select" and bool(state.discover_options):
+        return True
+    if state.hero is not None and not _is_placeholder_hero(
+        state.hero.card_id, state.hero.name
+    ):
+        return True
+    return False
+
+
+def _filter_suppressed_actions(
+    legal_actions: list[LegalAction],
+    suppressed_sigs: set[tuple[Any, ...]],
+) -> list[LegalAction]:
+    """Exclude repeatedly failing no-op actions while keeping >=1 legal option."""
+    if not suppressed_sigs or len(legal_actions) <= 1:
+        return legal_actions
+    kept = [
+        a
+        for a in legal_actions
+        if a.action_type in ("END_TURN", "DISCOVER")
+        or _action_signature(a) not in suppressed_sigs
+    ]
+    if not kept:
+        return legal_actions
+    return [
+        LegalAction(
+            action_id=idx,
+            action_type=a.action_type,
+            label=a.label,
+            params=dict(a.params),
+        )
+        for idx, a in enumerate(kept)
+    ]
 
 
 def infer_archetype_tag(state: BattlegroundsState) -> str:
@@ -406,6 +478,10 @@ class BattlegroundsAgent(AgentBase):
         relaunch_wait_s: float = 20.0,
         missing_window_relaunch_s: float = 30.0,
         frame_failure_relaunch_threshold: int = 5,
+        combat_to_recruiting_grace_s: float | None = None,
+        post_anim_settle_s: float | None = None,
+        max_combat_anim_wait_s: float = 28.0,
+        noop_repeat_suppress_threshold: int = 2,
     ):
         self.executor = executor or DryRunExecutor()
         self.tailer = tailer
@@ -462,6 +538,20 @@ class BattlegroundsAgent(AgentBase):
         self.missing_window_relaunch_s = max(0.0, float(missing_window_relaunch_s))
         self.frame_failure_relaunch_threshold = max(
             1, int(frame_failure_relaunch_threshold)
+        )
+        self.combat_to_recruiting_grace_s = (
+            None
+            if combat_to_recruiting_grace_s is None
+            else max(0.0, float(combat_to_recruiting_grace_s))
+        )
+        self.post_anim_settle_s = (
+            None
+            if post_anim_settle_s is None
+            else max(0.0, float(post_anim_settle_s))
+        )
+        self.max_combat_anim_wait_s = max(0.0, float(max_combat_anim_wait_s))
+        self.noop_repeat_suppress_threshold = max(
+            1, int(noop_repeat_suppress_threshold)
         )
         self._last_relaunch_ts: float = 0.0
         self._last_think: str = ""
@@ -627,8 +717,14 @@ class BattlegroundsAgent(AgentBase):
         match_id: str,
         step_idx: int,
         active_rule_texts: list[str],
+        *,
+        legal_actions_override: list[LegalAction] | None = None,
     ) -> tuple[StepOutcome, LegalAction, dict[str, Any]]:
-        legal_actions = generate_legal_actions(state)
+        legal_actions = (
+            legal_actions_override
+            if legal_actions_override is not None
+            else generate_legal_actions(state)
+        )
         if not legal_actions:
             raise RuntimeError(f"No legal actions in phase={state.phase!r}")
 
@@ -839,11 +935,7 @@ class BattlegroundsAgent(AgentBase):
                 match_id = str(
                     config.get("match_id") or f"bg-replay-{uuid.uuid4().hex[:10]}"
                 )
-                await self._upsert_match_start(
-                    match_id=match_id,
-                    started_at=started_at,
-                    state=parser.state,
-                )
+                replay_match_registered = False
                 decided_turns: set[int] = set()
                 step_idx = 0
 
@@ -861,6 +953,13 @@ class BattlegroundsAgent(AgentBase):
                         and snap.turn not in decided_turns
                         and (snap.shop or snap.hand or snap.board)
                     ):
+                        if not replay_match_registered:
+                            await self._upsert_match_start(
+                                match_id=match_id,
+                                started_at=started_at,
+                                state=snap,
+                            )
+                            replay_match_registered = True
                         decided_turns.add(snap.turn)
                         outcome, _, record = await self._decide_and_act(
                             client, snap, match_id, step_idx, active_rule_texts
@@ -878,6 +977,7 @@ class BattlegroundsAgent(AgentBase):
                     turn_records=turn_records,
                     turn_combat_deltas=turn_combat_deltas,
                     active_rule_ids=active_rule_ids,
+                    skip_match_upsert_if_empty=not replay_match_registered,
                 )
 
             # Option B: interactive synthetic Battlegrounds match simulator
@@ -1004,9 +1104,13 @@ class BattlegroundsAgent(AgentBase):
         registered_match_ids: set[str] = set()
         match_hero_keys: dict[str, str] = {}
 
-        async def _sync_match_row(mid: str, st: BattlegroundsState) -> None:
+        async def _sync_match_row(
+            mid: str, st: BattlegroundsState, *, force: bool = False
+        ) -> None:
             hero = st.hero
             if mid not in registered_match_ids:
+                if not force and not _is_match_ready_to_register(st):
+                    return
                 await self._upsert_match_start(
                     match_id=mid,
                     started_at=started_at,
@@ -1018,11 +1122,12 @@ class BattlegroundsAgent(AgentBase):
                 ):
                     match_hero_keys[mid] = f"{hero.card_id}:{hero.name}"
                 logger.info(
-                    "Match registered: match_id=%s hero=%s (%s) phase=%s",
+                    "Match registered: match_id=%s hero=%s (%s) phase=%s turn=%d",
                     mid,
                     hero.name if hero else "Unknown Hero",
                     hero.card_id if hero else "",
                     st.phase,
+                    st.turn,
                 )
                 return
             if hero is not None and not _is_placeholder_hero(hero.card_id, hero.name):
@@ -1041,7 +1146,7 @@ class BattlegroundsAgent(AgentBase):
                         hero.card_id,
                     )
 
-        if explicit_match_id or self.tailer.state.phase not in ("lobby", "game_over"):
+        if _is_match_ready_to_register(self.tailer.state):
             await _sync_match_row(match_id, self.tailer.state)
 
         controller = self._get_or_create_controller()
@@ -1062,6 +1167,24 @@ class BattlegroundsAgent(AgentBase):
         last_discover_sig: tuple[int, ...] | None = None
         discover_stuck_attempts = 0
         suppressed_discover_sigs: set[tuple[int, ...]] = set()
+        # Combat-to-recruiting animation sync & per-turn no-op action guard
+        combat_ended_ts: float | None = None
+        anim_wait_started_ts: float | None = None
+        was_ui_transitioning = False
+        last_executed_state_key: tuple[Any, ...] | None = None
+        last_executed_action_sig: tuple[Any, ...] | None = None
+        noop_counts_by_sig: dict[tuple[Any, ...], int] = {}
+        suppressed_action_sigs: set[tuple[Any, ...]] = set()
+
+        def _combat_grace_s() -> float:
+            if self.combat_to_recruiting_grace_s is not None:
+                return self.combat_to_recruiting_grace_s
+            return 0.0 if self.action_settle_s < 0.25 else 2.5
+
+        def _post_anim_settle_s() -> float:
+            if self.post_anim_settle_s is not None:
+                return self.post_anim_settle_s
+            return 0.0 if self.action_settle_s < 0.25 else 1.2
 
         def _error_backoff_s(err_count: int) -> float:
             if self.action_settle_s < 0.25:
@@ -1095,11 +1218,16 @@ class BattlegroundsAgent(AgentBase):
                             controller.reset_stuck_state()
                         if not explicit_match_id:
                             match_id = state.game_id
-                        await _sync_match_row(match_id, state)
+                        # Defer bg_matches upsert until turn>=1 or hero selection
+                        # to avoid empty 0-turn ghost rows on restarts/reconnects.
+                        if _is_match_ready_to_register(state):
+                            await _sync_match_row(match_id, state)
                     elif ev.kind == "combat_ended":
                         turn_combat_deltas[ev.turn] = int(
                             ev.detail.get("combat_hp_delta", 0)
                         )
+                        combat_ended_ts = time.monotonic()
+                        anim_wait_started_ts = None
                     elif ev.kind == "game_over":
                         saw_game_over_event = True
 
@@ -1107,7 +1235,8 @@ class BattlegroundsAgent(AgentBase):
                 if not explicit_match_id and state.game_id != initial_game_id:
                     match_active = True
                     match_id = state.game_id
-                    await _sync_match_row(match_id, state)
+                    if _is_match_ready_to_register(state):
+                        await _sync_match_row(match_id, state)
                 if state.phase in ("hero_select", "recruiting", "combat"):
                     match_active = True
                     if controller is not None and state.phase in (
@@ -1117,7 +1246,10 @@ class BattlegroundsAgent(AgentBase):
                         controller.reset_stuck_state()
                     if not explicit_match_id:
                         match_id = state.game_id
-                    if match_id in registered_match_ids:
+                    if (
+                        match_id in registered_match_ids
+                        or _is_match_ready_to_register(state)
+                    ):
                         await _sync_match_row(match_id, state)
 
                 if state.phase == "game_over":
@@ -1132,6 +1264,7 @@ class BattlegroundsAgent(AgentBase):
                 if (
                     state.phase in ("recruiting", "hero_select")
                     or state.discover_options
+                    or state.is_timewarped_shop
                 ):
                     if state.turn != last_turn:
                         last_turn = state.turn
@@ -1141,9 +1274,62 @@ class BattlegroundsAgent(AgentBase):
                         last_discover_sig = None
                         discover_stuck_attempts = 0
                         suppressed_discover_sigs.clear()
+                        last_executed_state_key = None
+                        last_executed_action_sig = None
+                        noop_counts_by_sig.clear()
+                        suppressed_action_sigs.clear()
+
+                    # Combat-to-recruiting animation sync: Power.log GameState emits
+                    # recruiting / Timewarped choices 8-20s before client animations
+                    # and the "招揽随从" banner finish. Wait cleanly before acting.
+                    if self.tailer.parser.is_ui_transitioning:
+                        now_anim = time.monotonic()
+                        if anim_wait_started_ts is None:
+                            anim_wait_started_ts = now_anim
+                            logger.info(
+                                "Waiting for client combat/choice animation to finish "
+                                "(turn=%d timewarped=%s combat_anim=%s choice_wait=%s)",
+                                state.turn,
+                                state.is_timewarped_shop,
+                                self.tailer.parser.client_combat_animating,
+                                self.tailer.parser.choice_waiting_for_ui,
+                            )
+                        if (
+                            now_anim - anim_wait_started_ts
+                        ) < self.max_combat_anim_wait_s:
+                            was_ui_transitioning = True
+                            await asyncio.sleep(self.tailer.poll_interval_s)
+                            continue
+                        logger.warning(
+                            "Client animation sync timed out after %.1fs; proceeding",
+                            now_anim - anim_wait_started_ts,
+                        )
+                        self.tailer.parser.clear_ui_transition_wait()
+                        anim_wait_started_ts = None
+                        was_ui_transitioning = False
+                        combat_ended_ts = None
+                    elif was_ui_transitioning:
+                        was_ui_transitioning = False
+                        anim_wait_started_ts = None
+                        combat_ended_ts = None
+                        settle_s = _post_anim_settle_s()
+                        if settle_s > 0.0:
+                            logger.info(
+                                "Client animation finished; settling %.1fs",
+                                settle_s,
+                            )
+                            await asyncio.sleep(settle_s)
+                            continue
+                    elif combat_ended_ts is not None:
+                        grace_s = _combat_grace_s()
+                        if (time.monotonic() - combat_ended_ts) < grace_s:
+                            await asyncio.sleep(self.tailer.poll_interval_s)
+                            continue
+                        combat_ended_ts = None
 
                     # Clear stale/stuck DISCOVER choices after 3 unchanged attempts
-                    if state.discover_options:
+                    # (never clears active Timewarped Tavern shop offers).
+                    if state.discover_options and not state.is_timewarped_shop:
                         curr_disc_sig = tuple(
                             d.entity_id for d in state.discover_options
                         )
@@ -1168,14 +1354,45 @@ class BattlegroundsAgent(AgentBase):
                         last_discover_sig = None
                         discover_stuck_attempts = 0
 
+                    # Per-turn no-op action guard: detect zero Power.log state change
+                    # after repeating the same action and suppress dead clicks.
+                    state_key = _recruiting_state_key(state)
+                    if last_executed_state_key is not None:
+                        if state_key != last_executed_state_key:
+                            noop_counts_by_sig.clear()
+                            suppressed_action_sigs.clear()
+                            last_executed_action_sig = None
+                            last_executed_state_key = None
+                        elif last_executed_action_sig is not None:
+                            new_cnt = (
+                                noop_counts_by_sig.get(last_executed_action_sig, 0) + 1
+                            )
+                            noop_counts_by_sig[last_executed_action_sig] = new_cnt
+                            if (
+                                new_cnt >= self.noop_repeat_suppress_threshold
+                                and last_executed_action_sig[0]
+                                not in ("END_TURN", "DISCOVER")
+                                and last_executed_action_sig
+                                not in suppressed_action_sigs
+                            ):
+                                logger.warning(
+                                    "Per-turn no-op guard suppressing %s on turn %d "
+                                    "after %d unchanged attempts",
+                                    last_executed_action_sig,
+                                    state.turn,
+                                    new_cnt,
+                                )
+                                suppressed_action_sigs.add(last_executed_action_sig)
+                            last_executed_action_sig = None
+
                     # If repeated in-match actions produced zero Power.log change,
                     # a tutorial modal (好！/OK) or popup may be blocking the board.
-                    state_key = _recruiting_state_key(state)
                     if (
                         controller is not None
                         and self.visual_ui_grounding
                         and state.phase == "recruiting"
                         and not state.discover_options
+                        and not state.is_timewarped_shop
                         and last_recruit_state_key is not None
                         and state_key == last_recruit_state_key
                         and stalled_recruit_steps >= 2
@@ -1256,9 +1473,12 @@ class BattlegroundsAgent(AgentBase):
                             continue
 
                     if steps_in_turn < self.max_steps_per_turn:
-                        legal = generate_legal_actions(state)
+                        raw_legal = generate_legal_actions(state)
+                        legal = _filter_suppressed_actions(
+                            raw_legal, suppressed_action_sigs
+                        )
                         if legal:
-                            await _sync_match_row(match_id, state)
+                            await _sync_match_row(match_id, state, force=True)
                             try:
                                 outcome, chosen, record = await self._decide_and_act(
                                     client,
@@ -1266,6 +1486,7 @@ class BattlegroundsAgent(AgentBase):
                                     match_id,
                                     step_idx,
                                     active_rule_texts,
+                                    legal_actions_override=legal,
                                 )
                             except Exception as exc:
                                 consecutive_errors += 1
@@ -1289,6 +1510,8 @@ class BattlegroundsAgent(AgentBase):
                                 continue
 
                             consecutive_errors = 0
+                            last_executed_state_key = state_key
+                            last_executed_action_sig = _action_signature(chosen)
                             if state_key == last_recruit_state_key:
                                 stalled_recruit_steps += 1
                             else:
@@ -1762,6 +1985,7 @@ class BattlegroundsAgent(AgentBase):
                 turn_records=turn_records,
                 turn_combat_deltas=turn_combat_deltas,
                 active_rule_ids=active_rule_ids,
+                skip_match_upsert_if_empty=(match_id not in registered_match_ids),
             )
         finally:
             if started_controller and controller is not None:
@@ -1777,6 +2001,7 @@ class BattlegroundsAgent(AgentBase):
         turn_records: list[dict[str, Any]],
         turn_combat_deltas: dict[int, int],
         active_rule_ids: list[str],
+        skip_match_upsert_if_empty: bool = False,
     ) -> dict[str, float]:
         ended_at = _utc_now()
         step_rewards = compute_step_rewards(
@@ -1844,24 +2069,29 @@ class BattlegroundsAgent(AgentBase):
                         latency_ms=rec["latency_ms"],
                         policy_version=rec["policy_version"],
                     )
-            await self.telemetry.upsert_match(
-                match_id=match_id,
-                started_at=started_at,
-                ended_at=ended_at,
-                hero_name=hero_name,
-                hero_card_id=hero_card_id,
-                placement=final_state.placement,
-                mmr_before=final_state.mmr_before,
-                mmr_after=final_state.mmr_after,
-                turns_played=final_state.turn,
-                total_reward=total_reward,
-                policy_version=self.policy_version,
-                archetype_tag=archetype,
-                is_milestone=(final_state.placement == 1),
-                milestone_note=(
-                    "1st place victory" if final_state.placement == 1 else None
-                ),
-            )
+            if not (
+                skip_match_upsert_if_empty
+                and not steps
+                and final_state.turn == 0
+            ):
+                await self.telemetry.upsert_match(
+                    match_id=match_id,
+                    started_at=started_at,
+                    ended_at=ended_at,
+                    hero_name=hero_name,
+                    hero_card_id=hero_card_id,
+                    placement=final_state.placement,
+                    mmr_before=final_state.mmr_before,
+                    mmr_after=final_state.mmr_after,
+                    turns_played=final_state.turn,
+                    total_reward=total_reward,
+                    policy_version=self.policy_version,
+                    archetype_tag=archetype,
+                    is_milestone=(final_state.placement == 1),
+                    milestone_note=(
+                        "1st place victory" if final_state.placement == 1 else None
+                    ),
+                )
         logger.info(
             "Match finalized: match_id=%s hero=%s placement=%s turns=%d "
             "steps=%d total_reward=%.3f",

@@ -255,16 +255,28 @@ class BoardGeometry:
     def shop_slot(self, index: int, count: int) -> Point:
         """Center coordinate of tavern shop offer `index` (0-based) out of `count`."""
         n = max(1, min(count, 7))
-        spacing = 108.0 if n <= 6 else 96.0
+        spacing = 105.0 if n <= 6 else 95.0
         x = self._centered_x(index, n, center_x=640.0, spacing=spacing)
-        return self._pt(x, 265.0)
+        return self._pt(x, 263.0)
+
+    def timewarped_slot(self, index: int, count: int) -> Point:
+        """Center coordinate of Timewarped Tavern offer `index` of `count`.
+
+        Calibrated against 1920x1200 live screenshots (`t15_s0003.jpg`):
+        5 glowing cards centered at x=0.50 with spacing ~0.082 (~105px at 1280w)
+        and y=0.365 (~262.8px at 720h).
+        """
+        n = max(1, min(count, 7))
+        spacing = 105.0 if n <= 6 else 95.0
+        x = self._centered_x(index, n, center_x=640.0, spacing=spacing)
+        return self._pt(x, 262.8)
 
     def board_slot(self, index: int, count: int) -> Point:
         """Center coordinate of board minion `index` (0-based) for `count` in 1..7."""
         n = max(1, min(count, 7))
-        spacing = 110.0 if n <= 6 else 98.0
+        spacing = 108.0 if n <= 6 else 96.0
         x = self._centered_x(index, n, center_x=640.0, spacing=spacing)
-        return self._pt(x, 420.0)
+        return self._pt(x, 400.0)
 
     def board_drop_slot(self, insert_pos_1based: int, current_count: int) -> Point:
         """Drop target for playing a minion at 1-based position `insert_pos_1based`."""
@@ -302,23 +314,28 @@ class BoardGeometry:
         return self._pt(x, 360.0)
 
     def upgrade_button(self) -> Point:
-        return self._pt(465.0, 165.0)
+        """Tavern Upgrade button center — calibrated on t11_s0087.jpg (0.400, 0.182)."""
+        return self._pt(512.0, 131.0)
 
     def refresh_button(self) -> Point:
-        return self._pt(770.0, 165.0)
+        """Tavern Refresh button center — calibrated on t11_s0087.jpg (0.597, 0.182)."""
+        return self._pt(764.0, 131.0)
 
     def freeze_button(self) -> Point:
-        return self._pt(855.0, 165.0)
+        """Tavern Freeze button center — calibrated on t11_s0087.jpg (0.658, 0.164)."""
+        return self._pt(842.0, 118.0)
 
     def hero_power_button(self) -> Point:
-        return self._pt(760.0, 560.0)
+        """Hero Power button center — calibrated on t11_s0087.jpg (0.591, 0.803)."""
+        return self._pt(756.0, 578.0)
 
     def end_turn_button(self) -> Point:
-        return self._pt(1045.0, 345.0)
+        """End Turn / timer button — calibrated on t11_s0087.jpg (0.842, 0.457)."""
+        return self._pt(1078.0, 329.0)
 
     def bob_sell_zone(self) -> Point:
-        """Drag target over Bartender Bob to sell a board minion."""
-        return self._pt(640.0, 165.0)
+        """Drag target over Bartender Bob (0.500, 0.194) to sell a board minion."""
+        return self._pt(640.0, 140.0)
 
     def hand_buy_drop_zone(self) -> Point:
         """Drop target over the player's hero portrait (0.50, 0.77) to buy a card."""
@@ -661,6 +678,15 @@ def action_to_commands(
             )
         return cmds
 
+    if action.action_type == "BUY_TIMEWARPED" or (
+        action.action_type == "BUY" and p.get("timewarped")
+    ):
+        idx = int(p.get("shop_index", 0))
+        count = int(p.get("shop_count", max(1, len(state.timewarped_cards))))
+        src = geom.timewarped_slot(idx, count)
+        dst = geom.hand_buy_drop_zone()
+        return [ExecutorCommand("drag", src.x, src.y, dst.x, dst.y, 380, action.label)]
+
     if action.action_type == "BUY":
         idx = int(p.get("shop_index", 0))
         count = int(p.get("shop_count", max(1, len(state.shop))))
@@ -740,6 +766,7 @@ class BaseExecutor(ABC):
                 last_result = await self.click(cmd.x1, cmd.y1)
             elif self.click_pickup_drop and action.action_type in (
                 "BUY",
+                "BUY_TIMEWARPED",
                 "PLAY",
                 "SELL",
             ):
