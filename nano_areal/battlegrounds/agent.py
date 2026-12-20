@@ -17,6 +17,7 @@ from typing import Any
 from openai import AsyncOpenAI
 
 from nano_areal.agent.base import AgentBase
+from nano_areal.battlegrounds.dataset import BattlegroundsSFTDatasetRecorder
 from nano_areal.battlegrounds.duplex import (
     GAME_OVER_CONTINUE_COORDS,
     DuplexStreamController,
@@ -370,8 +371,10 @@ class BattlegroundsAgent(AgentBase):
         tailer: PowerLogTailer | None = None,
         telemetry: SupabaseTelemetryClient | None = None,
         playbook: PlaybookStore | None = None,
+        dataset_recorder: BattlegroundsSFTDatasetRecorder | None = None,
         model_name: str = "default",
         policy_version: str = "v0",
+        adapter_path: str | Path | None = None,
         training_step: int = 0,
         stream_youtube_id: str | None = None,
         stream_bilibili_room: str | None = None,
@@ -399,6 +402,7 @@ class BattlegroundsAgent(AgentBase):
         visual_gameover_confirm_delay_s: float | None = None,
         visual_gameover_confirmations: int = 2,
         relaunch_throttle_s: float = 90.0,
+        stuck_force_restart_throttle_s: float = 180.0,
         relaunch_wait_s: float = 20.0,
         missing_window_relaunch_s: float = 30.0,
         frame_failure_relaunch_threshold: int = 5,
@@ -407,8 +411,10 @@ class BattlegroundsAgent(AgentBase):
         self.tailer = tailer
         self.telemetry = telemetry
         self.playbook = playbook
+        self.dataset_recorder = dataset_recorder
         self.model_name = model_name
         self.policy_version = policy_version
+        self.adapter_path = str(adapter_path) if adapter_path else ""
         self.training_step = training_step
         self.stream_youtube_id = stream_youtube_id
         self.stream_bilibili_room = validate_bilibili_room_id(stream_bilibili_room)
@@ -449,6 +455,9 @@ class BattlegroundsAgent(AgentBase):
         )
         self.visual_gameover_confirmations = max(1, int(visual_gameover_confirmations))
         self.relaunch_throttle_s = max(0.0, float(relaunch_throttle_s))
+        self.stuck_force_restart_throttle_s = max(
+            0.0, float(stuck_force_restart_throttle_s)
+        )
         self.relaunch_wait_s = max(0.0, float(relaunch_wait_s))
         self.missing_window_relaunch_s = max(0.0, float(missing_window_relaunch_s))
         self.frame_failure_relaunch_threshold = max(
@@ -464,12 +473,18 @@ class BattlegroundsAgent(AgentBase):
         force_restart: bool,
         reason: str,
         stop_event: asyncio.Event | None = None,
+        throttle_s: float | None = None,
     ) -> bool:
-        """Throttled self-healing Hearthstone launch/restart (max once per 90s)."""
+        """Throttled self-healing Hearthstone launch/restart (default 90s)."""
         now = time.monotonic()
+        effective_throttle = (
+            self.relaunch_throttle_s
+            if throttle_s is None
+            else max(0.0, float(throttle_s))
+        )
         if (
             self._last_relaunch_ts > 0.0
-            and (now - self._last_relaunch_ts) < self.relaunch_throttle_s
+            and (now - self._last_relaunch_ts) < effective_throttle
         ):
             logger.info(
                 "Skipping Hearthstone relaunch (reason=%s, force_restart=%s); "
@@ -477,7 +492,7 @@ class BattlegroundsAgent(AgentBase):
                 reason,
                 force_restart,
                 now - self._last_relaunch_ts,
-                self.relaunch_throttle_s,
+                effective_throttle,
             )
             return False
 
@@ -617,19 +632,24 @@ class BattlegroundsAgent(AgentBase):
         if not legal_actions:
             raise RuntimeError(f"No legal actions in phase={state.phase!r}")
 
-        messages: list[dict[str, Any]] = build_prompt(
+        base_messages: list[dict[str, Any]] = build_prompt(
             state,
             legal_actions,
             active_rule_texts,
             max_prompt_tokens=self.max_prompt_tokens,
             tokenizer=self.tokenizer,
         )
+        system_prompt = str(base_messages[0]["content"]) if base_messages else ""
+        state_prompt = (
+            str(base_messages[1]["content"]) if len(base_messages) > 1 else ""
+        )
+        messages: list[dict[str, Any]] = base_messages
         controller = self._active_controller if self.duplex_enabled else None
         visual_mode = (
             "hybrid" if (controller is not None or self.attach_frames) else "text"
         )
+        frame = None
         if self.attach_frames:
-            frame = None
             try:
                 if controller is not None:
                     buffered = await controller.ensure_latest_frame()
@@ -723,6 +743,26 @@ class BattlegroundsAgent(AgentBase):
         )
 
         unspent_gold = state.gold if chosen.action_type == "END_TURN" else 0
+        if self.dataset_recorder is not None:
+            self.dataset_recorder.record_turn(
+                match_id=match_id,
+                turn=state.turn,
+                step_in_match=step_idx,
+                system_prompt=system_prompt,
+                user_prompt=state_prompt,
+                raw_response=content,
+                think_text=parsed.think_text,
+                action=chosen.to_dict(),
+                valid_action=not invalid,
+                phase=state.phase,
+                hero=state.hero,
+                board_state=state.snapshot(),
+                policy_version=self.policy_version,
+                adapter_path=self.adapter_path or None,
+                image_bytes=frame.jpeg_bytes if frame is not None else None,
+                response_id=response.id,
+            )
+
         outcome = StepOutcome(
             response_id=response.id,
             turn=state.turn,
@@ -1051,6 +1091,8 @@ class BattlegroundsAgent(AgentBase):
                 for ev in events:
                     if ev.kind == "game_started":
                         match_active = True
+                        if controller is not None:
+                            controller.reset_stuck_state()
                         if not explicit_match_id:
                             match_id = state.game_id
                         await _sync_match_row(match_id, state)
@@ -1068,6 +1110,11 @@ class BattlegroundsAgent(AgentBase):
                     await _sync_match_row(match_id, state)
                 if state.phase in ("hero_select", "recruiting", "combat"):
                     match_active = True
+                    if controller is not None and state.phase in (
+                        "recruiting",
+                        "combat",
+                    ):
+                        controller.reset_stuck_state()
                     if not explicit_match_id:
                         match_id = state.game_id
                     if match_id in registered_match_ids:
@@ -1187,6 +1234,14 @@ class BattlegroundsAgent(AgentBase):
                                     current_match_id=match_id,
                                     current_board=current_board,
                                 )
+                            if ui_res.get("screen") == "DISCONNECT_POPUP":
+                                controller.reset_stuck_state()
+                                await self._maybe_relaunch_hearthstone(
+                                    force_restart=True,
+                                    reason="DISCONNECT_POPUP (in-match stall)",
+                                    stop_event=stop_event,
+                                )
+                                break
                             parsed_ui = ui_res.get("parsed")
                             if (
                                 parsed_ui is not None
@@ -1369,6 +1424,7 @@ class BattlegroundsAgent(AgentBase):
                         if idle_think:
                             self._last_think = idle_think
                         if idle_screen == "DISCONNECT_POPUP":
+                            controller.reset_stuck_state()
                             await self._maybe_relaunch_hearthstone(
                                 force_restart=True,
                                 reason="DISCONNECT_POPUP (in-match idle)",
@@ -1568,16 +1624,21 @@ class BattlegroundsAgent(AgentBase):
                                 "A Battlegrounds match just ended. Dismiss any "
                                 "post-game victory/defeat/rating banner (GAME_OVER / "
                                 "点击继续), then click Play (开始) in BG_LOBBY to "
-                                "queue the next match."
+                                "queue the next match. If a disconnect or reconnect-"
+                                "failed modal (重新连接失败/无法重新连接/请重新启动/"
+                                "退出游戏/关闭/Disconnected/broken Wi-Fi X icon) is "
+                                "shown, output DISCONNECT_POPUP."
                             )
                         elif state.phase == "lobby":
                             ui_hint = (
                                 "Navigate Hearthstone menus (MAIN_MENU 酒馆战棋, "
                                 "BG_INTRO 出发！, BG_LOBBY 开始/Play, or dismiss "
                                 "TUTORIAL_POPUP 好！/GAME_OVER banners) to enter "
-                                "and start a Battlegrounds match. If an idle "
-                                "disconnect/closed dialog (关闭/游戏连接中断/"
-                                "Disconnected) is shown, output DISCONNECT_POPUP."
+                                "and start a Battlegrounds match. If a disconnect, "
+                                "reconnect-failed, or closed dialog (重新连接失败/"
+                                "无法重新连接/请重新启动/退出游戏/关闭/游戏连接中断/"
+                                "Disconnected/broken Wi-Fi X icon) is shown, output "
+                                "DISCONNECT_POPUP."
                             )
                         else:
                             ui_hint = (
@@ -1666,10 +1727,26 @@ class BattlegroundsAgent(AgentBase):
                         consecutive_errors = 0
                         last_ui_frame_seq = latest.seq
                         if ui_res.get("screen") == "DISCONNECT_POPUP":
+                            controller.reset_stuck_state()
                             await self._maybe_relaunch_hearthstone(
                                 force_restart=True,
                                 reason="DISCONNECT_POPUP",
                                 stop_event=stop_event,
+                            )
+                            continue
+                        if ui_res.get("needs_force_restart"):
+                            recoveries = int(
+                                ui_res.get("consecutive_stuck_recoveries") or 5
+                            )
+                            controller.reset_stuck_state()
+                            await self._maybe_relaunch_hearthstone(
+                                force_restart=True,
+                                reason=(
+                                    "stuck UI deadman "
+                                    f"({recoveries} failed recoveries)"
+                                ),
+                                stop_event=stop_event,
+                                throttle_s=self.stuck_force_restart_throttle_s,
                             )
                             continue
                         await asyncio.sleep(self.action_settle_s)
@@ -1717,6 +1794,26 @@ class BattlegroundsAgent(AgentBase):
         hero_name = final_state.hero.name if final_state.hero else "Unknown"
         hero_card_id = final_state.hero.card_id if final_state.hero else ""
         archetype = infer_archetype_tag(final_state)
+
+        if self.dataset_recorder is not None and (
+            steps or self.dataset_recorder.has_live_match(match_id)
+        ):
+            turn_rewards = {
+                outcome.step_idx: float(step_rewards.get(outcome.response_id, 0.0))
+                for outcome in steps
+            }
+            self.dataset_recorder.finalize_match(
+                match_id=match_id,
+                started_at=started_at,
+                ended_at=ended_at,
+                hero=hero_name,
+                placement=final_state.placement,
+                final_turn=final_state.turn,
+                final_reward=total_reward,
+                turn_rewards=turn_rewards,
+                policy_version=self.policy_version,
+                adapter_path=self.adapter_path or None,
+            )
 
         if self.telemetry is not None:
             for outcome, rec in zip(steps, turn_records):
