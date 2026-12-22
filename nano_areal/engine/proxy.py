@@ -281,6 +281,9 @@ class OpenAIProxyServer:
             x_skip_rl_record: str | None = Header(
                 default=None, alias="X-Skip-RL-Record"
             ),
+            x_use_base_model: str | None = Header(
+                default=None, alias="X-Use-Base-Model"
+            ),
         ):
             session = self._require_session(authorization, x_api_key)
             body = await request.json()
@@ -289,8 +292,16 @@ class OpenAIProxyServer:
                 "true",
                 "yes",
             }
+            use_base = (x_use_base_model or "").strip().lower() in {
+                "1",
+                "true",
+                "yes",
+            }
             return await self._dispatch_completion(
-                body, session, skip_rl_record=skip_rl
+                body,
+                session,
+                skip_rl_record=skip_rl,
+                use_base_model=use_base,
             )
 
         @app.post("/v1/messages")
@@ -419,6 +430,7 @@ class OpenAIProxyServer:
         return_payload: bool = False,
         *,
         skip_rl_record: bool = False,
+        use_base_model: bool = False,
     ):
         if not session.active:
             raise HTTPException(401, "Session has ended")
@@ -429,7 +441,9 @@ class OpenAIProxyServer:
         try:
             if skip_rl_record:
                 result, rid = await self._handle_passthrough_completion(
-                    body, return_payload=return_payload
+                    body,
+                    return_payload=return_payload,
+                    use_base_model=use_base_model,
                 )
                 entry.update(status="skipped-rl", response_id=rid)
                 return result
@@ -449,6 +463,8 @@ class OpenAIProxyServer:
         self,
         body: dict,
         return_payload: bool = False,
+        *,
+        use_base_model: bool = False,
     ) -> tuple[JSONResponse | dict, str | None]:
         """Forward a non-RL call (e.g. lobby/popup UI grounding) without recording."""
         messages: list[dict] = body.get("messages", [])
@@ -475,6 +491,8 @@ class OpenAIProxyServer:
         }
         if extra_body:
             vllm_kwargs["extra_body"] = extra_body
+        if use_base_model:
+            vllm_kwargs["extra_headers"] = {"X-Use-Base-Model": "1"}
         if body.get("tools"):
             vllm_kwargs["tools"] = body["tools"]
             vllm_kwargs["tool_choice"] = body.get("tool_choice", "auto")

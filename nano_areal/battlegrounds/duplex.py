@@ -34,11 +34,13 @@ import numpy as np
 
 from nano_areal.battlegrounds.executor import (
     BaseExecutor,
+    BoardGeometry,
     CapturedFrame,
     ExecutionResult,
     clamp01,
     normalize_overlay_coords,
     normalized_to_pixel,
+    project_reference_coords,
 )
 from nano_areal.battlegrounds.power_log import PowerLogTailer
 from nano_areal.battlegrounds.telemetry import validate_live_stream_url
@@ -93,7 +95,10 @@ _SCREEN_ALIASES: dict[str, str] = {
 
 BATTLEGROUNDS_MENU_COORDS: tuple[float, float] = (0.50, 0.375)
 BG_INTRO_GO_COORDS: tuple[float, float] = (0.70, 0.90)
-BG_LOBBY_PLAY_COORDS: tuple[float, float] = (0.805, 0.795)
+# Calibrated in 16:9 reference space from live 1920x933 BG_LOBBY screenshot
+# (measured blue 开始 center (0.7206, 0.7956) -> 16:9 (0.7554, 0.7956)).
+# Always projected dynamically via `project_reference_coords` for fallbacks.
+BG_LOBBY_PLAY_COORDS: tuple[float, float] = (0.755, 0.795)
 HERO_CONFIRM_COORDS: tuple[float, float] = (0.50, 0.77)
 GAME_OVER_CONTINUE_COORDS: tuple[float, float] = (0.20, 0.50)
 POPUP_DISMISS_COORDS: tuple[float, float] = (0.50, 0.12)
@@ -103,14 +108,18 @@ DANGER_ZONE_MIN_Y: float = 0.78
 
 VISUAL_UI_SYSTEM_PROMPT = (
     "You are an autonomous Hearthstone Battlegrounds visual UI agent. "
-    "Inspect the 640x360 game screenshot, classify the exact screen category, and "
+    "Inspect the game screenshot, classify the exact screen category, and "
     "choose one normalized UI action to enter or progress a Battlegrounds (酒馆战棋) "
-    "match. Coordinates are normalized floats in [0.0, 1.0] relative to the viewport.\n"
+    "match. Coordinates are normalized floats in [0.0, 1.0] relative to the current "
+    "screenshot viewport (window aspect ratio may vary, so locate the exact visual "
+    "center of the target button in this image).\n"
     "Screen categories (choose the single best match):\n"
-    "- BG_LOBBY: Battlegrounds lobby showing a rating box (等级 / Rating), "
-    "season rewards (赛季奖励), and a large round blue 开始 / Play button on the "
-    "lower-right. IMPORTANT: Whenever the button says 开始 or Play (or 等级 / "
-    "赛季奖励 is visible), ALWAYS output BG_LOBBY, NEVER BG_INTRO.\n"
+    "- BG_LOBBY: Colorful Battlegrounds lobby showing hero/key art on the left, "
+    "a rating box (等级 / Rating) and season rewards (赛季奖励) on the right, and a "
+    "large glowing round blue 开始 / Play button on the lower-right. IMPORTANT: "
+    "Whenever the glowing blue 开始 / Play button or 等级 / 赛季奖励 is visible, "
+    "ALWAYS output BG_LOBBY and CLICK the center of the blue 开始 button — NEVER "
+    "classify this screen as GAME_OVER or BG_INTRO.\n"
     "- BG_INTRO: First-time Bartender Bob (鲍勃) welcome splash with a button "
     "labeled 出发！ / Let's Go! (no 等级 rating box, no 赛季奖励, no 开始 button).\n"
     "- MAIN_MENU: Hearthstone wooden box main menu with vertical mode buttons "
@@ -118,7 +127,8 @@ VISUAL_UI_SYSTEM_PROMPT = (
     "- HERO_SELECT: Battlegrounds hero selection showing 2-4 hero portraits "
     "and a Confirm (确认) button.\n"
     "- GAME_OVER: Desaturated end-of-match placement crest or victory/defeat banner "
-    "showing 第一名..第八名 / 1st..8th / +0 / +XP / 点击继续 / Click to Continue. "
+    "showing 第一名..第八名 / 1st..8th / +0 / +XP / 点击继续 / Click to Continue "
+    "(NOT the colorful Battlegrounds lobby with the glowing blue 开始 button). "
     "State the placement number in <think> if visible.\n"
     "- TUTORIAL_POPUP: Modal Battlegrounds tutorial dialog box with a centered "
     "好！ / OK / 继续 button.\n"
@@ -625,6 +635,85 @@ def parse_ui_action(response_text: str) -> ParsedUIAction:
     )
 
 
+def detect_bg_lobby_play_button(
+    frame_bytes: bytes,
+    geometry: BoardGeometry | None = None,
+) -> tuple[float, float] | None:
+    """Detect the glowing round blue `开始` Play button on `BG_LOBBY`.
+
+    Returns the measured normalized `(cx, cy)` center of the blue button in the
+    captured frame if unambiguously present, or `None` otherwise (e.g. on
+    desaturated `GAME_OVER` screens, `MAIN_MENU`, popups, or synthetic frames).
+    """
+    if not frame_bytes:
+        return None
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(frame_bytes)) as img:
+            rgb = img.convert("RGB")
+            w, h = rgb.size
+            if w < 64 or h < 36:
+                return None
+            arr = np.asarray(rgb, dtype=np.float32)
+    except Exception:
+        return None
+
+    r = arr[:, :, 0]
+    b = arr[:, :, 2]
+    blue_mask = (b > 145.0) & ((b - r) > 50.0) & ((b - 0.35 * r) > 105.0)
+
+    # Guard against uniform blue screens (Play button is ~0.5%-2% of frame)
+    global_blue_frac = float(blue_mask.mean())
+    if global_blue_frac <= 0.001 or global_blue_frac > 0.14:
+        return None
+
+    ex, ey = project_reference_coords(*BG_LOBBY_PLAY_COORDS, geometry)
+    aspect = (
+        geometry.aspect_ratio
+        if geometry is not None and geometry.height > 0.0
+        else (16.0 / 9.0)
+    )
+    rx = max(0.055, min(0.11, 0.135 / max(1.0, aspect)))
+    ry = 0.115
+
+    x0 = max(0, int(math.floor((ex - rx) * w)))
+    x1 = min(w, int(math.ceil((ex + rx) * w)))
+    y0 = max(0, int(math.floor((ey - ry) * h)))
+    y1 = min(h, int(math.ceil((ey + ry) * h)))
+    if x1 <= x0 + 4 or y1 <= y0 + 4:
+        return None
+
+    roi_blue = blue_mask[y0:y1, x0:x1]
+    roi_frac = float(roi_blue.mean())
+    if roi_frac < 0.07:
+        return None
+
+    # Require bright blue glow localized around button (not flooded background)
+    ys, xs = np.where(roi_blue)
+    if len(xs) < 40:
+        return None
+
+    # Check warm/dark non-blue border on far-left margin (wooden frame)
+    left_margin_blue = float(
+        blue_mask[int(h * 0.2) : int(h * 0.8), : int(w * 0.12)].mean()
+    )
+    if left_margin_blue > 0.06:
+        return None
+
+    span_x = float(xs.max() - xs.min()) / float(w)
+    span_y = float(ys.max() - ys.min()) / float(h)
+    if span_x < 0.030 or span_y < 0.070:
+        return None
+
+    cx = (float(xs.mean()) + x0) / float(w)
+    cy = (float(ys.mean()) + y0) / float(h)
+    if abs(cx - ex) > rx * 0.75 or abs(cy - ey) > 0.075:
+        return None
+
+    return (round(clamp01(cx), 4), round(clamp01(cy), 4))
+
+
 def is_danger_zone(
     x: float,
     y: float,
@@ -634,10 +723,10 @@ def is_danger_zone(
     """Return True if `(x, y)` hits a blocked bottom-strip danger zone for `screen`.
 
     Explicitly allows bottom-right action buttons on `BG_INTRO` (`出发！` at
-    `(0.70, 0.90)`) and `BG_LOBBY` (`开始/Play` at `(0.805, 0.795)`), as well as
-    the centered `确认` button on `HERO_SELECT` (`0.35 <= x <= 0.65, y <= 0.84`),
-    while blocking `y >= 0.78` on `MAIN_MENU`, `COLLECTION_OR_OTHER`, `POPUP`,
-    and unclassified (`None`) screens.
+    `(0.70, 0.90)`) and `BG_LOBBY` (`开始/Play` around `(0.755, 0.795)` at 16:9),
+    as well as the centered `确认` button on `HERO_SELECT`
+    (`0.35 <= x <= 0.65, y <= 0.84`), while blocking `y >= 0.78` on `MAIN_MENU`,
+    `COLLECTION_OR_OTHER`, `POPUP`, and unclassified (`None`) screens.
     """
     if not (math.isfinite(x) and math.isfinite(y)):
         return False
@@ -649,12 +738,35 @@ def is_danger_zone(
     return y >= DANGER_ZONE_MIN_Y
 
 
+def _project_fallback(
+    coords: tuple[float, float],
+    geometry: BoardGeometry | None,
+) -> tuple[float, float]:
+    if geometry is None:
+        return coords
+    return project_reference_coords(coords[0], coords[1], geometry)
+
+
+def _is_safe_bg_lobby_play_click(x: float, y: float) -> bool:
+    """Return True if `(x, y)` is a safe lower-right click in the BG_LOBBY Play area."""
+    return 0.58 <= x <= 0.90 and 0.65 <= y <= 0.89
+
+
 def apply_lobby_safety_guardrail(
     action: ParsedUIAction,
     *,
     phase: str,
+    geometry: BoardGeometry | None = None,
 ) -> ParsedUIAction:
-    """Enforce deterministic lobby/intro/tutorial/game_over navigation guardrails."""
+    """Enforce lobby/intro/tutorial/game_over guardrails while trusting safe VLM clicks.
+
+    - Valid, safe VLM clicks on `BG_LOBBY`, `HERO_SELECT`, `POPUP`, and the
+      centered Battlegrounds button on `MAIN_MENU` are used directly without
+      re-projection (they are already grounded on the live captured frame).
+    - Fallback reference coordinates (danger-zone redirects, `WAIT` on popups,
+      `GAME_OVER`, `COLLECTION_OR_OTHER`, `MAIN_MENU` misclicks, and `BG_INTRO`)
+      are dynamically projected to `geometry` when provided.
+    """
     if not action.valid or action.kind is None:
         return action
 
@@ -662,7 +774,7 @@ def apply_lobby_safety_guardrail(
 
     # Tutorial modals (好！ / OK / 继续) can appear both pre-match and mid-match.
     if action.screen == "TUTORIAL_POPUP":
-        tx, ty = TUTORIAL_OK_COORDS
+        tx, ty = _project_fallback(TUTORIAL_OK_COORDS, geometry)
         note = (
             f"[Guardrail] TUTORIAL_POPUP -> deterministic OK (好！) "
             f"target ({tx:.2f}, {ty:.2f})."
@@ -703,7 +815,7 @@ def apply_lobby_safety_guardrail(
     # Login / Daily Quests / reward POPUP overlays stall forever if the VLM
     # outputs WAIT; click the safe top dark area outside cards & bottom bar.
     if action.screen == "POPUP" and action.kind == "wait":
-        tx, ty = POPUP_DISMISS_COORDS
+        tx, ty = _project_fallback(POPUP_DISMISS_COORDS, geometry)
         note = (
             f"[Guardrail] POPUP WAIT -> safe dismiss click at "
             f"({tx:.2f}, {ty:.2f})."
@@ -728,7 +840,7 @@ def apply_lobby_safety_guardrail(
         return action
 
     if action.screen == "GAME_OVER":
-        tx, ty = GAME_OVER_CONTINUE_COORDS
+        tx, ty = _project_fallback(GAME_OVER_CONTINUE_COORDS, geometry)
         note = (
             f"[Guardrail] GAME_OVER -> Click to Continue (点击继续) "
             f"target ({tx:.2f}, {ty:.2f})."
@@ -750,7 +862,18 @@ def apply_lobby_safety_guardrail(
         )
 
     if action.screen == "MAIN_MENU":
-        tx, ty = BATTLEGROUNDS_MENU_COORDS
+        # Trust visually-grounded clicks directly inside the centered Battlegrounds
+        # button band; snap off-target misclicks (e.g. Standard Hearthstone above
+        # or bottom bar below) to the aspect-invariant Battlegrounds center.
+        if (
+            action.kind == "click"
+            and action.x1 is not None
+            and action.y1 is not None
+            and 0.38 <= action.x1 <= 0.62
+            and 0.36 <= action.y1 <= 0.42
+        ):
+            return action
+        tx, ty = _project_fallback(BATTLEGROUNDS_MENU_COORDS, geometry)
         note = (
             f"[Guardrail] MAIN_MENU -> deterministic Battlegrounds (酒馆战棋) "
             f"target ({tx:.2f}, {ty:.3f})."
@@ -774,10 +897,36 @@ def apply_lobby_safety_guardrail(
     if action.screen == "BG_INTRO":
         # Guard against VLM reading the 开始 button on BG_LOBBY but tagging BG_INTRO
         if "开始" in base_think and "出发" not in base_think:
-            tx, ty = BG_LOBBY_PLAY_COORDS
+            if (
+                action.kind == "click"
+                and action.x1 is not None
+                and action.y1 is not None
+                and _is_safe_bg_lobby_play_click(action.x1, action.y1)
+            ):
+                vx, vy = action.x1, action.y1
+                note = (
+                    f"[Guardrail] BG_INTRO mentioned 开始 -> re-tagged BG_LOBBY, "
+                    f"keeping VLM target ({vx:.3f}, {vy:.3f})."
+                )
+                think_text = f"{base_think} | {note}" if base_think else note
+                return ParsedUIAction(
+                    kind="click",
+                    x1=vx,
+                    y1=vy,
+                    x2=vx,
+                    y2=vy,
+                    think_text=think_text,
+                    valid=True,
+                    raw_action=f"CLICK {vx:.3f} {vy:.3f}",
+                    error=None,
+                    screen="BG_LOBBY",
+                    guardrail_applied=True,
+                    label_override="NAV BG_LOBBY -> Play (开始)",
+                )
+            tx, ty = _project_fallback(BG_LOBBY_PLAY_COORDS, geometry)
             note = (
                 f"[Guardrail] BG_INTRO mentioned 开始 -> Play (开始) "
-                f"target ({tx:.3f}, {ty:.3f})."
+                f"fallback ({tx:.3f}, {ty:.3f})."
             )
             think_text = f"{base_think} | {note}" if base_think else note
             return ParsedUIAction(
@@ -794,7 +943,7 @@ def apply_lobby_safety_guardrail(
                 guardrail_applied=True,
                 label_override="NAV BG_LOBBY -> Play (开始)",
             )
-        tx, ty = BG_INTRO_GO_COORDS
+        tx, ty = _project_fallback(BG_INTRO_GO_COORDS, geometry)
         note = (
             f"[Guardrail] BG_INTRO -> deterministic Let's Go (出发！) "
             f"target ({tx:.2f}, {ty:.2f})."
@@ -816,7 +965,7 @@ def apply_lobby_safety_guardrail(
         )
 
     if action.screen == "COLLECTION_OR_OTHER":
-        tx, ty = SAFE_BACK_COORDS
+        tx, ty = _project_fallback(SAFE_BACK_COORDS, geometry)
         note = (
             f"[Guardrail] COLLECTION_OR_OTHER -> safe escape Back/返回 "
             f"at ({tx:.2f}, {ty:.2f})."
@@ -838,35 +987,35 @@ def apply_lobby_safety_guardrail(
         )
 
     # If the VLM omitted <screen> but clearly identified BG_LOBBY / 开始 on the
-    # lower-right, snap cleanly to dead-center of the 开始 button (0.805, 0.795).
+    # lower-right, preserve its visually-grounded (x, y) directly so arbitrary
+    # window aspect ratios are never clobbered by hardcoded 16:9 constants.
     low_think = base_think.lower()
     if (
         action.screen is None
         and action.kind == "click"
         and action.x1 is not None
         and action.y1 is not None
-        and action.x1 >= 0.65
-        and action.y1 >= 0.70
+        and _is_safe_bg_lobby_play_click(action.x1, action.y1)
         and (
             "battlegrounds lobby" in low_think
             or ("开始" in base_think and "出发" not in base_think)
         )
     ):
-        tx, ty = BG_LOBBY_PLAY_COORDS
+        vx, vy = action.x1, action.y1
         note = (
             f"[Guardrail] Inferred BG_LOBBY Play (开始) -> "
-            f"dead-center ({tx:.3f}, {ty:.3f})."
+            f"keeping VLM target ({vx:.3f}, {vy:.3f})."
         )
         think_text = f"{base_think} | {note}" if base_think else note
         return ParsedUIAction(
             kind="click",
-            x1=tx,
-            y1=ty,
-            x2=tx,
-            y2=ty,
+            x1=vx,
+            y1=vy,
+            x2=vx,
+            y2=vy,
             think_text=think_text,
             valid=True,
-            raw_action=f"CLICK {tx:.3f} {ty:.3f}",
+            raw_action=f"CLICK {vx:.3f} {vy:.3f}",
             error=None,
             screen="BG_LOBBY",
             guardrail_applied=True,
@@ -895,7 +1044,7 @@ def apply_lobby_safety_guardrail(
 
     if blocked_coords is not None:
         if phase == "game_over" and action.screen == "POPUP":
-            tx, ty = GAME_OVER_CONTINUE_COORDS
+            tx, ty = _project_fallback(GAME_OVER_CONTINUE_COORDS, geometry)
             note = (
                 f"[Guardrail] Post-game POPUP bottom click redirected to safe "
                 f"Click to Continue ({tx:.2f}, {ty:.2f})."
@@ -916,7 +1065,7 @@ def apply_lobby_safety_guardrail(
                 label_override="DISMISS GAME_OVER -> Click to Continue (点击继续)",
             )
         if action.screen == "POPUP":
-            tx, ty = POPUP_DISMISS_COORDS
+            tx, ty = _project_fallback(POPUP_DISMISS_COORDS, geometry)
             bx, by = blocked_coords
             note = (
                 f"[Guardrail] POPUP danger-zone {action.kind.upper()} at "
@@ -1587,6 +1736,7 @@ class DuplexStreamController:
         action: ParsedUIAction,
         *,
         frame_diff: float,
+        frame_bytes: bytes | None = None,
     ) -> tuple[ParsedUIAction, bool]:
         """Break repeated low-diff visual UI clicks on the same coordinate."""
         if (
@@ -1624,22 +1774,40 @@ class DuplexStreamController:
         if self._stuck_click_count < self.stuck_click_threshold:
             return action, False
 
+        geom = self.executor.geometry
+        detected_play = (
+            detect_bg_lobby_play_button(frame_bytes, geom)
+            if frame_bytes
+            else None
+        )
+        play_target = (
+            detected_play
+            if detected_play is not None
+            else project_reference_coords(*BG_LOBBY_PLAY_COORDS, geom)
+        )
+        intro_target = project_reference_coords(*BG_INTRO_GO_COORDS, geom)
+        menu_target = project_reference_coords(*BATTLEGROUNDS_MENU_COORDS, geom)
+        tutorial_target = project_reference_coords(*TUTORIAL_OK_COORDS, geom)
+        popup_target = project_reference_coords(*POPUP_DISMISS_COORDS, geom)
+        back_target = project_reference_coords(*SAFE_BACK_COORDS, geom)
+        hero_confirm_target = project_reference_coords(*HERO_CONFIRM_COORDS, geom)
+
         screen = action.screen
         candidates: list[tuple[tuple[float, float] | None, str, str | None]]
         if screen == "BG_LOBBY":
             candidates = [
                 (
-                    BG_LOBBY_PLAY_COORDS,
+                    play_target,
                     "STUCK RECOVERY -> BG_LOBBY Play (开始)",
                     "BG_LOBBY",
                 ),
                 (
-                    BG_INTRO_GO_COORDS,
+                    intro_target,
                     "STUCK RECOVERY -> BG_INTRO Let's Go (出发！)",
                     "BG_INTRO",
                 ),
                 (
-                    TUTORIAL_OK_COORDS,
+                    tutorial_target,
                     "STUCK RECOVERY -> Dismiss Popup (好！)",
                     "TUTORIAL_POPUP",
                 ),
@@ -1647,12 +1815,12 @@ class DuplexStreamController:
         elif screen == "BG_INTRO":
             candidates = [
                 (
-                    BG_LOBBY_PLAY_COORDS,
+                    play_target,
                     "STUCK RECOVERY -> BG_LOBBY Play (开始)",
                     "BG_LOBBY",
                 ),
                 (
-                    TUTORIAL_OK_COORDS,
+                    tutorial_target,
                     "STUCK RECOVERY -> Dismiss Popup (好！)",
                     "TUTORIAL_POPUP",
                 ),
@@ -1661,27 +1829,27 @@ class DuplexStreamController:
         elif screen in ("GAME_OVER", "POPUP", "TUTORIAL_POPUP"):
             candidates = [
                 (
-                    BG_LOBBY_PLAY_COORDS,
+                    play_target,
                     "STUCK RECOVERY -> BG_LOBBY Play (开始)",
                     "BG_LOBBY",
                 ),
                 (
-                    BATTLEGROUNDS_MENU_COORDS,
+                    menu_target,
                     "STUCK RECOVERY -> MAIN_MENU Battlegrounds (酒馆战棋)",
                     "MAIN_MENU",
                 ),
                 (
-                    TUTORIAL_OK_COORDS,
+                    tutorial_target,
                     "STUCK RECOVERY -> Dismiss Popup (好！)",
                     "TUTORIAL_POPUP",
                 ),
                 (
-                    POPUP_DISMISS_COORDS,
+                    popup_target,
                     "STUCK RECOVERY -> Top Dismiss (POPUP)",
                     "POPUP",
                 ),
                 (
-                    SAFE_BACK_COORDS,
+                    back_target,
                     "STUCK RECOVERY -> Back (返回)",
                     "COLLECTION_OR_OTHER",
                 ),
@@ -1689,12 +1857,12 @@ class DuplexStreamController:
         elif screen == "HERO_SELECT":
             candidates = [
                 (
-                    HERO_CONFIRM_COORDS,
+                    hero_confirm_target,
                     "STUCK RECOVERY -> Confirm Hero (确认)",
                     "HERO_SELECT",
                 ),
                 (
-                    TUTORIAL_OK_COORDS,
+                    tutorial_target,
                     "STUCK RECOVERY -> Dismiss Popup (好！)",
                     "TUTORIAL_POPUP",
                 ),
@@ -1703,7 +1871,7 @@ class DuplexStreamController:
         else:
             candidates = [
                 (
-                    TUTORIAL_OK_COORDS,
+                    tutorial_target,
                     "STUCK RECOVERY -> Dismiss Popup (好！)",
                     "TUTORIAL_POPUP",
                 ),
@@ -1806,6 +1974,7 @@ class DuplexStreamController:
         force: bool = False,
         execute: bool = True,
         skip_rl_record: bool = True,
+        use_base_model: bool = True,
     ) -> dict[str, Any]:
         """Run one Visual UI Grounding step using the latest 640x360 keyframe."""
         try:
@@ -1857,8 +2026,13 @@ class DuplexStreamController:
             "top_p": top_p,
             "extra_body": {"repetition_penalty": repetition_penalty},
         }
+        extra_headers: dict[str, str] = {}
         if skip_rl_record:
-            create_kwargs["extra_headers"] = {"X-Skip-RL-Record": "1"}
+            extra_headers["X-Skip-RL-Record"] = "1"
+        if use_base_model:
+            extra_headers["X-Use-Base-Model"] = "1"
+        if extra_headers:
+            create_kwargs["extra_headers"] = extra_headers
         try:
             response = await client.chat.completions.create(**create_kwargs)
         except Exception as exc:
@@ -1887,7 +2061,44 @@ class DuplexStreamController:
             }
         latency_ms = (time.monotonic() - t0) * 1000.0
         content = response.choices[0].message.content or ""
-        parsed = apply_lobby_safety_guardrail(parse_ui_action(content), phase=phase)
+        geom = self.executor.geometry
+        parsed = apply_lobby_safety_guardrail(
+            parse_ui_action(content), phase=phase, geometry=geom
+        )
+        # Secondary deterministic guard: if the glowing blue 开始 Play button is
+        # unmistakably present on a lobby/game_over frame while the VLM tagged
+        # GAME_OVER / BG_INTRO / POPUP, override directly to BG_LOBBY at the
+        # pixel-measured blue button center.
+        if (
+            phase in ("lobby", "game_over")
+            and allow_screens is None
+            and parsed.screen in ("GAME_OVER", "BG_INTRO", "POPUP", None)
+        ):
+            detected_play = detect_bg_lobby_play_button(
+                buffered.frame.jpeg_bytes, geom
+            )
+            if detected_play is not None:
+                px, py = detected_play
+                base_think = parsed.think_text.strip()
+                note = (
+                    f"[VisualGuard] Glowing blue 开始 button detected at "
+                    f"({px:.3f}, {py:.3f}); overriding misclassified "
+                    f"{parsed.screen or 'UNKNOWN'} -> BG_LOBBY."
+                )
+                parsed = ParsedUIAction(
+                    kind="click",
+                    x1=px,
+                    y1=py,
+                    x2=px,
+                    y2=py,
+                    think_text=f"{base_think} | {note}" if base_think else note,
+                    valid=True,
+                    raw_action=f"CLICK {px:.3f} {py:.3f}",
+                    error=None,
+                    screen="BG_LOBBY",
+                    guardrail_applied=True,
+                    label_override="VISUAL GUARD BG_LOBBY -> Play (开始)",
+                )
 
         stuck_recovery = False
         needs_force_restart = False
@@ -1928,7 +2139,9 @@ class DuplexStreamController:
             )
         else:
             parsed, stuck_recovery = self._apply_stuck_click_safeguard(
-                parsed, frame_diff=buffered.diff
+                parsed,
+                frame_diff=buffered.diff,
+                frame_bytes=buffered.frame.jpeg_bytes,
             )
             if (
                 self.consecutive_stuck_recoveries

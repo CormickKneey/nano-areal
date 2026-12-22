@@ -91,11 +91,70 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+REFERENCE_ASPECT_16_9: float = 16.0 / 9.0
+REFERENCE_ASPECT_16_10: float = 16.0 / 10.0
+# Calibrated reference aspect ratio for `BoardGeometry` tavern coordinates
+# (measured against 1920x1200 live screenshots `t11_s0087.jpg` / `t15_s0003.jpg`).
+BOARD_REFERENCE_ASPECT: float = REFERENCE_ASPECT_16_10
+# Standard 16:9 reference aspect ratio for fallback lobby/menu UI coordinates.
+UI_REFERENCE_ASPECT: float = REFERENCE_ASPECT_16_9
+
+
 def clamp01(value: float) -> float:
     """Clamp a normalized coordinate strictly into [0.0, 1.0]."""
     if not math.isfinite(value):
         return 0.0
     return max(0.0, min(1.0, float(value)))
+
+
+def project_reference_coords(
+    x_ref: float,
+    y_ref: float,
+    geometry: BoardGeometry | None = None,
+    *,
+    ref_aspect: float = UI_REFERENCE_ASPECT,
+    min_coord: float = 0.01,
+    max_coord: float = 0.99,
+    round_digits: int | None = 4,
+) -> tuple[float, float]:
+    """Project reference-aspect normalized coords onto a live window's aspect ratio.
+
+    Hearthstone scales its fixed-aspect UI to window height `H` and centers it
+    horizontally, adding wider side wooden pillarboxes on wider windows
+    (`W / H > ref_aspect`) and narrower margins on taller windows.
+
+    CRITICAL: Call this ONLY for hardcoded reference-space coordinates. Never
+    call this on VLM-predicted coordinates from a live captured frame (those
+    are already in actual window normalized space).
+    """
+    lo = float(min_coord)
+    hi = float(max_coord)
+
+    def _fmt(val: float) -> float:
+        clamped = max(lo, min(hi, float(val)))
+        return round(clamped, round_digits) if round_digits is not None else clamped
+
+    if not (math.isfinite(x_ref) and math.isfinite(y_ref)):
+        mid = _fmt(0.5)
+        return (mid, mid)
+    if (
+        geometry is None
+        or not (math.isfinite(geometry.width) and math.isfinite(geometry.height))
+        or geometry.width <= 0.0
+        or geometry.height <= 0.0
+        or not math.isfinite(ref_aspect)
+        or ref_aspect <= 0.0
+    ):
+        return (_fmt(x_ref), _fmt(y_ref))
+    actual_aspect = float(geometry.width) / float(geometry.height)
+    if not math.isfinite(actual_aspect) or actual_aspect <= 0.0:
+        return (_fmt(x_ref), _fmt(y_ref))
+    if abs(actual_aspect - ref_aspect) < 1e-6:
+        x_actual = float(x_ref)
+    else:
+        x_actual = 0.5 + (float(x_ref) - 0.5) * (ref_aspect / actual_aspect)
+    y_actual = float(y_ref)
+    return (_fmt(x_actual), _fmt(y_actual))
 
 
 def _build_normalized_box(
@@ -215,14 +274,17 @@ def make_synthetic_jpeg_frame(
 
 
 class BoardGeometry:
-    """Deterministic 1280x720 geometric coordinate calculator for Battlegrounds.
+    """Deterministic aspect-ratio-aware geometric coordinate calculator for BG.
 
-    Supports optional window offset `(offset_x, offset_y)` and uniform scaling
-    if the Hearthstone window is positioned elsewhere or resized.
+    Reference coordinates are stored on a 1280x720 virtual grid calibrated on
+    1920x1200 (16:10) Hearthstone Battlegrounds screenshots (`t11_s0087.jpg` and
+    `t15_s0003.jpg`), then projected dynamically to the live Hearthstone window
+    aspect ratio (`width / height`) and offset `(offset_x, offset_y)`.
     """
 
     BASE_WIDTH = 1280.0
     BASE_HEIGHT = 720.0
+    REF_ASPECT = BOARD_REFERENCE_ASPECT
 
     def __init__(
         self,
@@ -230,18 +292,38 @@ class BoardGeometry:
         height: float = 720.0,
         offset_x: float = 0.0,
         offset_y: float = 0.0,
+        *,
+        ref_aspect: float | None = None,
     ):
         self.width = float(width)
         self.height = float(height)
         self.offset_x = float(offset_x)
         self.offset_y = float(offset_y)
+        self.ref_aspect = (
+            self.REF_ASPECT if ref_aspect is None else float(ref_aspect)
+        )
         self._sx = self.width / self.BASE_WIDTH
         self._sy = self.height / self.BASE_HEIGHT
 
+    @property
+    def aspect_ratio(self) -> float:
+        if self.height <= 0.0 or not math.isfinite(self.height):
+            return self.ref_aspect
+        return self.width / self.height
+
     def _pt(self, x: float, y: float) -> Point:
+        x_ref = float(x) / self.BASE_WIDTH
+        y_ref = float(y) / self.BASE_HEIGHT
+        nx, ny = project_reference_coords(
+            x_ref,
+            y_ref,
+            self,
+            ref_aspect=self.ref_aspect,
+            round_digits=None,
+        )
         return Point(
-            round(self.offset_x + x * self._sx, 2),
-            round(self.offset_y + y * self._sy, 2),
+            round(self.offset_x + nx * self.width, 2),
+            round(self.offset_y + ny * self.height, 2),
         )
 
     @staticmethod
@@ -755,6 +837,37 @@ class BaseExecutor(ABC):
     def __init__(self, geometry: BoardGeometry | None = None):
         self.geometry = geometry or BoardGeometry()
 
+    def update_geometry_from_bounds(self, bounds: Any) -> bool:
+        """Update `self.geometry` from a `{width, height, offset_x, offset_y}` dict."""
+        if not isinstance(bounds, dict):
+            return False
+        if not all(k in bounds for k in ("width", "height", "offset_x", "offset_y")):
+            return False
+        try:
+            w = float(bounds["width"])
+            h = float(bounds["height"])
+            ox = float(bounds["offset_x"])
+            oy = float(bounds["offset_y"])
+        except (TypeError, ValueError):
+            return False
+        if not (
+            math.isfinite(w)
+            and math.isfinite(h)
+            and math.isfinite(ox)
+            and math.isfinite(oy)
+            and w > 0.0
+            and h > 0.0
+        ):
+            return False
+        self.geometry = BoardGeometry(
+            width=w,
+            height=h,
+            offset_x=ox,
+            offset_y=oy,
+            ref_aspect=self.geometry.ref_aspect,
+        )
+        return True
+
     async def execute_action(
         self, action: LegalAction, state: BattlegroundsState
     ) -> ExecutionResult:
@@ -1046,15 +1159,7 @@ class VMHttpExecutor(BaseExecutor):
             return None
         jpeg_bytes = base64.b64decode(b64)
         bounds = data.get("window_bounds")
-        if isinstance(bounds, dict) and all(
-            k in bounds for k in ("width", "height", "offset_x", "offset_y")
-        ):
-            self.geometry = BoardGeometry(
-                width=float(bounds["width"]),
-                height=float(bounds["height"]),
-                offset_x=float(bounds["offset_x"]),
-                offset_y=float(bounds["offset_y"]),
-            )
+        self.update_geometry_from_bounds(bounds)
         return CapturedFrame(
             jpeg_bytes=jpeg_bytes,
             width=int(data.get("width", width)),
@@ -1076,7 +1181,10 @@ class VMHttpExecutor(BaseExecutor):
     async def health(self) -> dict[str, Any]:
         resp = await self._client.get("/health", headers=self._headers())
         resp.raise_for_status()
-        return resp.json()
+        data = resp.json()
+        if isinstance(data, dict):
+            self.update_geometry_from_bounds(data.get("hearthstone_window"))
+        return data
 
     async def launch_hearthstone(self, *, force_restart: bool = False) -> bool:
         """Ask BGExecutor (`POST /launch-hearthstone`) to launch/restart Hearthstone."""
@@ -1536,6 +1644,8 @@ class LocalMacExecutor(BaseExecutor):
                 "accessibility_trusted": accessibility_trusted,
             }
             if detected is not None:
+                if self.auto_detect_window:
+                    self.geometry = detected
                 result["hearthstone_window"] = detected.to_dict()
             return result
         except Exception as exc:

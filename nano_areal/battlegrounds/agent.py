@@ -36,6 +36,7 @@ from nano_areal.battlegrounds.executor import (
     action_to_commands,
     normalize_overlay,
     normalized_to_pixel,
+    project_reference_coords,
 )
 from nano_areal.battlegrounds.playbook import PlaybookStore
 from nano_areal.battlegrounds.power_log import (
@@ -1714,7 +1715,10 @@ class BattlegroundsAgent(AgentBase):
                                 dismiss_delay = (
                                     0.02 if self.action_settle_s < 0.25 else 1.5
                                 )
-                                gx, gy = GAME_OVER_CONTINUE_COORDS
+                                gx, gy = project_reference_coords(
+                                    *GAME_OVER_CONTINUE_COORDS,
+                                    self.executor.geometry,
+                                )
                                 dismiss_action = ParsedUIAction(
                                     kind="click",
                                     x1=gx,

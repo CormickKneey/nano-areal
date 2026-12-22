@@ -8,6 +8,7 @@ import math
 import os
 import secrets
 import uuid
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException
@@ -99,6 +100,68 @@ def resolve_sampling_params(body: dict) -> dict:
         "min_p": min_p,
         "repetition_penalty": repetition_penalty,
     }
+
+
+def parse_bool_header(value: str | None) -> bool:
+    """Return True when an HTTP toggle header is set to a truthy value."""
+    return (value or "").strip().lower() in {"1", "true", "yes"}
+
+
+def iter_lora_modules(model) -> list:
+    """Return all LoRA modules on `model` exposing `lora_a`, `lora_b`, and `scale`."""
+    found: list = []
+    seen: set[int] = set()
+    named_fn = getattr(model, "named_modules", None)
+    if callable(named_fn):
+        for _, mod in named_fn():
+            if (
+                id(mod) not in seen
+                and hasattr(mod, "lora_a")
+                and hasattr(mod, "lora_b")
+                and hasattr(mod, "scale")
+            ):
+                seen.add(id(mod))
+                found.append(mod)
+        if found:
+            return found
+
+    lm = getattr(model, "language_model", None)
+    inner = getattr(lm, "model", lm)
+    layers = getattr(inner, "layers", None) or ()
+    for layer in layers:
+        attn = getattr(layer, "self_attn", None)
+        if attn is None:
+            continue
+        for name in ("q_proj", "v_proj", "k_proj", "o_proj"):
+            mod = getattr(attn, name, None)
+            if (
+                mod is not None
+                and id(mod) not in seen
+                and hasattr(mod, "lora_a")
+                and hasattr(mod, "lora_b")
+                and hasattr(mod, "scale")
+            ):
+                seen.add(id(mod))
+                found.append(mod)
+    return found
+
+
+@contextmanager
+def temporary_lora_scale(model, scale: float):
+    """Temporarily set `scale` on all LoRA modules (e.g. 0.0 for base-model pass).
+
+    Caller must hold `gen_lock` so concurrent requests and adapter reloads never
+    observe the temporary scale. Original scales are always restored in `finally`.
+    """
+    modules = iter_lora_modules(model)
+    saved = [(mod, mod.scale) for mod in modules]
+    try:
+        for mod, _ in saved:
+            mod.scale = float(scale)
+        yield modules
+    finally:
+        for mod, orig_scale in saved:
+            mod.scale = orig_scale
 
 
 def reset_multimodal_rope_state(model) -> None:
@@ -201,7 +264,12 @@ def create_app(model_path: Path, adapter_path: Path, max_context: int = 2048):
         return {"policy_version": version, "adapter_tensors": len(weights)}
 
     @app.post("/v1/chat/completions")
-    async def completion(body: dict):
+    async def completion(
+        body: dict,
+        x_use_base_model: str | None = Header(
+            default=None, alias="X-Use-Base-Model"
+        ),
+    ):
         messages = body.get("messages", [])
         if body.get("stream"):
             raise HTTPException(400, "Streaming is provided by the Messages proxy")
@@ -234,16 +302,23 @@ def create_app(model_path: Path, adapter_path: Path, max_context: int = 2048):
             gen_kwargs["pixel_values"] = to_mx_array(pixel_values, mx)
             gen_kwargs["image_grid_thw"] = to_mx_array(image_grid_thw, mx)
             gen_kwargs["mask"] = mx.ones((1, len(prompt_ids)), dtype=mx.int32)
+        use_base_model = parse_bool_header(x_use_base_model)
         async with gen_lock:
             reset_multimodal_rope_state(model)
-            result = collect_tokens(
-                stream_generate(
-                    model,
-                    processor,
-                    "",
-                    **gen_kwargs,
-                )
+            lora_ctx = (
+                temporary_lora_scale(model, 0.0)
+                if use_base_model
+                else nullcontext()
             )
+            with lora_ctx:
+                result = collect_tokens(
+                    stream_generate(
+                        model,
+                        processor,
+                        "",
+                        **gen_kwargs,
+                    )
+                )
         if result["prompt_tokens"] != len(prompt_ids):
             raise HTTPException(500, "Prepared prompt token count mismatch")
         content = result["text"]
@@ -283,7 +358,8 @@ def create_app(model_path: Path, adapter_path: Path, max_context: int = 2048):
                 "prompt_token_ids": prompt_ids,
                 "completion_token_ids": result["tokens"],
                 "token_logprobs": result["logprobs"],
-                "policy_version": version,
+                "policy_version": 0 if use_base_model else version,
+                "use_base_model": use_base_model,
             },
         }
 
