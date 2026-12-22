@@ -4100,11 +4100,11 @@ def test_bg_intro_tutorial_guardrails_scoped_danger_zone_and_stuck_loop(
     assert is_danger_zone(0.20, 0.85, screen="POPUP") is True
     assert is_danger_zone(0.20, 0.85, screen=None) is True
 
-    assert BG_LOBBY_PLAY_COORDS == (0.805, 0.795)
+    assert BG_LOBBY_PLAY_COORDS == (0.755, 0.795)
     bg_play = parse_ui_action(
         "<think>In Battlegrounds lobby; click Play.</think>\n"
         "<screen>BG_LOBBY</screen>\n"
-        "<ui_action>CLICK 0.805 0.795</ui_action>"
+        "<ui_action>CLICK 0.755 0.795</ui_action>"
     )
     g_play = apply_lobby_safety_guardrail(bg_play, phase="lobby")
     assert g_play.kind == "click"
@@ -4484,12 +4484,13 @@ def test_mlx_grounded_sampling_rope_reset_and_visual_ui_params():
     assert seen_bodies[0]["temperature"] == pytest.approx(0.15)
     assert seen_bodies[0]["top_p"] == pytest.approx(0.9)
     assert seen_bodies[0]["repetition_penalty"] == pytest.approx(1.05)
-    # Inferred BG_LOBBY snaps cleanly to dead-center 开始 (0.805, 0.795)
+    # Inferred BG_LOBBY preserves safe visually-grounded VLM coords directly
     assert res["ok"] is True
     assert res["screen"] == "BG_LOBBY"
-    assert (res["parsed"].x1, res["parsed"].y1) == BG_LOBBY_PLAY_COORDS
+    assert (res["parsed"].x1, res["parsed"].y1) == (0.782, 0.743)
 
-    # Mis-tagged BG_INTRO mentioning 开始 also redirects to BG_LOBBY (0.805, 0.795)
+    # Mis-tagged BG_INTRO mentioning 开始 re-tags BG_LOBBY and keeps safe VLM coords;
+    # out-of-region clicks fall back to aspect-projected BG_LOBBY_PLAY_COORDS
     mistagged = parse_ui_action(
         '<think>Shows a "开始" button.</think>\n'
         "<screen>BG_INTRO</screen>\n"
@@ -4497,7 +4498,16 @@ def test_mlx_grounded_sampling_rope_reset_and_visual_ui_params():
     )
     fixed = apply_lobby_safety_guardrail(mistagged, phase="lobby")
     assert fixed.screen == "BG_LOBBY"
-    assert (fixed.x1, fixed.y1) == BG_LOBBY_PLAY_COORDS
+    assert (fixed.x1, fixed.y1) == (0.78, 0.72)
+
+    mistagged_bad_pos = parse_ui_action(
+        '<think>Shows a "开始" button.</think>\n'
+        "<screen>BG_INTRO</screen>\n"
+        "<ui_action>CLICK 0.20 0.20</ui_action>"
+    )
+    fixed_fallback = apply_lobby_safety_guardrail(mistagged_bad_pos, phase="lobby")
+    assert fixed_fallback.screen == "BG_LOBBY"
+    assert (fixed_fallback.x1, fixed_fallback.y1) == BG_LOBBY_PLAY_COORDS
 
 
 def test_auto_focus_hearthstone_and_hero_select_game_over_transitions(
@@ -8093,8 +8103,8 @@ def test_calibrated_coordinates_upgrade_timewarped_and_pickup_drop():
     from nano_areal.battlegrounds.power_log import TimewarpedOffer
 
     # Verify normalized button coordinates against real 1920x1200 (t11_s0087.jpg)
-    # and 1280x720 scaling
-    for w, h in ((1280.0, 720.0), (1920.0, 1200.0)):
+    # 16:10 calibration AND aspect-projected 1280x720 (16:9) scaling
+    for w, h in ((1920.0, 1200.0), (1440.0, 900.0)):
         geom = BoardGeometry(w, h)
         up = geom.upgrade_button()
         ref = geom.refresh_button()
@@ -8129,6 +8139,14 @@ def test_calibrated_coordinates_upgrade_timewarped_and_pickup_drop():
         spacings = [(tw_pts[i + 1].x - tw_pts[i].x) / w for i in range(4)]
         for sp in spacings:
             assert abs(sp - 0.082) < 0.003
+
+    # On 16:9 (1280x720 / 1920x1080), horizontal offsets contract by 1.6 / (16/9) = 0.9
+    geom_16_9 = BoardGeometry(1280.0, 720.0)
+    assert abs(geom_16_9.upgrade_button().x / 1280.0 - 0.410) < 0.003
+    assert abs(geom_16_9.refresh_button().x / 1280.0 - 0.587) < 0.003
+    assert abs(geom_16_9.freeze_button().x / 1280.0 - 0.642) < 0.003
+    assert abs(geom_16_9.hero_power_button().x / 1280.0 - 0.582) < 0.003
+    assert abs(geom_16_9.end_turn_button().x / 1280.0 - 0.808) < 0.003
 
     # Verify BUY_TIMEWARPED uses click-pickup -> Hero (0.50, 0.77) on pickup-drop
     tw_state = BattlegroundsState(
@@ -10140,3 +10158,475 @@ def test_supabase_realtime_ws_idle_gating_broadcast_and_health_secret_safety():
         vm_server.shutdown()
         vm_server.server_close()
         vm_thread.join(timeout=3.0)
+
+
+def test_aspect_ratio_projection_1920x933_1080p_1440x900_and_gameplay():
+    from nano_areal.battlegrounds.duplex import (
+        BATTLEGROUNDS_MENU_COORDS,
+        BG_LOBBY_PLAY_COORDS,
+        SAFE_BACK_COORDS,
+    )
+    from nano_areal.battlegrounds.executor import (
+        UI_REFERENCE_ASPECT,
+        VMHttpExecutor,
+        normalized_to_pixel,
+        project_reference_coords,
+    )
+    from nano_areal.battlegrounds.power_log import TimewarpedOffer
+
+    # Measured glowing blue 开始 Play button bbox from live_stuck_check.jpg (1920x933)
+    live_play_bbox_x = (0.6800, 0.7612)
+    live_play_bbox_y = (0.7111, 0.8800)
+    live_play_center = (0.7206, 0.7956)
+
+    geom_live = BoardGeometry(1920.0, 933.0)
+    geom_1080 = BoardGeometry(1920.0, 1080.0)
+    geom_1440 = BoardGeometry(1440.0, 900.0)
+    geom_1428 = BoardGeometry(1428.0, 963.0)
+
+    # 1. Projected BG_LOBBY_PLAY_COORDS hits dead-center of live_stuck_check.jpg
+    #    开始 button on 1920x933 AND matches exact geometry on 1080p, 1440x900, 1428x963
+    p_live = project_reference_coords(*BG_LOBBY_PLAY_COORDS, geom_live)
+    assert live_play_bbox_x[0] <= p_live[0] <= live_play_bbox_x[1]
+    assert live_play_bbox_y[0] <= p_live[1] <= live_play_bbox_y[1]
+    assert abs(p_live[0] - live_play_center[0]) < 0.002
+    assert abs(p_live[1] - live_play_center[1]) < 0.002
+    px_live = normalized_to_pixel(p_live[0], p_live[1], geom_live)
+    assert 1305.0 <= px_live.x <= 1461.0
+    assert 663.0 <= px_live.y <= 821.0
+
+    # 1920x1080 (exact 16:9 reference) -> identity
+    p_1080 = project_reference_coords(*BG_LOBBY_PLAY_COORDS, geom_1080)
+    assert p_1080 == BG_LOBBY_PLAY_COORDS
+
+    # 1440x900 (16:10, narrower than 16:9) -> expands outward symmetrically
+    p_1440 = project_reference_coords(*BG_LOBBY_PLAY_COORDS, geom_1440)
+    expected_1440_x = round(
+        0.5 + (BG_LOBBY_PLAY_COORDS[0] - 0.5) * (UI_REFERENCE_ASPECT / 1.6), 4
+    )
+    assert p_1440 == (expected_1440_x, BG_LOBBY_PLAY_COORDS[1])
+    assert p_1440[0] > p_1080[0] > p_live[0]
+
+    # 1428x963 (legacy windowed Mac) -> recovers ~0.8057
+    p_1428 = project_reference_coords(*BG_LOBBY_PLAY_COORDS, geom_1428)
+    assert abs(p_1428[0] - 0.8057) < 0.002
+
+    # Horizontally centered coordinates (x=0.50) stay invariant across all aspect ratios
+    for g in (geom_live, geom_1080, geom_1440, geom_1428):
+        assert project_reference_coords(*BATTLEGROUNDS_MENU_COORDS, g) == (0.5, 0.375)
+
+    # Extreme aspect clamping stays safely within [0.01, 0.99]
+    clamped_narrow = project_reference_coords(
+        *SAFE_BACK_COORDS, BoardGeometry(500.0, 1000.0)
+    )
+    assert 0.01 <= clamped_narrow[0] <= 0.99
+    assert clamped_narrow[0] == 0.99
+
+    # 2. Gameplay buttons & Timewarped cards project on 1920x933 vs 16:9 vs 16:10
+    for name, fn_name, ref_16_10_x, ref_y in (
+        ("UPGRADE", "upgrade_button", 512.0 / 1280.0, 131.0 / 720.0),
+        ("REFRESH", "refresh_button", 764.0 / 1280.0, 131.0 / 720.0),
+        ("FREEZE", "freeze_button", 842.0 / 1280.0, 118.0 / 720.0),
+        ("HERO_POWER", "hero_power_button", 756.0 / 1280.0, 578.0 / 720.0),
+        ("END_TURN", "end_turn_button", 1078.0 / 1280.0, 329.0 / 720.0),
+    ):
+        pt_live = getattr(geom_live, fn_name)()
+        pt_1080 = getattr(geom_1080, fn_name)()
+        pt_1440 = getattr(geom_1440, fn_name)()
+        exp_live_x = 0.5 + (ref_16_10_x - 0.5) * (1.6 / (1920.0 / 933.0))
+        exp_1080_x = 0.5 + (ref_16_10_x - 0.5) * (1.6 / (16.0 / 9.0))
+        assert abs(pt_live.x / 1920.0 - exp_live_x) < 1e-3, name
+        assert abs(pt_1080.x / 1920.0 - exp_1080_x) < 1e-3, name
+        assert abs(pt_1440.x / 1440.0 - ref_16_10_x) < 1e-3, name
+        assert abs(pt_live.y / 933.0 - ref_y) < 1e-3, name
+
+    # END_TURN on 1920x933 (~0.766) stays well inside the 4:3 board edge (~0.824)
+    assert geom_live.end_turn_button().x / 1920.0 < 0.78
+
+    # BUY_TIMEWARPED cards remain symmetric and properly spaced on 1920x933
+    tw_state = BattlegroundsState(
+        turn=9,
+        phase="recruiting",
+        is_timewarped_shop=True,
+        chronum_left=2,
+        chronum_max=2,
+        timewarped_cards=[
+            TimewarpedOffer(6000 + i, f"BG34_T_{i}", f"TW {i}", i, "MINION", 1, 5, 5)
+            for i in range(5)
+        ],
+    )
+    tw_actions = generate_legal_actions(tw_state)
+    c0 = action_to_commands(tw_actions[0], tw_state, geom_live)[0]
+    c2 = action_to_commands(tw_actions[2], tw_state, geom_live)[0]
+    c4 = action_to_commands(tw_actions[4], tw_state, geom_live)[0]
+    assert abs(c2.x1 / 1920.0 - 0.5) < 1e-3
+    assert abs((c0.x1 + c4.x1) / (2.0 * 1920.0) - 0.5) < 1e-3
+    # Card spacing contracts by 1.6 / (1920/933) = 0.7775 -> ~0.0638
+    assert abs((c4.x1 - c0.x1) / (4.0 * 1920.0) - 0.0638) < 0.002
+
+    # 3. VMHttpExecutor dynamically updates geometry from /health on window resize
+    bounds_seq = [
+        {"width": 1920.0, "height": 933.0, "offset_x": 0.0, "offset_y": 0.0},
+        {"width": 1440.0, "height": 900.0, "offset_x": 40.0, "offset_y": 28.0},
+    ]
+    call_idx = {"n": 0}
+
+    def _health_transport(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            b = bounds_seq[min(call_idx["n"], len(bounds_seq) - 1)]
+            call_idx["n"] += 1
+            return httpx.Response(200, json={"ok": True, "hearthstone_window": b})
+        return httpx.Response(200, json={"ok": True})
+
+    async def _check_dynamic_health() -> None:
+        ex = VMHttpExecutor("http://192.168.64.2:8765")
+        await ex.aclose()
+        ex._client = httpx.AsyncClient(
+            base_url="http://192.168.64.2:8765",
+            transport=httpx.MockTransport(_health_transport),
+        )
+        try:
+            await ex.health()
+            assert (ex.geometry.width, ex.geometry.height) == (1920.0, 933.0)
+            end_wide = ex.geometry.end_turn_button()
+            await ex.health()
+            assert (
+                ex.geometry.width,
+                ex.geometry.height,
+                ex.geometry.offset_x,
+                ex.geometry.offset_y,
+            ) == (1440.0, 900.0, 40.0, 28.0)
+            end_16_10 = ex.geometry.end_turn_button()
+            assert abs(end_wide.x / 1920.0 - 0.7661) < 0.002
+            assert abs((end_16_10.x - 40.0) / 1440.0 - 0.8422) < 0.002
+        finally:
+            await ex.aclose()
+
+    asyncio.run(_check_dynamic_health())
+
+
+def test_vlm_grounding_no_double_projection_and_dynamic_fallback():
+    from nano_areal.battlegrounds.duplex import (
+        BG_LOBBY_PLAY_COORDS,
+        DuplexStreamController,
+        apply_lobby_safety_guardrail,
+        parse_ui_action,
+    )
+    from nano_areal.battlegrounds.executor import project_reference_coords
+
+    geom_live = BoardGeometry(1920.0, 933.0, 10.0, 20.0)
+    geom_ultrawide = BoardGeometry(2560.0, 1080.0, 0.0, 0.0)
+
+    # 1. VLM raw coords on BG_LOBBY / MAIN_MENU (centered band) / HERO_SELECT / POPUP
+    #    must NEVER be overwritten or double-projected
+    raw_cases = [
+        (
+            geom_live,
+            "<think>Blue 开始 button visible at (0.721, 0.796).</think>\n"
+            "<screen>BG_LOBBY</screen>\n"
+            "<ui_action>CLICK 0.721 0.796</ui_action>",
+            (0.721, 0.796),
+            False,
+        ),
+        (
+            geom_ultrawide,
+            "<think>Blue 开始 button visible on ultrawide.</think>\n"
+            "<screen>BG_LOBBY</screen>\n"
+            "<ui_action>CLICK 0.691 0.795</ui_action>",
+            (0.691, 0.795),
+            False,
+        ),
+        (
+            geom_live,
+            "<think>Battlegrounds mode button on main menu.</think>\n"
+            "<screen>MAIN_MENU</screen>\n"
+            "<ui_action>CLICK 0.502 0.382</ui_action>",
+            (0.502, 0.382),
+            False,
+        ),
+        (
+            geom_live,
+            "<think>Selecting hero 2 on ultrawide.</think>\n"
+            "<screen>HERO_SELECT</screen>\n"
+            "<ui_action>CLICK 0.44 0.50</ui_action>",
+            (0.44, 0.50),
+            False,
+        ),
+        (
+            geom_live,
+            "<think>Safe popup dismiss click.</think>\n"
+            "<screen>POPUP</screen>\n"
+            "<ui_action>CLICK 0.52 0.15</ui_action>",
+            (0.52, 0.15),
+            False,
+        ),
+        (
+            geom_live,
+            "<think>Battlegrounds lobby with 开始 button.</think>\n"
+            "<ui_action>CLICK 0.720 0.795</ui_action>",
+            (0.720, 0.795),
+            True,
+        ),
+    ]
+
+    async def _check_no_double_proj() -> None:
+        for geom, resp_text, (ex_x, ex_y), expect_guard in raw_cases:
+            ex = DryRunExecutor(geometry=geom)
+            ctrl = DuplexStreamController(ex)
+            guarded = apply_lobby_safety_guardrail(
+                parse_ui_action(resp_text), phase="lobby", geometry=geom
+            )
+            assert guarded.kind == "click"
+            assert guarded.x1 == pytest.approx(ex_x)
+            assert guarded.y1 == pytest.approx(ex_y)
+            assert guarded.guardrail_applied is expect_guard
+            await ctrl.execute_ui_action(guarded)
+            cmd = ex.history[-1]
+            # Exact single mapping to live pixels — ZERO double-projection!
+            assert cmd.x1 == pytest.approx(round(geom.offset_x + ex_x * geom.width, 2))
+            assert cmd.y1 == pytest.approx(round(geom.offset_y + ex_y * geom.height, 2))
+
+    asyncio.run(_check_no_double_proj())
+
+    # 2. Fallback paths (e.g. mistagged BG_INTRO clicking off-target, or GAME_OVER)
+    #    project reference coords ONCE to live geometry
+    off_target_intro = parse_ui_action(
+        '<think>Shows 开始 Play button.</think>\n'
+        "<screen>BG_INTRO</screen>\n"
+        "<ui_action>CLICK 0.15 0.25</ui_action>"
+    )
+    projected_fb = apply_lobby_safety_guardrail(
+        off_target_intro, phase="lobby", geometry=geom_live
+    )
+    expected_fb = project_reference_coords(*BG_LOBBY_PLAY_COORDS, geom_live)
+    assert projected_fb.screen == "BG_LOBBY"
+    assert (projected_fb.x1, projected_fb.y1) == expected_fb
+    assert 0.6800 <= projected_fb.x1 <= 0.7612
+
+
+def test_base_model_lora_bypass_and_bg_lobby_gameover_guard():
+    import io
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx_vlm.trainer.peft.lora_layers import LoRALinear
+    from openai import AsyncOpenAI
+    from openai.types.chat import ChatCompletion
+    from PIL import Image, ImageDraw
+
+    from nano_areal.battlegrounds.duplex import (
+        DuplexStreamController,
+        FrameDiffGate,
+        apply_lobby_safety_guardrail,
+        detect_bg_lobby_play_button,
+        parse_ui_action,
+    )
+    from nano_areal.engine.mlx_server import (
+        parse_bool_header,
+        temporary_lora_scale,
+    )
+    from nano_areal.engine.proxy import OpenAIProxyServer, ProxySession
+
+    # 1. temporary_lora_scale(model, 0.0) cleanly disables LoRA without reloading
+    #    weights and restores scale even on exception
+    assert parse_bool_header("1") is True
+    assert parse_bool_header("true") is True
+    assert parse_bool_header("0") is False
+    assert parse_bool_header(None) is False
+
+    base_linear = nn.Linear(8, 8, bias=False)
+    lora_layer = LoRALinear.from_base(base_linear, r=4, scale=2.0, dropout=0.0)
+    lora_layer.lora_a = mx.ones((8, 4), dtype=mx.float32) * 0.5
+    lora_layer.lora_b = mx.ones((4, 8), dtype=mx.float32) * 0.5
+
+    class _MiniModel(nn.Module):
+        def __init__(self, proj: LoRALinear):
+            super().__init__()
+            self.proj = proj
+
+        def __call__(self, x):
+            return self.proj(x)
+
+    mini = _MiniModel(lora_layer)
+    x = mx.ones((1, 8), dtype=mx.float32)
+    out_with_lora = mini(x)
+    out_base_ref = base_linear(x)
+    mx.eval(out_with_lora, out_base_ref)
+    assert float(mx.abs(out_with_lora - out_base_ref).max().item()) > 1.0
+
+    with temporary_lora_scale(mini, 0.0) as toggled:
+        assert len(toggled) == 1
+        assert lora_layer.scale == 0.0
+        out_bypassed = mini(x)
+        mx.eval(out_bypassed)
+        assert float(mx.abs(out_bypassed - out_base_ref).max().item()) < 1e-6
+    assert lora_layer.scale == 2.0
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with temporary_lora_scale(mini, 0.0):
+            assert lora_layer.scale == 0.0
+            raise RuntimeError("boom")
+    assert lora_layer.scale == 2.0
+
+    # 2. Synthetic BG_LOBBY frame at 1920x933 triggers detect_bg_lobby_play_button
+    #    while desaturated GAME_OVER & solid blue screens return None
+    def _make_bg_lobby_jpeg_1920x933() -> bytes:
+        w, h = 640, 360
+        img = Image.new("RGB", (w, h), (42, 30, 22))
+        draw = ImageDraw.Draw(img)
+        # Wooden BG panel + glowing round cyan-blue 开始 button at (0.720, 0.795)
+        draw.rectangle([int(w * 0.18), 0, int(w * 0.82), h], fill=(95, 72, 48))
+        cx, cy = int(w * 0.7206), int(h * 0.7956)
+        rx, ry = int(w * 0.041), int(h * 0.085)
+        draw.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=(40, 195, 255))
+        draw.ellipse(
+            [cx - rx // 2, cy - ry // 2, cx + rx // 2, cy + ry // 2],
+            fill=(220, 235, 245),
+        )
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    def _make_desaturated_gameover_jpeg() -> bytes:
+        img = Image.new("RGB", (640, 360), (92, 88, 85))
+        draw = ImageDraw.Draw(img)
+        draw.ellipse([240, 100, 400, 260], fill=(130, 124, 118))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    geom_live = BoardGeometry(1920.0, 933.0)
+    lobby_jpg = _make_bg_lobby_jpeg_1920x933()
+    gameover_jpg = _make_desaturated_gameover_jpeg()
+    solid_blue_jpg = _solid_jpeg((20, 180, 255))
+
+    detected = detect_bg_lobby_play_button(lobby_jpg, geom_live)
+    assert detected is not None
+    assert 0.6800 <= detected[0] <= 0.7612
+    assert 0.7111 <= detected[1] <= 0.8800
+    assert detect_bg_lobby_play_button(gameover_jpg, geom_live) is None
+    assert detect_bg_lobby_play_button(solid_blue_jpg, geom_live) is None
+
+    # 3. End-to-end proxy forwards X-Use-Base-Model: 1 on visual UI grounding (and NOT
+    #    on RL gameplay calls) + visual guard rescues BG_LOBBY -> GAME_OVER misclass
+    seen_upstream_headers: list[dict[str, str] | None] = []
+
+    async def _run_proxy_and_guard() -> None:
+        server = OpenAIProxyServer("http://localhost/v1", None)
+        call_n = {"n": 0}
+
+        async def _fake_upstream(**kw: Any) -> ChatCompletion:
+            call_n["n"] += 1
+            seen_upstream_headers.append(kw.get("extra_headers"))
+            if call_n["n"] == 1:
+                # Simulate misclassified GAME_OVER on real BG_LOBBY frame
+                content = (
+                    "<think>Looks like end of match.</think>\n"
+                    "<screen>GAME_OVER</screen>\n"
+                    "<ui_action>CLICK 0.20 0.50</ui_action>"
+                )
+            else:
+                content = (
+                    "<think>Click Play.</think>\n"
+                    "<screen>BG_LOBBY</screen>\n"
+                    "<ui_action>CLICK 0.721 0.795</ui_action>"
+                )
+            return ChatCompletion.model_validate(
+                {
+                    "id": f"ui-{call_n['n']}",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "test",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": content},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+            )
+
+        server._vllm = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=AsyncMock(side_effect=_fake_upstream)
+                )
+            )
+        )
+        session = ProxySession("base-ui-sess", "base-ui-key")
+        server._sessions[session.session_id] = session
+        server._key_to_session[session.api_key] = session.session_id
+
+        asgi_http = httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=server.app),
+        )
+        client = AsyncOpenAI(
+            base_url="http://localhost/v1",
+            api_key=session.api_key,
+            http_client=asgi_http,
+            max_retries=0,
+        )
+        try:
+            ex = DryRunExecutor(
+                geometry=geom_live,
+                frame_provider=lambda _w, _h, _q, _s: lobby_jpg,
+            )
+            ctrl = DuplexStreamController(
+                ex,
+                diff_gate=FrameDiffGate(max_idle_interval_s=0.0),
+                stuck_click_threshold=3,
+            )
+            res = await ctrl.step_visual_ui_grounding(
+                client, "default", phase="lobby", force=True
+            )
+            assert res["ok"] is True
+            # VisualGuard rescued GAME_OVER -> BG_LOBBY right on the blue 开始 button!
+            assert res["screen"] == "BG_LOBBY"
+            assert 0.6800 <= res["parsed"].x1 <= 0.7612
+            assert 0.7111 <= res["parsed"].y1 <= 0.8800
+            assert seen_upstream_headers[0] == {"X-Use-Base-Model": "1"}
+
+            # Explicit use_base_model=False omits X-Use-Base-Model header
+            res2 = await ctrl.step_visual_ui_grounding(
+                client,
+                "default",
+                phase="lobby",
+                force=True,
+                use_base_model=False,
+            )
+            assert res2["ok"] is True
+            assert seen_upstream_headers[1] is None
+            assert (res2["parsed"].x1, res2["parsed"].y1) == (0.721, 0.795)
+        finally:
+            await client.close()
+
+    asyncio.run(_run_proxy_and_guard())
+
+    # 4. Stuck recovery on 1920x933 projects BG_LOBBY_PLAY_COORDS inside live 开始 bbox
+    ctrl_stuck = DuplexStreamController(
+        DryRunExecutor(geometry=geom_live), stuck_click_threshold=3
+    )
+    raw_go = apply_lobby_safety_guardrail(
+        parse_ui_action(
+            "<think>End screen.</think>\n"
+            "<screen>GAME_OVER</screen>\n"
+            "<ui_action>CLICK 0.20 0.50</ui_action>"
+        ),
+        phase="lobby",
+        geometry=geom_live,
+    )
+    first_recovery = None
+    for _ in range(3):
+        out_act, trig = ctrl_stuck._apply_stuck_click_safeguard(raw_go, frame_diff=0.0)
+        if trig:
+            first_recovery = out_act
+    assert first_recovery is not None
+    assert first_recovery.screen == "BG_LOBBY"
+    assert 0.6800 <= first_recovery.x1 <= 0.7612
+    assert 0.7111 <= first_recovery.y1 <= 0.8800
+    assert abs(first_recovery.x1 - 0.7203) < 0.001
+
