@@ -1,0 +1,15 @@
+[package]
+name = "archon-mlx"
+description = "MLX (Metal) backend for archon, over our own mlx-c bindings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+archon-core.workspace = true
+archon-mlx-sys.workspace = true
+
+[dev-dependencies]
+archon-conformance.workspace = true
+archon-reference.workspace = true

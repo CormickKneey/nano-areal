@@ -37,6 +37,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={}", mlx_c.join("mlx").display());
+    println!("cargo:rerun-if-changed={}", manifest.join("ext").display());
     println!("cargo:rerun-if-changed={}", mlx.join("mlx/version.h").display());
     println!("cargo:rerun-if-env-changed=ARCHON_MLX_METAL_JIT");
 
@@ -45,7 +46,7 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let mlx_c_src = out_dir.join("mlx-c-src");
-    prepare_mlx_c(&mlx_c, &mlx_c_src);
+    prepare_mlx_c(&mlx_c, &manifest.join("ext"), &mlx_c_src);
 
     let metal_jit = env::var("ARCHON_MLX_METAL_JIT").is_ok_and(|v| v == "1");
     let dst = cmake::Config::new(&mlx_c_src)
@@ -83,9 +84,11 @@ fn main() {
 
     let bindings = bindgen::Builder::default()
         .header(mlx_c_src.join("mlx/c/mlx.h").to_str().unwrap())
+        .header(mlx_c_src.join("mlx/c/archon_ext.h").to_str().unwrap())
         .clang_arg(format!("-I{}", mlx_c_src.display()))
         .clang_arg(format!("-mmacosx-version-min={DEPLOYMENT_TARGET}"))
         .allowlist_function("mlx_.*")
+        .allowlist_function("archon_mlx_.*")
         .allowlist_type("mlx_.*")
         .allowlist_var("MLX_.*")
         // Half-precision scalar helpers rely on compiler-specific types.
@@ -102,10 +105,17 @@ fn main() {
     bindings.write_to_file(out_dir.join("bindings.rs")).expect("write bindings");
 }
 
-/// Source patches that adapt the pinned mlx-c to the pinned (newer) MLX.
+/// Source patches that adapt the pinned mlx-c to the pinned (newer) MLX and
+/// add our extensions to the build.
 /// Each is `(file, before, after)`; a patch whose `before` no longer occurs
 /// is reported so stale patches get removed when the pins move.
 const MLX_C_PATCHES: &[(&str, &str, &str)] = &[
+    (
+        // Compile our extensions (copied in by `prepare_mlx_c`) into libmlxc.
+        "CMakeLists.txt",
+        "    ${CMAKE_CURRENT_LIST_DIR}/mlx/c/array.cpp\n",
+        "    ${CMAKE_CURRENT_LIST_DIR}/mlx/c/archon_ext.cpp\n    ${CMAKE_CURRENT_LIST_DIR}/mlx/c/array.cpp\n",
+    ),
     (
         // MLX 0.33 added `state_at` / `intermediate_states` before the stream arg.
         "mlx/c/fast.cpp",
@@ -151,8 +161,13 @@ const MLX_C_PATCHES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-fn prepare_mlx_c(src: &Path, dst: &Path) {
+/// Copy mlx-c into `dst`, apply [`MLX_C_PATCHES`] and add our extensions
+/// (`ext/archon_ext.{h,cpp}`) to the mlxc library.
+fn prepare_mlx_c(src: &Path, ext: &Path, dst: &Path) {
     copy_tree(src, dst);
+    for f in ["archon_ext.h", "archon_ext.cpp"] {
+        std::fs::copy(ext.join(f), dst.join("mlx/c").join(f)).unwrap();
+    }
     for (file, before, after) in MLX_C_PATCHES {
         let path = dst.join(file);
         let text = std::fs::read_to_string(&path).unwrap();

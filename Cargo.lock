@@ -36,6 +36,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "archon-mlx"
+version = "0.3.0-dev"
+dependencies = [
+ "archon-conformance",
+ "archon-core",
+ "archon-mlx-sys",
+ "archon-reference",
+]
+
+[[package]]
 name = "archon-mlx-sys"
 version = "0.3.0-dev"
 dependencies = [

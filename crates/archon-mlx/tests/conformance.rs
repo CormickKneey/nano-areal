@@ -1,0 +1,47 @@
+//! The MLX backend against `archon-reference` (operator suite) and against the
+//! HF golden fixtures (model suite).
+
+use archon_conformance::backend::{self, Case, Input, Mask, Op, tol_for};
+use archon_conformance::{Rng, fixture_dir, model};
+use archon_core::DType;
+use archon_mlx::Mlx;
+
+#[test]
+fn mlx_backend_suite() {
+    let report = backend::check_all::<Mlx>();
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
+/// Both `Segments` strategies: one attention call per segment, and the
+/// materialized block-diagonal mask used for many short segments.
+#[test]
+fn mlx_sdpa_segment_strategies() {
+    let mut rng = Rng::new(7);
+    let mut cases = Vec::new();
+    for (n_seg, seg_len) in [(3, 5), (40, 2)] {
+        let l = n_seg * seg_len;
+        let cu: Vec<usize> = (0..=n_seg).map(|i| i * seg_len).collect();
+        for dt in [DType::F32, DType::BF16] {
+            let q = Input::random(&mut rng, &[1, 4, l, 16], dt, -1.0, 1.0);
+            let k = Input::random(&mut rng, &[1, 2, l, 16], dt, -1.0, 1.0);
+            let v = Input::random(&mut rng, &[1, 2, l, 16], dt, -1.0, 1.0);
+            cases.push(Case {
+                name: format!("sdpa segments {n_seg}x{seg_len} {dt}"),
+                op: Op::Sdpa { scale: 0.25, mask: Mask::Segments(cu.clone()) },
+                inputs: vec![q, k, v],
+                tol: tol_for(dt),
+            });
+        }
+    }
+    let report = backend::check_cases::<Mlx>("mlx segments", &cases);
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
+#[test]
+fn mlx_matches_hf_tiny_qwen3_vl() {
+    let report = model::check_fixture::<Mlx>(fixture_dir("tiny-qwen3-vl")).expect("fixture run");
+    println!("{}", report.details());
+    report.assert_ok();
+}
