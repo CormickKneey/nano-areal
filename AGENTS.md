@@ -8,17 +8,19 @@ Plan: `docs/v0.3-plan.md`. Contracts and tolerances: `docs/CONTRACTS.md`.
 ## Layout
 
 ```
-crates/archon-core         Backend / Model / KvCache / WeightSource contracts, Tensor<B>
+crates/archon-core         Backend / Model / KvCache / WeightSource / WeightNaming contracts, QuantSpec, Tensor<B>
 crates/archon-reference    CPU oracle backend (f64 accumulation) = executable spec
 crates/archon-mlx-sys      builds vendored MLX + mlx-c (cmake) + bindgen; ext/ = our mlx-c extension
 crates/archon-mlx          MLX backend over our own FFI (`Mlx: Backend`), device/memory/TF32
-crates/archon-nn           generic layers (Linear, RmsNorm, LayerNorm, Embedding, DenseKvCache, Weights)
+crates/archon-nn           generic layers (Linear, RmsNorm, LayerNorm, Embedding — dense or quantized; DenseKvCache, Weights)
 crates/archon-models       model families (qwen3_vl) + registry by HF model_type
 crates/archon-conformance  backend op suite, HF-fixture model suite, tests/flaws
 crates/archon-bench        serving load generator, image corpus, memory sampler
 crates/archon-cli          `archon` binary: probe | parity | bench
 fixtures/                  HF golden fixtures (tiny random configs) + MANIFEST.json sha256
-tools/fixtures/            gen_fixtures.py (uv script, transformers/torch) — only Python in the repo
+fixtures/hf/               real-checkpoint fixtures (gitignored; reference a local HF snapshot)
+tools/fixtures/            gen_fixtures.py (uv script, transformers/torch; tiny or --checkpoint),
+                           gen_mlx_fixtures.py (mlx-vlm oracle, quantized checkpoints) — only Python in the repo
 third_party/{mlx,mlx-c}    git submodules (pinned)
 ```
 
@@ -30,10 +32,15 @@ cargo build --workspace                         # first build compiles MLX (~min
 cargo test --workspace                          # all suites (GPU tests need Metal)
 cargo clippy --workspace --all-targets          # must be warning-free
 cargo fmt --all                                 # rustfmt.toml: max_width 120
-cargo run --release -p archon-cli -- probe --gemm
+cargo run --release -p archon-cli -- probe --gemm --bandwidth  # GEMM TFLOP/s + decode roofline GB/s
 cargo run --release -p archon-cli -- parity --backend mlx      # ops + fixtures
 cargo run --release -p archon-cli -- bench table bench/results/m0/*.json   # baseline report
 uv run tools/fixtures/gen_fixtures.py --out fixtures            # regenerate fixtures
+# real-checkpoint fixtures (see docs/CONTRACTS.md §2), then check one:
+uv run tools/fixtures/gen_fixtures.py --checkpoint <hf snapshot> --layers 4 --out fixtures/hf/qwen3-vl-4b-l4
+~/.cache/nano-areal-bench/venv-mlxvlm/bin/python tools/fixtures/gen_mlx_fixtures.py \
+    --checkpoint <mlx-community snapshot> --layers 4 --out fixtures/hf/qwen3-vl-4b-4bit-l4
+cargo run --release -p archon-cli -- parity --suite model --fixture fixtures/hf/qwen3-vl-4b-4bit-l4
 ```
 
 - Cargo may print `failed to auto-clean cache data ... Permission denied`;
@@ -53,7 +60,8 @@ uv run tools/fixtures/gen_fixtures.py --out fixtures            # regenerate fix
   `archon_conformance::model::check_fixture::<B>(fixture_dir(..))` → register
   one `BackendKind` variant + one `dispatch` arm in `crates/archon-cli/src/backends.rs`.
 - **Adding a model family**: `archon-models/<family>/` with config (serde),
-  weight-name mapping, host-side positions, `Model<B>` impl → one arm in
+  layers addressed by canonical HF names (+ a `WeightNaming` dialect per
+  converter, e.g. mlx-community), host-side positions, `Model<B>` impl → one arm in
   `archon_models::load_source` + `FAMILIES` → generate tiny fixtures with
   `gen_fixtures.py` → the same conformance suites.
 - **Model code is written once**, generic over `B: Backend`; no backend-specific

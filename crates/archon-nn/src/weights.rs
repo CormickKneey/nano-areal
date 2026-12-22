@@ -1,12 +1,14 @@
 use std::fmt::Display;
 use std::marker::PhantomData;
 
-use archon_core::{Backend, DType, Error, Result, Tensor, WeightSource};
+use archon_core::{Backend, Canonical, DType, Error, Result, Tensor, WeightNaming, WeightSource};
 
 /// Prefix-scoped view over a [`WeightSource`] (a "VarBuilder").
-/// Floating tensors are cast to the compute dtype on load.
+/// Paths are canonical (HF) names, resolved through a [`WeightNaming`]
+/// dialect; floating tensors are cast to the compute dtype on load.
 pub struct Weights<'a, B: Backend> {
     src: &'a dyn WeightSource,
+    naming: &'a dyn WeightNaming,
     prefix: String,
     dtype: DType,
     _b: PhantomData<B>,
@@ -14,13 +16,18 @@ pub struct Weights<'a, B: Backend> {
 
 impl<B: Backend> Clone for Weights<'_, B> {
     fn clone(&self) -> Self {
-        Self { src: self.src, prefix: self.prefix.clone(), dtype: self.dtype, _b: PhantomData }
+        Self { src: self.src, naming: self.naming, prefix: self.prefix.clone(), dtype: self.dtype, _b: PhantomData }
     }
 }
 
 impl<'a, B: Backend> Weights<'a, B> {
     pub fn new(src: &'a dyn WeightSource, dtype: DType) -> Self {
-        Self { src, prefix: String::new(), dtype, _b: PhantomData }
+        Self { src, naming: &Canonical, prefix: String::new(), dtype, _b: PhantomData }
+    }
+
+    /// Resolve canonical paths through checkpoint dialect `naming`.
+    pub fn with_naming(self, naming: &'a dyn WeightNaming) -> Self {
+        Self { naming, ..self }
     }
 
     pub fn dtype(&self) -> DType {
@@ -37,7 +44,7 @@ impl<'a, B: Backend> Weights<'a, B> {
     }
 
     pub fn contains(&self, name: impl Display) -> bool {
-        self.src.contains(&self.path(name))
+        self.src.contains(&self.naming.stored(&self.path(name)))
     }
 
     /// Load `name`, require `shape`, cast floats to the compute dtype.
@@ -56,8 +63,16 @@ impl<'a, B: Backend> Weights<'a, B> {
     }
 
     fn load(&self, path: &str) -> Result<Tensor<B>> {
-        let view = self.src.view(path)?;
-        let t = Tensor::<B>::from_host(view.host(), view.shape).map_err(|e| Error::weights(format!("{path}: {e}")))?;
+        let stored = self.naming.stored(path);
+        let ctx = |e: Error| match stored.as_ref() {
+            s if s == path => Error::weights(format!("{path}: {e}")),
+            s => Error::weights(format!("{path} (stored as {s}): {e}")),
+        };
+        let view = self.src.view(&stored).map_err(ctx)?;
+        let mut t = Tensor::<B>::from_host(view.host(), view.shape).map_err(ctx)?;
+        if let Some(perm) = self.naming.layout(path) {
+            t = t.permute(perm).map_err(ctx)?;
+        }
         if view.dtype.is_float() { t.cast(self.dtype) } else { Ok(t) }
     }
 }

@@ -4,6 +4,7 @@ use std::fmt;
 
 use crate::backend::{AttnMask, Backend, BinaryOp, ReduceOp, UnaryOp};
 use crate::host::HostData;
+use crate::quant::QuantSpec;
 use crate::shape::axis as resolve_axis;
 use crate::{DType, Error, Result};
 
@@ -232,6 +233,42 @@ impl<B: Backend> Tensor<B> {
     pub fn rope(&self, cos: &Self, sin: &Self) -> Result<Self> {
         B::rope(&self.inner, &cos.inner, &sin.inner).map(Self::from_inner)
     }
+
+    // ---- quantized weights ------------------------------------------------------------
+
+    /// Unpack `self (.., Kp)` (u32 codes); see [`Backend::dequantize`].
+    pub fn dequantize(&self, scales: &Self, biases: &Self, spec: QuantSpec) -> Result<Self> {
+        check_quant(self, scales, biases, spec)?;
+        B::dequantize(&self.inner, &scales.inner, &biases.inner, spec).map(Self::from_inner)
+    }
+    /// `self (.., K) @ dequantize(w (N, Kp))^T`; see [`Backend::quantized_matmul`].
+    pub fn quantized_matmul(&self, w: &Self, scales: &Self, biases: &Self, spec: QuantSpec) -> Result<Self> {
+        let k = check_quant(w, scales, biases, spec)?;
+        if w.rank() != 2 || self.shape().last() != Some(&k) || self.dtype() != scales.dtype() {
+            return Err(Error::shape(format!(
+                "quantized_matmul x {:?}/{} w {:?} (K={k}) scales {}",
+                self.shape(),
+                self.dtype(),
+                w.shape(),
+                scales.dtype()
+            )));
+        }
+        B::quantized_matmul(&self.inner, &w.inner, &scales.inner, &biases.inner, spec).map(Self::from_inner)
+    }
+    /// Quantized embedding lookup: `self (V, Kp)`, `ids (..)` -> `(.., K)`.
+    pub fn quantized_gather(&self, scales: &Self, biases: &Self, ids: &Self, spec: QuantSpec) -> Result<Self> {
+        check_quant(self, scales, biases, spec)?;
+        if self.rank() != 2 || ids.dtype().is_float() {
+            return Err(Error::shape(format!("quantized_gather table {:?} ids {}", self.shape(), ids.dtype())));
+        }
+        B::quantized_gather(&self.inner, &scales.inner, &biases.inner, &ids.inner, spec).map(Self::from_inner)
+    }
+}
+
+/// Validate packed operands `(w, scales, biases)`; returns the logical `K`.
+fn check_quant<B: Backend>(w: &Tensor<B>, scales: &Tensor<B>, biases: &Tensor<B>, spec: QuantSpec) -> Result<usize> {
+    let (ws, ss, bs) = (w.shape(), scales.shape(), biases.shape());
+    spec.check((&ws, w.dtype()), (&ss, scales.dtype()), (&bs, biases.dtype()))
 }
 
 /// Scaled dot-product attention; see [`Backend::sdpa`].

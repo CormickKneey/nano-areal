@@ -2,8 +2,10 @@
 //!
 //! * [`Backend`] — the operator contract a compute backend implements. Only
 //!   primitives are required; fused operators (`linear`, `rms_norm`,
-//!   `layer_norm`, `rope`, `sdpa`, `softmax`) have reference compositions as
-//!   default methods that a backend may override with fast kernels.
+//!   `layer_norm`, `rope`, `sdpa`, `softmax`, and the quantized-weight ops
+//!   `dequantize` / `quantized_matmul` / `quantized_gather`) have reference
+//!   compositions as default methods that a backend may override with fast
+//!   kernels.
 //! * [`Tensor`] — an ergonomic, backend-generic handle used by model code.
 //! * [`WeightSource`] — named tensors from disk (safetensors) or memory.
 //! * [`Model`] / [`KvCache`] — what the engine needs from a model family:
@@ -15,6 +17,7 @@ pub mod dtype;
 pub mod error;
 pub mod host;
 pub mod model;
+pub mod quant;
 pub mod shape;
 pub mod tensor;
 pub mod weights;
@@ -27,5 +30,6 @@ pub use model::{
     KvCache, LogitsRows, MediaEmbedding, MediaInput, MediaMeta, MediaSpan, Modality, Model, ModelSpec, SeqChunk,
     SequenceLayout, SpecialTokens,
 };
+pub use quant::{QuantMode, QuantSpec};
 pub use tensor::Tensor;
-pub use weights::{SafetensorsStore, TensorView, WeightSource};
+pub use weights::{Canonical, MemoryWeights, PrefixNaming, SafetensorsStore, TensorView, WeightNaming, WeightSource};

@@ -2,6 +2,8 @@
 //! default fused compositions) and against the HF golden fixtures.
 
 use archon_conformance::{backend, fixture_dir, model};
+use archon_core::{DType, HostData, MemoryWeights, SafetensorsStore, WeightSource};
+use archon_models::LoadOptions;
 use archon_reference::Reference;
 
 #[test]
@@ -14,6 +16,46 @@ fn reference_backend_suite() {
 #[test]
 fn reference_matches_hf_tiny_qwen3_vl() {
     let report = model::check_fixture::<Reference>(fixture_dir("tiny-qwen3-vl")).expect("fixture run");
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
+/// The tiny checkpoint rewritten the way mlx-vlm converts Qwen3-VL (renamed
+/// prefixes, channels-last patch conv) must load to the same model.
+#[test]
+fn reference_matches_hf_tiny_qwen3_vl_in_mlx_dialect() {
+    let dir = fixture_dir("tiny-qwen3-vl");
+    let store = SafetensorsStore::open(&dir).unwrap();
+    let mut converted = MemoryWeights::new();
+    for name in store.names() {
+        let view = store.view(name).unwrap();
+        let stored = [("model.language_model.", "language_model.model."), ("model.visual.", "vision_tower.")]
+            .iter()
+            .find_map(|(from, to)| name.strip_prefix(from).map(|rest| format!("{to}{rest}")))
+            .unwrap_or_else(|| name.to_string());
+        if name == "model.visual.patch_embed.proj.weight" {
+            // (o, C, T, P, Q) -> (o, T, P, Q, C)
+            let &[o, c, t, p, q] = view.shape else { panic!("patch conv shape {:?}", view.shape) };
+            let src = view.host().to_f32().unwrap();
+            let inner = t * p * q;
+            let mut dst = vec![0f32; src.len()];
+            for oi in 0..o {
+                for ci in 0..c {
+                    for k in 0..inner {
+                        dst[(oi * inner + k) * c + ci] = src[(oi * c + ci) * inner + k];
+                    }
+                }
+            }
+            converted.insert(stored, HostData::F32(&dst), &[o, t, p, q, c]).unwrap();
+        } else {
+            converted.insert(stored, view.host(), view.shape).unwrap();
+        }
+    }
+    assert!(!converted.contains("model.language_model.embed_tokens.weight"));
+    let config = std::fs::read_to_string(dir.join("config.json")).unwrap();
+    let model =
+        archon_models::load_source::<Reference>(&config, &converted, &LoadOptions { dtype: DType::F32 }).unwrap();
+    let report = model::check_model(&dir, model.as_ref(), model::FixtureTol::F32).expect("fixture run");
     println!("{}", report.details());
     report.assert_ok();
 }

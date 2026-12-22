@@ -3,7 +3,9 @@
 
 use archon_conformance::model::{FixtureTol, check_model};
 use archon_conformance::{Report, backend, fixture_dir, model};
-use archon_core::{AttnMask, Backend, BinaryOp, DType, HostData, ReduceOp, Result, SafetensorsStore, UnaryOp};
+use archon_core::{
+    AttnMask, Backend, BinaryOp, DType, HostData, QuantSpec, ReduceOp, Result, SafetensorsStore, UnaryOp,
+};
 use archon_models::LoadOptions;
 use archon_reference::{CpuTensor, Reference};
 
@@ -11,6 +13,7 @@ const NO_CAUSAL: u8 = 1;
 const SEGMENTS_AS_NONE: u8 = 2;
 const ROPE_NO_ROTATE: u8 = 3;
 const BF16_TRUNCATE: u8 = 4;
+const NIBBLE_REVERSED: u8 = 5;
 
 /// `Reference` with flaw `K` injected.
 #[derive(Copy, Clone, Default, Debug)]
@@ -103,6 +106,24 @@ impl<const K: u8> Backend for Flawed<K> {
         };
         Reference::sdpa(q, k, v, scale, mask)
     }
+    // `quantized_matmul` / `quantized_gather` keep their defaults over this.
+    fn dequantize(w: &CpuTensor, scales: &CpuTensor, biases: &CpuTensor, spec: QuantSpec) -> Result<CpuTensor> {
+        if K == NIBBLE_REVERSED {
+            let (bits, n) = (spec.bits, spec.per_word());
+            let mask = spec.max_code();
+            let words: Vec<u32> = Reference::to_host_i32(w)?
+                .into_iter()
+                .map(|x| {
+                    let x = x as u32;
+                    (0..n)
+                        .fold(0, |acc, i| acc | (((x >> (bits as usize * i)) & mask) << (bits as usize * (n - 1 - i))))
+                })
+                .collect();
+            let w = Reference::from_host(HostData::U32(&words), w.shape())?;
+            return Reference::dequantize(&w, scales, biases, spec);
+        }
+        Reference::dequantize(w, scales, biases, spec)
+    }
 }
 
 #[track_caller]
@@ -121,6 +142,10 @@ fn backend_suite_catches_operator_flaws() {
     assert_caught(&backend::check_all::<Flawed<SEGMENTS_AS_NONE>>(), "Segments");
     assert_caught(&backend::check_all::<Flawed<ROPE_NO_ROTATE>>(), "rope");
     assert_caught(&backend::check_all::<Flawed<BF16_TRUNCATE>>(), "cast f32->bf16");
+    let reversed = backend::check_all::<Flawed<NIBBLE_REVERSED>>();
+    for op in ["dequantize", "quantized_matmul", "quantized_gather"] {
+        assert_caught(&reversed, op);
+    }
 }
 
 #[test]

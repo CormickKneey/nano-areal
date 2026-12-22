@@ -16,7 +16,8 @@
 
 use std::fmt::Debug;
 
-use crate::host::HostData;
+use crate::host::{HostData, f64_to_raw};
+use crate::quant::{self, QuantSpec};
 use crate::{DType, Error, Result};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -141,7 +142,8 @@ pub trait Backend: Copy + Clone + Default + Debug + Send + Sync + 'static {
     fn from_host(data: HostData<'_>, shape: &[usize]) -> Result<Self::Tensor>;
     /// Values converted to f32, row-major. Forces evaluation.
     fn to_host_f32(t: &Self::Tensor) -> Result<Vec<f32>>;
-    /// Values converted to i32, row-major. Forces evaluation. requires: integer dtype.
+    /// Values converted to i32, row-major. Forces evaluation. requires: integer
+    /// dtype. U32 values are returned bit-for-bit (wrapping above `i32::MAX`).
     fn to_host_i32(t: &Self::Tensor) -> Result<Vec<i32>>;
     fn shape(t: &Self::Tensor) -> Vec<usize>;
     fn dtype(t: &Self::Tensor) -> DType;
@@ -294,5 +296,53 @@ pub trait Backend: Copy + Clone + Default + Debug + Send + Sync + 'static {
         let p = Self::softmax(&scores, 4)?;
         let o = Self::matmul(&p, &v5)?;
         Self::cast(&Self::reshape(&o, &[b, hq, l, d])?, dt)
+    }
+
+    // ---- quantized weights (see `crate::quant` for the packed layout) -------
+
+    /// Unpack affine-quantized `w (.., Kp)` with `scales`/`biases (.., K/g)` to
+    /// `(.., K)` in the scales dtype, each value computed exactly and rounded
+    /// once. The default reads the operands back and unpacks on the host:
+    /// correct everywhere, fast nowhere; backends override it.
+    fn dequantize(
+        w: &Self::Tensor,
+        scales: &Self::Tensor,
+        biases: &Self::Tensor,
+        spec: QuantSpec,
+    ) -> Result<Self::Tensor> {
+        let (sshape, dt) = (Self::shape(scales), Self::dtype(scales));
+        let k =
+            spec.check((&Self::shape(w), Self::dtype(w)), (&sshape, dt), (&Self::shape(biases), Self::dtype(biases)))?;
+        let words: Vec<u32> = Self::to_host_i32(w)?.into_iter().map(|x| x as u32).collect();
+        let values = quant::dequantize_host(spec, &words, &Self::to_host_f32(scales)?, &Self::to_host_f32(biases)?, k)?;
+        let mut shape = sshape;
+        *shape.last_mut().expect("checked rank") = k;
+        Self::from_host(HostData::Raw { dtype: dt, bytes: &f64_to_raw(dt, &values)? }, &shape)
+    }
+
+    /// `x (.., K) @ dequantize(w (N, Kp))^T -> (.., N)`. requires: x dtype ==
+    /// scales dtype. Results match the composition up to reassociation
+    /// (kernels may factor the scales out of each group's dot product).
+    fn quantized_matmul(
+        x: &Self::Tensor,
+        w: &Self::Tensor,
+        scales: &Self::Tensor,
+        biases: &Self::Tensor,
+        spec: QuantSpec,
+    ) -> Result<Self::Tensor> {
+        Self::linear(x, &Self::dequantize(w, scales, biases, spec)?, None)
+    }
+
+    /// Row gather from a quantized table `(V, Kp)`: integer `ids (..)` ->
+    /// `(.., K)` in the scales dtype (quantized embedding lookup).
+    fn quantized_gather(
+        w: &Self::Tensor,
+        scales: &Self::Tensor,
+        biases: &Self::Tensor,
+        ids: &Self::Tensor,
+        spec: QuantSpec,
+    ) -> Result<Self::Tensor> {
+        let g = |t: &Self::Tensor| Self::gather(t, ids);
+        Self::dequantize(&g(w)?, &g(scales)?, &g(biases)?, spec)
     }
 }

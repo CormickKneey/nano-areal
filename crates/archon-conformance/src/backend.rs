@@ -5,7 +5,7 @@
 //! Inputs may be uploaded as permuted (non-contiguous) views to exercise
 //! stride handling.
 
-use archon_core::{AttnMask, Backend, BinaryOp, DType, HostData, ReduceOp, Result, UnaryOp};
+use archon_core::{AttnMask, Backend, BinaryOp, DType, HostData, QuantSpec, ReduceOp, Result, UnaryOp};
 use archon_reference::Reference;
 
 use crate::{Composed, Report, Rng, Tol};
@@ -78,34 +78,58 @@ pub enum Op {
         scale: f32,
         mask: Mask,
     },
+    /// Inputs `w, scales, biases`.
+    Dequantize(QuantSpec),
+    /// Inputs `x, w, scales, biases`.
+    QuantizedMatmul(QuantSpec),
+    /// Inputs `w, scales, biases, ids`.
+    QuantizedGather(QuantSpec),
 }
 
 impl Op {
     /// Operators with a default composition in `archon_core::Backend`.
     pub fn is_fused(&self) -> bool {
-        matches!(self, Op::Softmax(_) | Op::Linear | Op::RmsNorm(_) | Op::LayerNorm { .. } | Op::Rope | Op::Sdpa { .. })
+        matches!(
+            self,
+            Op::Softmax(_)
+                | Op::Linear
+                | Op::RmsNorm(_)
+                | Op::LayerNorm { .. }
+                | Op::Rope
+                | Op::Sdpa { .. }
+                | Op::Dequantize(_)
+                | Op::QuantizedMatmul(_)
+                | Op::QuantizedGather(_)
+        )
     }
 }
 
-/// A host tensor uploaded as `dtype`; integers are carried exactly in `values`.
+/// A host tensor uploaded as `dtype`; integers (including full-range u32
+/// words) are carried exactly in `values`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Input {
     pub shape: Vec<usize>,
-    pub values: Vec<f32>,
+    pub values: Vec<f64>,
     pub dtype: DType,
     /// Permutation applied on device after upload (non-contiguous view).
     pub view: Option<Vec<usize>>,
 }
 
 impl Input {
-    pub fn new(shape: &[usize], values: Vec<f32>, dtype: DType) -> Self {
+    pub fn new(shape: &[usize], values: Vec<f64>, dtype: DType) -> Self {
         Self { shape: shape.to_vec(), values, dtype, view: None }
+    }
+
+    /// Uniformly random u32 words (packed quantization codes).
+    pub fn words(rng: &mut Rng, shape: &[usize]) -> Self {
+        let n = shape.iter().product();
+        Self::new(shape, (0..n).map(|_| (rng.next_u64() >> 32) as f64).collect(), DType::U32)
     }
 
     /// Random values in `[lo, hi)`, rounded to integers for integer dtypes.
     pub fn random(rng: &mut Rng, shape: &[usize], dtype: DType, lo: f32, hi: f32) -> Self {
         let n = shape.iter().product();
-        let mut values = rng.vec(n, lo, hi);
+        let mut values: Vec<f64> = rng.vec(n, lo, hi).into_iter().map(f64::from).collect();
         if !dtype.is_float() {
             values.iter_mut().for_each(|v| *v = v.floor());
         }
@@ -149,8 +173,10 @@ impl Input {
             DType::U32 => {
                 X::from_host(HostData::U32(&self.values.iter().map(|&v| v as u32).collect::<Vec<_>>()), &self.shape)?
             }
-            DType::F32 => X::from_host(HostData::F32(&self.values), &self.shape)?,
-            dt => X::cast(&X::from_host(HostData::F32(&self.values), &self.shape)?, dt)?,
+            dt => {
+                let f: Vec<f32> = self.values.iter().map(|&v| v as f32).collect();
+                X::cast(&X::from_host(HostData::F32(&f), &self.shape)?, dt)?
+            }
         };
         match &self.view {
             Some(p) => X::permute(&t, p),
@@ -192,6 +218,9 @@ pub fn apply<X: Backend>(op: &Op, ins: &[X::Tensor]) -> Result<X::Tensor> {
         }
         Op::Rope => X::rope(&ins[0], &ins[1], &ins[2]),
         Op::Sdpa { scale, mask } => X::sdpa(&ins[0], &ins[1], &ins[2], *scale, mask.as_mask()),
+        Op::Dequantize(spec) => X::dequantize(&ins[0], &ins[1], &ins[2], *spec),
+        Op::QuantizedMatmul(spec) => X::quantized_matmul(&ins[0], &ins[1], &ins[2], &ins[3], *spec),
+        Op::QuantizedGather(spec) => X::quantized_gather(&ins[0], &ins[1], &ins[2], &ins[3], *spec),
     }
 }
 
@@ -285,6 +314,8 @@ pub fn cases(seed: u64) -> Vec<Case> {
         (vec![3, 1, 2], 3.0, DType::F16),
         (vec![4], 7.0, DType::I32),
         (vec![2, 2], 5.0, DType::U32),
+        // Above i32::MAX: readback must wrap bit-for-bit, not saturate.
+        (vec![3], 4_000_000_000.0, DType::U32),
     ] {
         out.push(case(format!("full {dt} {shape:?}"), Op::Full { shape, value, dtype: dt }, vec![], EXACT));
     }
@@ -530,6 +561,44 @@ pub fn cases(seed: u64) -> Vec<Case> {
                 ins,
                 t,
             ));
+        }
+    }
+
+    // ---- quantized (affine; packed u32 words, groups along the last axis) ----------
+    for dt in FLOATS {
+        let t = tol_for(dt);
+        for (bits, group) in [(4, 64), (4, 32), (8, 64), (2, 128)] {
+            let spec = QuantSpec::affine(bits, group).expect("supported spec");
+            // Keep dequantized magnitudes comparable across bit widths.
+            let span = 15.0 / spec.max_code() as f32;
+            let packed = |r: &mut Rng, lead: &[usize], k: usize| {
+                let words = Input::words(r, &[lead, &[spec.packed_cols(k).expect("whole groups")]].concat());
+                let gs = [lead, &[k / group]].concat();
+                let mut scales = Input::random(r, &gs, dt, 0.005 * span, 0.1 * span);
+                scales.values.iter_mut().for_each(|v| *v *= if r.unit() < 0.5 { -1.0 } else { 1.0 });
+                vec![words, scales, Input::random(r, &gs, dt, -0.1, 0.1)]
+            };
+            let tag = format!("q{bits}g{group} {dt}");
+
+            let k = group * r.range(1, 3);
+            for lead in [vec![r.range(1, 6)], vec![2, r.range(1, 4)]] {
+                out.push(case(format!("dequantize {tag} {lead:?}x{k}"), Op::Dequantize(spec), packed(r, &lead, k), t));
+            }
+
+            for xs in [vec![r.range(1, 5)], vec![2, r.range(1, 4)]] {
+                let n = [r.range(1, 9), 8 * r.range(1, 3)][r.range(0, 2)];
+                let k = group * r.range(1, 3);
+                let mut ins = vec![Input::random(r, &[&xs[..], &[k]].concat(), dt, -1.0, 1.0)];
+                ins.extend(packed(r, &[n], k));
+                out.push(case(format!("quantized_matmul {tag} {xs:?}x{k} -> {n}"), Op::QuantizedMatmul(spec), ins, t));
+            }
+
+            let (v, k) = (r.range(2, 12), group * r.range(1, 3));
+            let rank = r.range(1, 3);
+            let ids_shape = r.shape(rank, 5);
+            let mut ins = packed(r, &[v], k);
+            ins.push(Input::random(r, &ids_shape, DType::I32, 0.0, v as f32));
+            out.push(case(format!("quantized_gather {tag} ids {ids_shape:?}"), Op::QuantizedGather(spec), ins, t));
         }
     }
     out

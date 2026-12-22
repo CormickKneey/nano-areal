@@ -68,7 +68,8 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=static=mlxc");
     println!("cargo:rustc-link-lib=static=mlx");
-    for fw in ["Metal", "Foundation", "QuartzCore", "Accelerate"] {
+    // IOKit: `metal::gpu_core_count` (used by the quantized kernels).
+    for fw in ["Metal", "Foundation", "QuartzCore", "Accelerate", "IOKit"] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }
     println!("cargo:rustc-link-lib=c++");

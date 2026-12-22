@@ -37,8 +37,8 @@ v0.2 在一台 Mac 上跑异步智能体 RL 需要三个进程、两份权重（
 ## 架构与扩展接口
 
 ```
-archon-core         Backend（算子契约）· Tensor<B> · Model<B> · KvCache<B> · WeightSource
-archon-nn           泛型层：Linear · RmsNorm · LayerNorm · Embedding · DenseKvCache
+archon-core         Backend（算子契约，含 affine 量化算子）· Tensor<B> · Model<B> · KvCache<B> · WeightSource · WeightNaming
+archon-nn           泛型层：Linear · RmsNorm · LayerNorm · Embedding（稠密/量化）· DenseKvCache
 archon-models       模型族（qwen3_vl …）+ 按 HF model_type 分发的 registry
 backends            archon-reference（CPU oracle）· archon-mlx（Metal）· archon-metal（计划）
 archon-conformance  后端算子一致性套件 + HF fixture 模型一致性套件 + flaws
@@ -47,7 +47,7 @@ archon-cli          archon probe | parity | bench（后续 serve | train）
 ```
 
 - **新增后端**：实现 `Backend` 的约 25 个原语（融合算子有默认组合实现，可覆盖为快核）→ 测试里调用 `check_all::<B>()` 与 `check_fixture::<B>()` → 在 `archon-cli/src/backends.rs` 注册一行。
-- **新增模型**：在 `archon-models/<family>/` 实现 config / 权重映射 / 位置计算 / `Model<B>` → registry 加一行 → 用 `tools/fixtures/gen_fixtures.py` 生成 tiny fixtures，跑同一套 conformance。
+- **新增模型**：在 `archon-models/<family>/` 实现 config / 位置计算 / `Model<B>`（按 HF 规范权重名编写；其他转换器的命名与布局差异由一个 `WeightNaming` 方言适配，如 mlx-community）→ registry 加一行 → 用 `tools/fixtures/gen_fixtures.py` 生成 tiny fixtures，跑同一套 conformance；真实检查点再用 `--checkpoint`（HF）/ `gen_mlx_fixtures.py`（量化）生成对拍。
 - 模型代码只写一次，对所有后端单态化。契约与容差见 [docs/CONTRACTS.md](docs/CONTRACTS.md)。
 
 ## 快速开始
@@ -59,12 +59,12 @@ git clone --recurse-submodules https://github.com/CormickKneey/nano-areal && cd 
 xcodebuild -downloadComponent MetalToolchain    # 若尚未安装
 cargo build --release -p archon-cli             # 首次会编译 MLX
 
-./target/release/archon probe --gemm            # GPU / NAX / 内存预算 / GEMM 吞吐
+./target/release/archon probe --gemm --bandwidth  # GPU / NAX / 内存预算 / GEMM 吞吐 / decode 带宽 roofline
 ./target/release/archon parity --backend mlx    # 算子套件 + HF fixtures
 cargo test --workspace
 ```
 
-M5 Pro 上的 `archon probe --gemm`：
+M5 Pro 上的 `archon probe --gemm --bandwidth`：
 
 ```
 device     Apple M5 Pro (applegpu_g17s, gpu gen 17, metal yes)
@@ -72,7 +72,11 @@ NAX        yes
 memory     24.0 GiB unified, GPU working set 17.8 GiB, max buffer 13.3 GiB
 mlx        0.33.0 (tf32 off)
 gemm 4096³  bf16 24.5 TFLOP/s | f32 5.9 | f32+tf32 19.6
+bandwidth  stream read 257 GB/s | qmv 4-bit 228 GB/s | matvec bf16 244 GB/s
+roofline   decode c=1 <= 228 tok/s per GB of 4-bit weights read per token
 ```
+
+Qwen3-VL-4B-4bit 每 token 约读 2.26 GB 权重，c=1 decode 上限约 101 tok/s（共享机器上 ±8%）。
 
 M0 服务基线（Qwen3-VL-4B-Instruct-4bit，每请求一张 1280x720 图，固定解码 256 token，详见 [bench/README.md](bench/README.md)）：
 
@@ -90,7 +94,7 @@ archon M1 引擎的目标是逐档不差于两者较优值。
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
 | **M0 探针** | workspace、mlx-c FFI（macOS 26.2 SDK / NAX）、autograd·custom VJP·compile 探针、tiny Qwen3-VL 在 reference + MLX 对齐 HF、基线测量 | 完成 |
-| M1 多模态引擎 | ViT + M-RoPE + DeepStack + 4bit 语言塔、paged KV、含媒体的连续批处理、前缀缓存、OpenAI/Anthropic SSE | |
+| M1 多模态引擎 | ViT + M-RoPE + DeepStack + 4bit 语言塔、paged KV、含媒体的连续批处理、前缀缓存、OpenAI/Anthropic SSE | 进行中：M1.1 量化与真实权重完成 |
 | M2 训推一体 | QLoRA 共享基座、backward、4 种 loss、AdamW、adapter 热切换、exact 模式 | |
 | M3 RL 运行时 | 轨迹存储、推理优先时分调度、off-policy、partial rollout | |
 | M4 mini-skydive | Rust 智能体、回放环境、执行器、在线 RL 无重启 | |

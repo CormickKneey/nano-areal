@@ -5,6 +5,8 @@
 //! where their semantics match the contract exactly (`softmax` precise,
 //! `rms_norm`, `layer_norm`, `sdpa`); `rope` keeps the default composition
 //! because M-RoPE tables are not expressible with `mlx::fast::rope`.
+//! Quantized weights use MLX's affine `dequantize` / `quantized_matmul`
+//! kernels directly (the checkpoint layout is MLX's own).
 //!
 //! Precision: MLX's TF32 float32 GEMMs (on by default upstream for NAX GPUs)
 //! are disabled at initialization; [`set_tf32`] opts back in for fast mode.
@@ -21,6 +23,7 @@ use std::ffi::{c_int, c_void};
 
 use archon_core::backend::{AttnMask, Backend, BinaryOp, ReduceOp, UnaryOp};
 use archon_core::host::HostData;
+use archon_core::quant::{QuantMode, QuantSpec};
 use archon_core::{DType, Error, Result};
 use archon_mlx_sys as sys;
 
@@ -85,6 +88,35 @@ fn materialize(a: &Array) -> Result<Array> {
     // SAFETY: live array.
     check(unsafe { sys::mlx_array_eval(c.raw()) }, "eval")?;
     Ok(c)
+}
+
+fn some_int(v: usize) -> sys::mlx_optional_int {
+    sys::mlx_optional_int_ { value: v as c_int, has_value: true }
+}
+
+fn quant_mode(spec: QuantSpec) -> &'static std::ffi::CStr {
+    match spec.mode {
+        QuantMode::Affine => c"affine",
+    }
+}
+
+/// `mlx::dequantize` on rank-2 operands (MLX requires a matrix).
+fn dequantize_2d(w: &Array, scales: &Array, biases: &Array, spec: QuantSpec) -> Result<Array> {
+    // SAFETY: live arrays; no global scale (null handle); default output dtype (= scales dtype).
+    Array::op("dequantize", |res, s| unsafe {
+        sys::mlx_dequantize(
+            res,
+            w.raw(),
+            scales.raw(),
+            biases.raw(),
+            some_int(spec.group_size),
+            some_int(spec.bits as usize),
+            quant_mode(spec).as_ptr(),
+            Array::none(),
+            sys::mlx_optional_dtype::default(),
+            s,
+        )
+    })
 }
 
 fn sdpa_raw(q: &Array, k: &Array, v: &Array, scale: f32, causal: bool, mask: Option<&Array>) -> Result<Array> {
@@ -201,6 +233,8 @@ impl Backend for Mlx {
                 match dtype {
                     DType::Bool => sys::mlx_array_new_bool(value != 0.0),
                     d if d.is_float() => sys::mlx_array_new_float32(value as f32),
+                    // The u32 bit pattern in an int32 scalar; the cast below reinterprets it.
+                    DType::U32 => sys::mlx_array_new_int(value.trunc() as u32 as c_int),
                     _ => sys::mlx_array_new_int(value.trunc() as c_int),
                 }
             },
@@ -488,6 +522,50 @@ impl Backend for Mlx {
                 sdpa_raw(q, k, v, scale, false, Some(&mask))
             }
         }
+    }
+
+    fn dequantize(w: &Array, scales: &Array, biases: &Array, spec: QuantSpec) -> Result<Array> {
+        let (ws, ss) = (w.shape(), scales.shape());
+        let k = spec.check((&ws, w.dtype()), (&ss, scales.dtype()), (&biases.shape(), biases.dtype()))?;
+        let lead = &ws[..ws.len() - 1];
+        let rows = numel(lead);
+        let flat = |t: &Array, cols: usize| Self::reshape(t, &[rows, cols]);
+        let g = ss[ss.len() - 1];
+        let out = dequantize_2d(&flat(w, ws[ws.len() - 1])?, &flat(scales, g)?, &flat(biases, g)?, spec)?;
+        Self::reshape(&out, &[lead, &[k]].concat())
+    }
+
+    fn quantized_matmul(x: &Array, w: &Array, scales: &Array, biases: &Array, spec: QuantSpec) -> Result<Array> {
+        let (ws, ss) = (w.shape(), scales.shape());
+        let k = spec.check((&ws, w.dtype()), (&ss, scales.dtype()), (&biases.shape(), biases.dtype()))?;
+        if ws.len() != 2 || x.shape().last() != Some(&k) || x.dtype() != scales.dtype() {
+            return Err(err(format!(
+                "quantized_matmul x {:?}/{} w {ws:?} (K={k}) scales {}",
+                x.shape(),
+                x.dtype(),
+                scales.dtype()
+            )));
+        }
+        // SAFETY: live arrays.
+        Array::op("quantized_matmul", |res, s| unsafe {
+            sys::mlx_quantized_matmul(
+                res,
+                x.raw(),
+                w.raw(),
+                scales.raw(),
+                biases.raw(),
+                true,
+                some_int(spec.group_size),
+                some_int(spec.bits as usize),
+                quant_mode(spec).as_ptr(),
+                s,
+            )
+        })
+    }
+
+    fn quantized_gather(w: &Array, scales: &Array, biases: &Array, ids: &Array, spec: QuantSpec) -> Result<Array> {
+        let g = |t: &Array| Self::gather(t, ids);
+        Self::dequantize(&g(w)?, &g(scales)?, &g(biases)?, spec)
     }
 }
 

@@ -7,7 +7,7 @@
 //! multi-sequence steps mixing prefill and decode across all cases.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use archon_core::{
     Backend, DType, Error, HostTensor, KvCache, LogitsRows, MediaEmbedding, MediaInput, MediaMeta, Model, Result,
@@ -26,6 +26,17 @@ pub struct Manifest {
     pub cases: Vec<CaseSpec>,
     #[serde(default)]
     pub sha256: BTreeMap<String, String>,
+    /// Real-checkpoint fixtures reference their weights instead of copying
+    /// them; the fixture's `config.json` (e.g. text tower truncated) wins.
+    #[serde(default)]
+    pub checkpoint: Option<CheckpointRef>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CheckpointRef {
+    pub repo: Option<String>,
+    pub revision: Option<String>,
+    pub path: PathBuf,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -62,15 +73,40 @@ pub struct FixtureTol {
 }
 
 impl FixtureTol {
-    /// f32 compute against HF eager f32.
+    /// f32 compute against HF eager f32 on the tiny random-weight fixtures.
     pub const F32: Self = Self { media: Tol::new(1e-4, 1e-4), logits: Tol::new(1e-4, 1e-4) };
+
+    /// f32 compute against an f32 oracle on a real checkpoint. Real weights
+    /// (24-block vision tower, logits |v| ~25) amplify summation-order noise
+    /// on media-token rows: the HF oracle itself, regenerated with `sdpa`
+    /// instead of `eager` attention, moves media by up to 3.4e-4 and logits by
+    /// up to 2.0e-3 (Qwen3-VL-4B, `gen_fixtures.py --attn sdpa`). These bounds
+    /// are ~10x that floor; text-only rows stay at ~1e-4 regardless.
+    pub const REAL_F32: Self = Self { media: Tol::new(3e-3, 1e-3), logits: Tol::new(2e-2, 1e-3) };
+
+    /// The class for a fixture: real-checkpoint fixtures use [`Self::REAL_F32`].
+    pub fn for_manifest(manifest: &Manifest) -> Self {
+        if manifest.checkpoint.is_some() { Self::REAL_F32 } else { Self::F32 }
+    }
 }
 
 /// Load the fixture's checkpoint on `B` in f32 and run [`check_model`].
 pub fn check_fixture<B: Backend>(dir: impl AsRef<Path>) -> Result<Report> {
     let dir = dir.as_ref();
-    let model = archon_models::load::<B>(dir, &LoadOptions { dtype: DType::F32 })?;
-    check_model(dir, model.as_ref(), FixtureTol::F32)
+    let manifest = Manifest::read(dir)?;
+    let opts = LoadOptions { dtype: DType::F32 };
+    let model = match &manifest.checkpoint {
+        None => archon_models::load::<B>(dir, &opts)?,
+        Some(ck) => {
+            let config = std::fs::read_to_string(dir.join("config.json"))?;
+            let store = SafetensorsStore::open(&ck.path).map_err(|e| {
+                let repo = ck.repo.as_deref().unwrap_or("?");
+                Error::invalid(format!("fixture checkpoint {repo} at {}: {e}", ck.path.display()))
+            })?;
+            archon_models::load_source::<B>(&config, &store, &opts)?
+        }
+    };
+    check_model(dir, model.as_ref(), FixtureTol::for_manifest(&manifest))
 }
 
 struct Loaded<B: Backend> {

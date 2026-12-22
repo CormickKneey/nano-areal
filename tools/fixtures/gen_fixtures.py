@@ -7,7 +7,7 @@
 #   "numpy>=2",
 # ]
 # ///
-"""Generate tiny-config golden fixtures from HF transformers.
+"""Generate golden fixtures from HF transformers.
 
 The fixtures are the "twin" of the specification: random tiny models whose
 outputs the Rust backends must reproduce. Run from the repo root:
@@ -17,6 +17,13 @@ outputs the Rust backends must reproduce. Run from the repo root:
 Outputs `fixtures/<name>/{config.json, model.safetensors, case_*.safetensors,
 MANIFEST.json}`. MANIFEST.json records generator versions, case metadata and
 sha256 of every file; regenerate only when the fixture contract changes.
+
+Real-checkpoint mode (f32 HF eager on a real checkpoint, text tower truncated
+to `--layers`, full vision tower; cases from `real_cases.py`; the manifest
+points at the checkpoint instead of copying it):
+
+    uv run tools/fixtures/gen_fixtures.py --checkpoint <snapshot dir> \
+        --layers 4 --out fixtures/hf/qwen3-vl-4b-l4
 """
 
 from __future__ import annotations
@@ -130,8 +137,8 @@ def run_case(model, cfg, case: dict, decode_tokens: list[int]) -> tuple[dict[str
     prompt_len = len(case["ids"])
     ids = torch.tensor([case["ids"] + decode_tokens])
     mm_type = torch.zeros_like(ids, dtype=torch.int32)
-    mm_type[ids == IMAGE] = 1
-    mm_type[ids == VIDEO] = 2
+    mm_type[ids == cfg.image_token_id] = 1
+    mm_type[ids == cfg.video_token_id] = 2
     images = [m for m in case["media"] if m["modality"] == "image"]
     videos = [m for m in case["media"] if m["modality"] == "video"]
     kw = {}
@@ -235,12 +242,56 @@ def gen_qwen3_vl(root: Path) -> None:
     print(f"wrote {out_dir} ({sum(p.stat().st_size for p in files) / 1e6:.2f} MB)")
 
 
+@torch.no_grad()
+def gen_real_qwen3_vl(checkpoint: Path, layers: int, out_dir: Path, attn: str = "eager") -> None:
+    import real_cases
+
+    cfg = transformers.AutoConfig.from_pretrained(checkpoint)
+    cfg.text_config.num_hidden_layers = layers
+    model = Qwen3VLForConditionalGeneration.from_pretrained(
+        checkpoint, config=cfg, dtype=torch.float32, attn_implementation=attn
+    ).eval()
+    cfg_json = real_cases.truncated_config(checkpoint, layers)
+    results = []
+    for case in real_cases.build_cases(cfg_json):
+        media = [dict(m, pixels=torch.from_numpy(m["pixels"])) for m in case["media"]]
+        tensors, _ = run_case(model, model.config, dict(ids=case["ids"], media=media), case["decode"])
+        results.append((case, {k: v.contiguous().numpy() for k, v in tensors.items()}))
+        print(f"  {case['name']}: {len(case['ids'])} + {len(case['decode'])} tokens")
+    real_cases.write_fixture(
+        out_dir,
+        "qwen3_vl",
+        cfg_json,
+        checkpoint,
+        dict(
+            oracle="hf",
+            script="tools/fixtures/gen_fixtures.py",
+            transformers=transformers.__version__,
+            torch=torch.__version__,
+            attn_implementation=attn,
+            dtype="float32",
+            layers=layers,
+        ),
+        results,
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", type=Path, default=Path("fixtures"))
+    ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--checkpoint", type=Path, help="real checkpoint directory (HF format)")
+    ap.add_argument("--layers", type=int, default=4, help="text layers kept with --checkpoint")
+    # `sdpa` regenerates the same fixture with different f32 rounding: the
+    # oracle's own noise floor, used to justify the real-checkpoint tolerances.
+    ap.add_argument("--attn", choices=["eager", "sdpa"], default="eager")
     args = ap.parse_args()
     torch.use_deterministic_algorithms(True)
-    gen_qwen3_vl(args.out)
+    if args.checkpoint:
+        if args.out is None:
+            raise SystemExit("--checkpoint needs --out (e.g. fixtures/hf/<name>)")
+        gen_real_qwen3_vl(args.checkpoint, args.layers, args.out, args.attn)
+    else:
+        gen_qwen3_vl(args.out or Path("fixtures"))
 
 
 if __name__ == "__main__":

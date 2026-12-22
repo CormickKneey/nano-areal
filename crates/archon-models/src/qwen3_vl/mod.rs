@@ -6,8 +6,8 @@ mod text;
 mod vision;
 
 use archon_core::{
-    Backend, Error, KvCache, MediaEmbedding, MediaInput, MediaMeta, Modality, Model, ModelSpec, Result, SeqChunk,
-    SequenceLayout, SpecialTokens, Tensor, WeightSource,
+    Backend, Error, KvCache, MediaEmbedding, MediaInput, MediaMeta, Modality, Model, ModelSpec, PrefixNaming, Result,
+    SeqChunk, SequenceLayout, SpecialTokens, Tensor, WeightSource,
 };
 use archon_nn::Weights;
 
@@ -26,7 +26,8 @@ pub struct Qwen3Vl<B: Backend> {
 impl<B: Backend> Qwen3Vl<B> {
     pub fn load(config_json: &str, weights: &dyn WeightSource, opts: &LoadOptions) -> Result<Self> {
         let cfg = Config::parse(config_json)?;
-        let root = Weights::<B>::new(weights, opts.dtype);
+        let naming = naming(&cfg, weights);
+        let root = Weights::<B>::new(weights, opts.dtype).with_naming(&naming);
         let vision = VisionTower::load(&root.pp("model.visual"), &cfg)?;
         let text = TextTower::load(&root.pp("model.language_model"), &root, &cfg)?;
         let t = &cfg.text;
@@ -55,6 +56,25 @@ impl<B: Backend> Qwen3Vl<B> {
     pub fn config(&self) -> &Config {
         &self.cfg
     }
+}
+
+/// Checkpoint dialects. Canonical = HF (`model.language_model.*`,
+/// `model.visual.*`, `lm_head.*`). mlx-vlm conversions (mlx-community) store
+/// `language_model.model.*` / `vision_tower.*` / `language_model.lm_head.*`
+/// and a channels-last patch conv `(o, T, P, P, C)`.
+fn naming(cfg: &Config, weights: &dyn WeightSource) -> PrefixNaming {
+    if !weights.contains("language_model.model.embed_tokens.weight") {
+        return PrefixNaming::new();
+    }
+    let naming = PrefixNaming::new()
+        .rename("model.language_model.", "language_model.model.")
+        .rename("model.visual.", "vision_tower.")
+        .rename("lm_head.", "language_model.lm_head.");
+    let c = cfg.vision.in_channels;
+    let channels_last = weights
+        .view("vision_tower.patch_embed.proj.weight")
+        .is_ok_and(|v| v.shape.len() == 5 && v.shape[4] == c && v.shape[1] != c);
+    if channels_last { naming.permuted("model.visual.patch_embed.proj.weight", &[0, 4, 1, 2, 3]) } else { naming }
 }
 
 impl<B: Backend> Model<B> for Qwen3Vl<B> {

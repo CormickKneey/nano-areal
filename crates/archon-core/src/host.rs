@@ -68,6 +68,19 @@ pub fn raw_to_f32(dtype: DType, bytes: &[u8]) -> Result<Vec<f32>> {
     })
 }
 
+/// Encode exact values as little-endian `dtype` bytes, rounding each value
+/// once (to nearest even). requires: a float dtype.
+pub fn f64_to_raw(dtype: DType, values: &[f64]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(values.len() * dtype.size());
+    match dtype {
+        DType::F32 => values.iter().for_each(|&v| out.extend_from_slice(&(v as f32).to_le_bytes())),
+        DType::F16 => values.iter().for_each(|&v| out.extend_from_slice(&f16::from_f64(v).to_le_bytes())),
+        DType::BF16 => values.iter().for_each(|&v| out.extend_from_slice(&bf16::from_f64(v).to_le_bytes())),
+        other => return Err(Error::DType(format!("f64_to_raw: {other} is not a float dtype"))),
+    }
+    Ok(out)
+}
+
 /// Decode little-endian raw integer bytes into i64.
 pub fn raw_to_i64(dtype: DType, bytes: &[u8]) -> Result<Vec<i64>> {
     let chunks = bytes.chunks_exact(dtype.size());

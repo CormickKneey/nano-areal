@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use archon_core::backend::{AttnMask, Backend, BinaryOp, ReduceOp, UnaryOp};
 use archon_core::host::{HostData, raw_to_f32, raw_to_i64};
+use archon_core::quant::{QuantSpec, dequantize_host};
 use archon_core::shape::{broadcast_shapes, numel, strides};
 use archon_core::{DType, Error, Result};
 use half::{bf16, f16};
@@ -190,7 +191,8 @@ impl Backend for Reference {
         if t.dtype.is_float() {
             return Err(err(format!("to_host_i32 on {}", t.dtype)));
         }
-        Ok(t.data.iter().map(|&x| x as i32).collect())
+        // Through i64 so U32 values wrap (bit-for-bit) instead of saturating.
+        Ok(t.data.iter().map(|&x| x as i64 as i32).collect())
     }
 
     fn shape(t: &CpuTensor) -> Vec<usize> {
@@ -498,6 +500,42 @@ impl Backend for Reference {
             }
         }
         Ok(CpuTensor::rounded(q.shape.clone(), q.dtype, data))
+    }
+
+    fn dequantize(w: &CpuTensor, scales: &CpuTensor, biases: &CpuTensor, spec: QuantSpec) -> Result<CpuTensor> {
+        let k = spec.check((&w.shape, w.dtype), (&scales.shape, scales.dtype), (&biases.shape, biases.dtype))?;
+        let words: Vec<u32> = w.data.iter().map(|&x| x as u32).collect();
+        // Float values are exactly representable in f32 for every float dtype.
+        let f32s = |t: &CpuTensor| t.data.iter().map(|&x| x as f32).collect::<Vec<_>>();
+        let values = dequantize_host(spec, &words, &f32s(scales), &f32s(biases), k)?;
+        let mut shape = scales.shape.clone();
+        *shape.last_mut().expect("checked rank") = k;
+        Ok(CpuTensor::rounded(shape, scales.dtype, values))
+    }
+
+    /// Defined as `linear(x, dequantize(w))`: weights rounded to the scales
+    /// dtype, then one exact dot product per output rounded once.
+    fn quantized_matmul(
+        x: &CpuTensor,
+        w: &CpuTensor,
+        scales: &CpuTensor,
+        biases: &CpuTensor,
+        spec: QuantSpec,
+    ) -> Result<CpuTensor> {
+        if x.dtype != scales.dtype {
+            return Err(err(format!("quantized_matmul x {} vs scales {}", x.dtype, scales.dtype)));
+        }
+        Self::linear(x, &Self::dequantize(w, scales, biases, spec)?, None)
+    }
+
+    fn quantized_gather(
+        w: &CpuTensor,
+        scales: &CpuTensor,
+        biases: &CpuTensor,
+        ids: &CpuTensor,
+        spec: QuantSpec,
+    ) -> Result<CpuTensor> {
+        Self::dequantize(&Self::gather(w, ids)?, &Self::gather(scales, ids)?, &Self::gather(biases, ids)?, spec)
     }
 }
 
