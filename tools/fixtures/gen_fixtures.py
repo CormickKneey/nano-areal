@@ -5,6 +5,7 @@
 #   "torch==2.16.*",
 #   "safetensors>=0.6",
 #   "numpy>=2",
+#   "pillow==13.*",
 # ]
 # ///
 """Generate golden fixtures from HF transformers.
@@ -132,15 +133,9 @@ def build_case(gen: torch.Generator, cfg: Qwen3VLConfig, parts: list) -> dict:
     return dict(ids=ids, media=media)
 
 
-@torch.no_grad()
-def run_case(model, cfg, case: dict, decode_tokens: list[int]) -> tuple[dict[str, torch.Tensor], int]:
-    prompt_len = len(case["ids"])
-    ids = torch.tensor([case["ids"] + decode_tokens])
-    mm_type = torch.zeros_like(ids, dtype=torch.int32)
-    mm_type[ids == cfg.image_token_id] = 1
-    mm_type[ids == cfg.video_token_id] = 2
-    images = [m for m in case["media"] if m["modality"] == "image"]
-    videos = [m for m in case["media"] if m["modality"] == "video"]
+def media_kwargs(media: list[dict]) -> dict[str, torch.Tensor]:
+    images = [m for m in media if m["modality"] == "image"]
+    videos = [m for m in media if m["modality"] == "video"]
     kw = {}
     if images:
         kw["pixel_values"] = torch.cat([m["pixels"] for m in images])
@@ -148,6 +143,35 @@ def run_case(model, cfg, case: dict, decode_tokens: list[int]) -> tuple[dict[str
     if videos:
         kw["pixel_values_videos"] = torch.cat([m["pixels"] for m in videos])
         kw["video_grid_thw"] = torch.tensor([m["grid"] for m in videos])
+    return kw
+
+
+def mm_types(cfg, ids: torch.Tensor) -> torch.Tensor:
+    mm_type = torch.zeros_like(ids, dtype=torch.int32)
+    mm_type[ids == cfg.image_token_id] = 1
+    mm_type[ids == cfg.video_token_id] = 2
+    return mm_type
+
+
+@torch.no_grad()
+def greedy(model, cfg, case: dict, n: int) -> list[int]:
+    """`n` argmax tokens after the prompt (full forward per step, no cache)."""
+    ids, kw = list(case["ids"]), media_kwargs(case["media"])
+    for _ in range(n):
+        t = torch.tensor([ids])
+        logits = model(input_ids=t, mm_token_type_ids=mm_types(cfg, t), use_cache=False, **kw).logits
+        ids.append(int(logits[0, -1].argmax()))
+    return ids[len(case["ids"]) :]
+
+
+@torch.no_grad()
+def run_case(model, cfg, case: dict, decode_tokens: list[int]) -> tuple[dict[str, torch.Tensor], int]:
+    prompt_len = len(case["ids"])
+    ids = torch.tensor([case["ids"] + decode_tokens])
+    mm_type = mm_types(cfg, ids)
+    images = [m for m in case["media"] if m["modality"] == "image"]
+    videos = [m for m in case["media"] if m["modality"] == "video"]
+    kw = media_kwargs(case["media"])
 
     out: dict[str, torch.Tensor] = {"input_ids": ids[0].to(torch.int32)}
     # Media in order of appearance, each with its own encoder outputs.
@@ -253,9 +277,12 @@ def gen_real_qwen3_vl(checkpoint: Path, layers: int, out_dir: Path, attn: str = 
     ).eval()
     cfg_json = real_cases.truncated_config(checkpoint, layers)
     results = []
-    for case in real_cases.build_cases(cfg_json):
+    for case in real_cases.build_cases(cfg_json) + real_cases.request_cases(cfg_json):
         media = [dict(m, pixels=torch.from_numpy(m["pixels"])) for m in case["media"]]
-        tensors, _ = run_case(model, model.config, dict(ids=case["ids"], media=media), case["decode"])
+        torch_case = dict(ids=case["ids"], media=media)
+        if "request" in case:
+            case["decode"] = greedy(model, model.config, torch_case, real_cases.GREEDY_TOKENS)
+        tensors, _ = run_case(model, model.config, torch_case, case["decode"])
         results.append((case, {k: v.contiguous().numpy() for k, v in tensors.items()}))
         print(f"  {case['name']}: {len(case['ids'])} + {len(case['decode'])} tokens")
     real_cases.write_fixture(

@@ -32,7 +32,6 @@ specification of the resize step.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import platform
 import shutil
@@ -50,7 +49,7 @@ from torchvision.transforms.v2 import functional as tvF
 from transformers import AutoImageProcessor, AutoProcessor
 from transformers.image_transforms import convert_to_rgb
 
-from real_cases import checkpoint_info, sha256
+from real_cases import checkpoint_info, f32_sha256, normalize_pil, normalize_torch, patchify, sha256
 
 SEED = 20270113
 PROCESSOR_FILES = [
@@ -291,35 +290,6 @@ def tv_resize(frames: np.ndarray, hw: tuple[int, int]) -> np.ndarray:
 
 def pil_resize(frame: np.ndarray, hw: tuple[int, int]) -> np.ndarray:
     return np.asarray(Image.fromarray(frame).resize((hw[1], hw[0]), resample=Image.Resampling.BICUBIC))
-
-
-def normalize_torch(u8: np.ndarray) -> np.ndarray:
-    """Torchvision backend: rescale and normalize fused into (x - 127.5) / 127.5."""
-    c = np.float32(127.5)
-    return (u8.astype(np.float32) - c) / c
-
-
-def normalize_pil(u8: np.ndarray) -> np.ndarray:
-    """PIL backend: f64 rescale by 1/255, cast to f32, then (x - 0.5) / 0.5."""
-    x = (u8.astype(np.float64) * (1 / 255)).astype(np.float32)
-    return (x - np.float32(0.5)) / np.float32(0.5)
-
-
-def patchify(frames: np.ndarray, patch: int, temporal: int, merge: int) -> tuple[np.ndarray, list[int]]:
-    """(T, H, W, C) f32 -> (gt*gh*gw, C*temporal*patch*patch); pads T by
-    repeating the last frame (a single image is repeated `temporal` times)."""
-    t, h, w, c = frames.shape
-    if t % temporal:
-        frames = np.concatenate([frames, np.repeat(frames[-1:], temporal - t % temporal, 0)])
-    t = frames.shape[0]
-    gt, gh, gw = t // temporal, h // patch, w // patch
-    x = frames.transpose(0, 3, 1, 2).reshape(gt, temporal, c, gh // merge, merge, patch, gw // merge, merge, patch)
-    x = x.transpose(0, 3, 6, 4, 7, 2, 1, 5, 8)
-    return np.ascontiguousarray(x.reshape(gt * gh * gw, c * temporal * patch * patch)), [gt, gh, gw]
-
-
-def f32_sha256(x: np.ndarray) -> str:
-    return hashlib.sha256(np.ascontiguousarray(x, dtype="<f4").tobytes()).hexdigest()
 
 
 def strip(frames: np.ndarray) -> np.ndarray:

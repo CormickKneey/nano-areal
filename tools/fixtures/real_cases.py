@@ -1,9 +1,17 @@
 """Shared case construction and output for real-checkpoint fixtures.
 
-Numpy only, so every oracle (HF transformers via `gen_fixtures.py
+Numpy + Pillow only, so every oracle (HF transformers via `gen_fixtures.py
 --checkpoint`, mlx-vlm via `gen_mlx_fixtures.py`) sees identical token ids and
-pixel patches. Fixtures reference the checkpoint by path instead of copying
-weights and are written under `fixtures/hf/` (gitignored).
+pixel patches. Two kinds of cases:
+
+* synthetic (`build_cases`): random ordinary-text ids and uniform patches,
+  shaped like the tiny fixtures, followed by random decode tokens;
+* requests (`request_cases`): chats of the processor fixture with real media —
+  HF's `input_ids`, and HF's pixel values re-derived bit-exactly from the
+  recorded resized frames — followed by the oracle's own greedy continuation.
+
+Fixtures reference the checkpoint by path instead of copying weights and are
+written under `fixtures/hf/` (gitignored).
 """
 
 from __future__ import annotations
@@ -15,6 +23,7 @@ from pathlib import Path
 
 import numpy as np
 import safetensors.numpy
+from PIL import Image
 
 SEED = 20270113
 # Same structure as the tiny fixtures: (text run length) or (kind, (t, h, w)).
@@ -26,6 +35,17 @@ SPECS: dict[str, list] = {
     "image_video": [2, ("image", (1, 4, 8)), 3, ("video", (2, 4, 4)), 4],
 }
 DECODE_TOKENS = 3
+
+# Processor-fixture chats run as model cases (single image, two images, video,
+# image + sampled video), each continued greedily by the oracle.
+PROCESSOR_FIXTURE = "processor/qwen3-vl"
+REQUESTS = {
+    "request_image": "image",
+    "request_two_images": "two_images_vision_id",
+    "request_video": "video",
+    "request_image_video": "system_list_image_sampled_video",
+}
+GREEDY_TOKENS = 8
 
 
 def checkpoint_info(path: Path) -> dict:
@@ -98,6 +118,66 @@ def build_cases(cfg: dict) -> list[dict]:
     return cases
 
 
+def normalize_torch(u8: np.ndarray) -> np.ndarray:
+    """HF torchvision backend: rescale and normalize fused into (x - 127.5) / 127.5."""
+    c = np.float32(127.5)
+    return (u8.astype(np.float32) - c) / c
+
+
+def normalize_pil(u8: np.ndarray) -> np.ndarray:
+    """HF PIL backend: f64 rescale by 1/255, cast to f32, then (x - 0.5) / 0.5."""
+    x = (u8.astype(np.float64) * (1 / 255)).astype(np.float32)
+    return (x - np.float32(0.5)) / np.float32(0.5)
+
+
+def patchify(frames: np.ndarray, patch: int, temporal: int, merge: int) -> tuple[np.ndarray, list[int]]:
+    """(T, H, W, C) f32 -> (gt*gh*gw, C*temporal*patch*patch); pads T by
+    repeating the last frame (a single image is repeated `temporal` times)."""
+    t, h, w, c = frames.shape
+    if t % temporal:
+        frames = np.concatenate([frames, np.repeat(frames[-1:], temporal - t % temporal, 0)])
+    t = frames.shape[0]
+    gt, gh, gw = t // temporal, h // patch, w // patch
+    x = frames.transpose(0, 3, 1, 2).reshape(gt, temporal, c, gh // merge, merge, patch, gw // merge, merge, patch)
+    x = x.transpose(0, 3, 6, 4, 7, 2, 1, 5, 8)
+    return np.ascontiguousarray(x.reshape(gt * gh * gw, c * temporal * patch * patch)), [gt, gh, gw]
+
+
+def f32_sha256(x: np.ndarray) -> str:
+    return hashlib.sha256(np.ascontiguousarray(x, dtype="<f4").tobytes()).hexdigest()
+
+
+def request_cases(cfg: dict) -> list[dict]:
+    """`REQUESTS` from the processor fixture: HF `input_ids`, pixel values
+    rebuilt from the recorded resized frames (default torchvision backend) and
+    checked against the recorded sha256. `decode` is left to the oracle."""
+    root = Path(__file__).resolve().parents[2] / "fixtures" / PROCESSOR_FIXTURE
+    fx = json.loads((root / "cases.json").read_text())
+    vc = cfg["vision_config"]
+    patch, temporal, merge = vc["patch_size"], vc["temporal_patch_size"], vc["spatial_merge_size"]
+    chats = {c["name"]: c for c in fx["chats"]}
+    by_kind = {
+        "image": {c["name"]: c for c in fx["images"] if c["backend"] == "torchvision"},
+        "video": {c["name"]: c for c in fx["videos"]},
+    }
+    cases = []
+    for name, chat_name in REQUESTS.items():
+        chat = chats[chat_name]
+        media = []
+        for ref in chat["media"]:
+            kind, ref_name = ref.split(":")
+            mc = by_kind[kind][ref_name]
+            h, w = mc["resized_hw"]
+            frames = np.asarray(Image.open(root / "media" / mc["resized"]).convert("RGB")).reshape(-1, h, w, 3)
+            pixels, grid = patchify(normalize_torch(frames), patch, temporal, merge)
+            if grid != mc["grid"] or f32_sha256(pixels) != mc["pixel_values_sha256"]:
+                raise SystemExit(f"{name}: {ref} does not reproduce the processor fixture's pixel values")
+            media.append(dict(modality=kind, grid=grid, pixels=pixels))
+        request = dict(fixture=PROCESSOR_FIXTURE, chat=chat_name)
+        cases.append(dict(name=name, ids=list(chat["input_ids"]), media=media, request=request))
+    return cases
+
+
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -110,7 +190,9 @@ def write_fixture(
     generator: dict,
     results: list[tuple[dict, dict[str, np.ndarray]]],
 ) -> None:
-    """`results`: (case from `build_cases`, output tensors) per case."""
+    """`results`: (case from `build_cases` / `request_cases` with `decode`
+    filled, output tensors) per case. Request cases record their chat and
+    `decode: greedy` (the decode tokens are the oracle's argmax)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     for old in out_dir.glob("case_*.safetensors"):
         old.unlink()
@@ -120,15 +202,16 @@ def write_fixture(
         path = out_dir / f"case_{case['name']}.safetensors"
         safetensors.numpy.save_file({k: np.ascontiguousarray(v) for k, v in tensors.items()}, path)
         prompt_len = len(case["ids"])
-        cases.append(
-            dict(
-                name=case["name"],
-                file=path.name,
-                prompt_len=prompt_len,
-                total_len=prompt_len + len(case["decode"]),
-                media=[dict(modality=m["modality"], grid=m["grid"]) for m in case["media"]],
-            )
+        entry = dict(
+            name=case["name"],
+            file=path.name,
+            prompt_len=prompt_len,
+            total_len=prompt_len + len(case["decode"]),
+            media=[dict(modality=m["modality"], grid=m["grid"]) for m in case["media"]],
         )
+        if "request" in case:
+            entry.update(request=case["request"], decode="greedy")
+        cases.append(entry)
     files = sorted(p for p in out_dir.iterdir() if p.name != "MANIFEST.json")
     manifest = dict(
         family=family,

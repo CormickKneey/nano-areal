@@ -77,11 +77,35 @@ with `sdpa` instead of `eager` attention moves media by 3.4e-4 and logits by
 | media embeddings | 3e-3 | 1e-3 |
 | logits | 2e-2 | 1e-3 |
 
-| Qwen3-VL-4B fixture (MLX, M5 Pro) | max \|err\| | text / decode rows |
-|---|---:|---:|
-| bf16 vs HF, 4 text layers | 3.8e-3 | ≤ 1.0e-4 |
-| 4-bit vs mlx-vlm, 4 text layers | 1.3e-3 | ≤ 7.5e-5 |
-| 4-bit vs mlx-vlm, all 36 layers | 6.5e-3 | ≤ 7.5e-5 |
+Besides the synthetic cases (random pixels, random decode ids), real
+fixtures carry **request cases**: the image / two-image / video /
+image+video chats of the processor fixture (§2b), i.e. real media at real
+resolutions (84–185 prompt tokens), continued by the oracle's own 8-token
+greedy decode. Two extra checks per request case:
+
+- `<case>: request` — the prompt ids equal the processor fixture's HF
+  `input_ids` for that chat, and every media item's grid and f32 pixel-value
+  sha256 equal HF's (exact). With §2b this chains raw request → archon
+  processor → model → logits end to end.
+- `<case>: greedy` — archon's argmax at every decode step equals the oracle's
+  token, except ties: steps where the oracle's own margin to the runner-up is
+  within twice the logits tolerance (4 of 96 steps across the three fixtures;
+  the rest have margins 0.1–20). A decode token the oracle's logits clearly do
+  not pick fails the fixture itself.
+
+| Qwen3-VL-4B fixture (MLX, M5 Pro) | max \|err\| | media rows (worst) | prefill-last / decode / packed | greedy |
+|---|---:|---:|---:|---:|
+| bf16 vs HF, 4 text layers | 3.8e-3 | synthetic `image` | ≤ 1.2e-4 | 32/32 |
+| 4-bit vs mlx-vlm, 4 text layers | 1.3e-3 | synthetic `image` | ≤ 6.7e-5 | 32/32 |
+| 4-bit vs mlx-vlm, all 36 layers | 1.3e-2 | `request_two_images` | ≤ 4.7e-4 | 32/32 |
+
+The worst rows are always media-placeholder rows (whose logits are never
+sampled), as isolated outliers: on the 36-layer two-image request one row
+reaches 1.3e-2 and the next worst 4.5e-3, while every non-media row stays
+≤ 1.5e-3 (|logit| ~30). mlx-vlm itself is shape-stable here (prompt-only vs
+full-sequence forward: identical rows, ≤ 3.3e-3 on the video request), so this
+is archon-vs-oracle summation order on near-cancelling media rows, consistent
+with the `sdpa`-vs-`eager` floor above.
 
 ## 2a. Checkpoint dialects (`archon_core::WeightNaming`)
 

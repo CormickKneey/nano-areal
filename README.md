@@ -96,7 +96,7 @@ archon M1 引擎的目标是逐档不差于两者较优值。
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
 | **M0 探针** | workspace、mlx-c FFI（macOS 26.2 SDK / NAX）、autograd·custom VJP·compile 探针、tiny Qwen3-VL 在 reference + MLX 对齐 HF、基线测量 | 完成 |
-| M1 多模态引擎 | ViT + M-RoPE + DeepStack + 4bit 语言塔、paged KV、含媒体的连续批处理、前缀缓存、OpenAI/Anthropic SSE | 进行中：M1.1 量化与真实权重完成；M1.2 处理器（图像/视频/模板/token ids）对 HF 逐位一致 |
+| M1 多模态引擎 | ViT + M-RoPE + DeepStack + 4bit 语言塔、paged KV、含媒体的连续批处理、前缀缓存、OpenAI/Anthropic SSE | 进行中：M1.1 量化与真实权重完成；M1.2 完成——处理器（图像/视频/模板/token ids）对 HF 逐位一致，真实媒体请求端到端 logits/greedy 对 HF(bf16) 与 mlx-vlm(4bit) 一致 |
 | M2 训推一体 | QLoRA 共享基座、backward、4 种 loss、AdamW、adapter 热切换、exact 模式 | |
 | M3 RL 运行时 | 轨迹存储、推理优先时分调度、off-policy、partial rollout | |
 | M4 mini-skydive | Rust 智能体、回放环境、执行器、在线 RL 无重启 | |

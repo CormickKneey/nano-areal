@@ -2,7 +2,8 @@
 
 The 4-bit contract (plan decision 6): archon on the quantized weights must
 match mlx-vlm on the same weights. Same cases as the HF real-checkpoint
-fixtures (`real_cases.py`); text tower truncated to `--layers`. Runs in the
+fixtures (`real_cases.py`: synthetic cases + real-media requests continued
+greedily by mlx-vlm); text tower truncated to `--layers`. Runs in the
 mlx-vlm benchmark venv (not a uv script: mlx-vlm pins its own mlx):
 
     ~/.cache/nano-areal-bench/venv-mlxvlm/bin/python tools/fixtures/gen_mlx_fixtures.py \\
@@ -32,10 +33,9 @@ def f32(a: mx.array) -> np.ndarray:
     return np.array(a.astype(mx.float32))
 
 
-def run_case(model, case: dict) -> dict[str, np.ndarray]:
-    ids = mx.array([case["ids"] + case["decode"]])
-    images = [m for m in case["media"] if m["modality"] == "image"]
-    videos = [m for m in case["media"] if m["modality"] == "video"]
+def media_kwargs(media: list[dict]) -> dict[str, mx.array]:
+    images = [m for m in media if m["modality"] == "image"]
+    videos = [m for m in media if m["modality"] == "video"]
     kw = {}
     if images:
         kw["pixel_values"] = mx.array(np.concatenate([m["pixels"] for m in images]))
@@ -43,6 +43,22 @@ def run_case(model, case: dict) -> dict[str, np.ndarray]:
     if videos:
         kw["pixel_values_videos"] = mx.array(np.concatenate([m["pixels"] for m in videos]))
         kw["video_grid_thw"] = mx.array([m["grid"] for m in videos])
+    return kw
+
+
+def greedy(model, case: dict, n: int) -> list[int]:
+    """`n` argmax tokens after the prompt (full forward per step, no cache)."""
+    ids = list(case["ids"])
+    for _ in range(n):
+        kw = media_kwargs(case["media"])
+        res = model(mx.array([ids]), pixel_values=kw.pop("pixel_values", None), **kw)
+        ids.append(int(mx.argmax(getattr(res, "logits", res)[0, -1]).item()))
+    return ids[len(case["ids"]) :]
+
+
+def run_case(model, case: dict) -> dict[str, np.ndarray]:
+    ids = mx.array([case["ids"] + case["decode"]])
+    kw = media_kwargs(case["media"])
 
     out: dict[str, np.ndarray] = {"input_ids": np.array(ids[0]).astype(np.int32)}
     vision_dtype = model.vision_tower.patch_embed.proj.weight.dtype
@@ -83,7 +99,9 @@ def main() -> None:
 
     cfg_json = real_cases.truncated_config(args.checkpoint, args.layers)
     results = []
-    for case in real_cases.build_cases(cfg_json):
+    for case in real_cases.build_cases(cfg_json) + real_cases.request_cases(cfg_json):
+        if "request" in case:
+            case["decode"] = greedy(model, case, real_cases.GREEDY_TOKENS)
         results.append((case, run_case(model, case)))
         print(f"  {case['name']}: {len(case['ids'])} + {len(case['decode'])} tokens")
     real_cases.write_fixture(

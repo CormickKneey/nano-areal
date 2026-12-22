@@ -5,6 +5,11 @@
 //! The same logits must also come out of the serving paths: prefill + one
 //! token decode steps, chunked prefill split inside media spans, and packed
 //! multi-sequence steps mixing prefill and decode across all cases.
+//!
+//! Real-checkpoint fixtures also carry *request* cases: processor-fixture
+//! chats with real media (`<case>: request` proves the inputs are exactly
+//! HF's processor output, which the processor suite proves archon
+//! reproduces), continued by the oracle's greedy decode (`<case>: greedy`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -66,6 +71,29 @@ pub struct CaseSpec {
     pub prompt_len: usize,
     pub total_len: usize,
     pub media: Vec<MediaMeta>,
+    /// The processor-fixture chat whose HF output this case's prompt is.
+    #[serde(default)]
+    pub request: Option<RequestRef>,
+    #[serde(default)]
+    pub decode: DecodeKind,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct RequestRef {
+    /// Processor fixture, relative to `fixtures/`.
+    pub fixture: String,
+    pub chat: String,
+}
+
+/// How a case's decode tokens were chosen.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DecodeKind {
+    /// Random ordinary-text ids (teacher forcing only).
+    #[default]
+    Random,
+    /// The oracle's argmax continuation: archon's argmax must agree.
+    Greedy,
 }
 
 impl Manifest {
@@ -162,6 +190,9 @@ pub fn check_model<B: Backend>(dir: &Path, model: &dyn Model<B>, tol: FixtureTol
         let tokens: Vec<u32> = ids.iter().map(|&t| t as u32).collect();
         let n = spec.total_len;
         let c = &spec.name;
+        if let Some(req) = &spec.request {
+            check_request(&mut report, c, req, &tokens[..spec.prompt_len.min(tokens.len())], &store, &spec.media)?;
+        }
 
         // Host-side layout.
         let layout = model.layout(&tokens, &spec.media)?;
@@ -236,6 +267,9 @@ pub fn check_model<B: Backend>(dir: &Path, model: &dyn Model<B>, tol: FixtureTol
         let mut cache = DenseKvCache::<B>::new(layers);
         let got = step(&mut cache, 0, n, LogitsRows::All)?.unwrap_or_default();
         report.compare(format!("{c}: logits full"), &got, &rows(l, 0, n), tol.logits);
+        if l.spec.decode == DecodeKind::Greedy {
+            check_greedy(&mut report, l, &got, vocab, tol.logits);
+        }
 
         // Prefill (last row) + one-token decode steps.
         let mut cache = DenseKvCache::<B>::new(layers);
@@ -263,6 +297,111 @@ pub fn check_model<B: Backend>(dir: &Path, model: &dyn Model<B>, tol: FixtureTol
 
     check_packed(model, &loaded, vocab, tol, &mut report)?;
     Ok(report)
+}
+
+/// The case's prompt ids and media pixels are exactly the processor fixture's
+/// HF output for `req.chat` (ids, grids, pixel-value sha256).
+fn check_request(
+    report: &mut Report,
+    c: &str,
+    req: &RequestRef,
+    prompt: &[u32],
+    store: &SafetensorsStore,
+    media: &[MediaMeta],
+) -> Result<()> {
+    let exact = Tol::new(0.0, 0.0);
+    match request_mismatch(req, prompt, store, media)? {
+        None => report.pass(format!("{c}: request"), 0.0, exact),
+        Some(why) => report.fail(format!("{c}: request"), f32::INFINITY, exact, why),
+    }
+    Ok(())
+}
+
+fn request_mismatch(
+    req: &RequestRef,
+    prompt: &[u32],
+    store: &SafetensorsStore,
+    media: &[MediaMeta],
+) -> Result<Option<String>> {
+    let want = match crate::processor::request_inputs(&crate::fixture_dir(&req.fixture), &req.chat) {
+        Ok(want) => want,
+        Err(e) => return Ok(Some(format!("{}/{}: {e}", req.fixture, req.chat))),
+    };
+    if prompt != want.ids {
+        let (n, m) = (prompt.len(), want.ids.len());
+        return Ok(Some(format!("prompt ids differ from {}/{} ({n} vs {m})", req.fixture, req.chat)));
+    }
+    if media.len() != want.media.len() {
+        return Ok(Some(format!("{} media vs {}", media.len(), want.media.len())));
+    }
+    for (i, (meta, (grid, sha))) in media.iter().zip(&want.media).enumerate() {
+        if meta.grid != *grid {
+            return Ok(Some(format!("media {i} grid {:?} vs {grid:?}", meta.grid)));
+        }
+        let (_, pixels) = read_f32(store, &format!("media.{i}.pixels"))?;
+        if crate::processor::f32_sha256(&pixels) != *sha {
+            return Ok(Some(format!("media {i} pixel values differ (sha256)")));
+        }
+    }
+    Ok(None)
+}
+
+/// archon's argmax reproduces the oracle's greedy decode tokens.
+fn check_greedy<B: Backend>(report: &mut Report, l: &Loaded<B>, got: &[f32], vocab: usize, tol: Tol) {
+    let name = format!("{}: greedy", l.spec.name);
+    let exact = Tol::new(0.0, 0.0);
+    match greedy_mismatches(&l.tokens, l.spec.prompt_len, &l.logits, got, vocab, tol) {
+        Err(why) => report.fail(name, f32::INFINITY, exact, why),
+        Ok(g) if g.differ.is_empty() => report.pass(name, 0.0, exact),
+        Ok(g) => report.fail(
+            name,
+            f32::INFINITY,
+            exact,
+            format!("decode steps {:?} pick another token ({} ties)", g.differ, g.ties),
+        ),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Greedy {
+    /// Steps where the oracle's own margin is within the tolerance (unchecked).
+    ties: usize,
+    /// Decided steps (index from the prompt end) where `got` argmax differs.
+    differ: Vec<usize>,
+}
+
+/// Compare decode steps `prompt_len..tokens.len()` (row `k - 1` predicts
+/// token `k`). A step is a tie when the oracle's margin between its token and
+/// the runner-up is within twice the tolerance; `Err` when the oracle's logits
+/// clearly pick another token (an inconsistent fixture).
+fn greedy_mismatches(
+    tokens: &[u32],
+    prompt_len: usize,
+    want: &[f32],
+    got: &[f32],
+    vocab: usize,
+    tol: Tol,
+) -> std::result::Result<Greedy, String> {
+    let argmax = |row: &[f32]| row.iter().enumerate().fold(0, |b, (j, &v)| if v > row[b] { j } else { b });
+    let mut g = Greedy { ties: 0, differ: vec![] };
+    for k in prompt_len.max(1)..tokens.len() {
+        let target = tokens[k] as usize;
+        let (want, got) =
+            (&want[(k - 1) * vocab..k * vocab], got.get((k - 1) * vocab..k * vocab).ok_or("missing logits rows")?);
+        let runner =
+            want.iter().enumerate().filter(|&(j, _)| j != target).fold(f32::NEG_INFINITY, |m, (_, &v)| m.max(v));
+        let margin = want[target] - runner;
+        let bound = 2.0 * (tol.atol + tol.rtol * want[target].abs().max(runner.abs()));
+        if margin < -bound {
+            return Err(format!("fixture: oracle logits do not pick decode token {k}"));
+        }
+        if margin <= bound {
+            g.ties += 1;
+        } else if argmax(got) != target {
+            g.differ.push(k - prompt_len);
+        }
+    }
+    Ok(g)
 }
 
 /// Continuous batching: case `i` joins at step `i` (prefill) while earlier
@@ -327,4 +466,26 @@ fn check_packed<B: Backend>(
         report.compare(format!("{}: logits packed batch", l.spec.name), &got[i], &want[i], tol.logits);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn greedy_checks_decided_steps_and_skips_ties() {
+        let tol = Tol::new(0.1, 0.0);
+        // Prompt [0, 0]; decode tokens 1 (decided), 2 (oracle tie with 0), 0.
+        let tokens = [0, 0, 1, 2, 0];
+        let want = [
+            0.0, 0.0, 0.0, /* -> 1 */ 0.0, 5.0, 0.0, /* -> 2 */ 1.0, 0.0, 1.1, /* -> 0 */ 3.0, 0.0, 0.0,
+        ];
+        let rows = |r: [[f32; 3]; 3]| [[0.0; 3]].iter().chain(&r).flatten().copied().collect::<Vec<_>>();
+        let same = rows([[0.0, 5.0, 0.0], [1.0, 0.0, 0.0], [3.0, 0.0, 0.0]]);
+        assert_eq!(greedy_mismatches(&tokens, 2, &want, &same, 3, tol), Ok(Greedy { ties: 1, differ: vec![] }));
+        let off = rows([[0.0, 5.0, 0.0], [1.0, 0.0, 0.0], [0.0, 3.0, 0.0]]);
+        assert_eq!(greedy_mismatches(&tokens, 2, &want, &off, 3, tol), Ok(Greedy { ties: 1, differ: vec![2] }));
+        let bad_fixture = [&want[..9], &[0.0, 3.0, 0.0]].concat();
+        assert!(greedy_mismatches(&tokens, 2, &bad_fixture, &same, 3, tol).is_err());
+    }
 }

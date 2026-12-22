@@ -42,7 +42,8 @@ cargo run --release -p archon-cli -- parity --suite processor -v   # processor c
 cargo run --release -p archon-cli -- bench table bench/results/m0/*.json   # baseline report
 uv run tools/fixtures/gen_fixtures.py --out fixtures            # regenerate fixtures
 uv run tools/fixtures/gen_processor_fixtures.py --checkpoint <hf snapshot> --out fixtures/processor/qwen3-vl
-# real-checkpoint fixtures (see docs/CONTRACTS.md §2), then check one:
+# real-checkpoint fixtures (see docs/CONTRACTS.md §2; their request cases read
+# fixtures/processor/qwen3-vl, so regenerate that first), then check one:
 uv run tools/fixtures/gen_fixtures.py --checkpoint <hf snapshot> --layers 4 --out fixtures/hf/qwen3-vl-4b-l4
 ~/.cache/nano-areal-bench/venv-mlxvlm/bin/python tools/fixtures/gen_mlx_fixtures.py \
     --checkpoint <mlx-community snapshot> --layers 4 --out fixtures/hf/qwen3-vl-4b-4bit-l4
@@ -78,7 +79,10 @@ cargo run --release -p archon-cli -- parity --suite model --fixture fixtures/hf/
   `processor::check_fixture` must pass, plus flaws for anything new.
 - **Processor fixtures own the processor cases**: each case is asserted once,
   in `archon-conformance`; crate tests cover only intermediate stages
-  (resize kernels, decode, resized frames, frame indices).
+  (resize kernels, decode, resized frames, frame indices). Real-checkpoint
+  model fixtures reuse those chats as request cases (`real_cases.REQUESTS`)
+  and the model suite checks the link (`<case>: request`), so changing a
+  processor chat means regenerating the `fixtures/hf/*` fixtures too.
 - **Model code is written once**, generic over `B: Backend`; no backend-specific
   code in `archon-models`/`archon-nn`.
 - **Flaws**: each new contract gets a deliberately broken variant in

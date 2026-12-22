@@ -270,9 +270,43 @@ fn render_options(case: &Value) -> RenderOptions {
     RenderOptions { tools, add_generation_prompt, kwargs, ..Default::default() }
 }
 
+/// HF's tensors for one processor-fixture chat (the model suite's request
+/// cases link to these).
+pub struct RequestInputs {
+    pub ids: Vec<u32>,
+    /// Per media item in prompt order: grid and sha256 of the f32 pixel values.
+    pub media: Vec<([usize; 3], String)>,
+}
+
+pub fn request_inputs(dir: &Path, chat: &str) -> Result<RequestInputs> {
+    let f = Fixture { dir: dir.to_path_buf(), cases: read_json(&dir.join("cases.json"))? };
+    let case = f.find("chats", chat)?;
+    let ids = case["input_ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(|x| x as u32).collect();
+    let mut media = vec![];
+    for r in case["media"].as_array().map_or(&[][..], Vec::as_slice) {
+        let (kind, id) = str(r)?.split_once(':').ok_or_else(|| Error::config(format!("media ref {r}")))?;
+        // Chats run HF's default (torchvision) image backend.
+        let found = f
+            .list(&format!("{kind}s"))
+            .iter()
+            .find(|c| c["name"] == id && c["backend"].as_str().is_none_or(|b| b == "torchvision"));
+        let c = found.ok_or_else(|| Error::config(format!("no {kind} case {id:?}")))?;
+        let grid = usizes(&c["grid"])
+            .and_then(|g| <[usize; 3]>::try_from(g).ok())
+            .ok_or_else(|| Error::config(format!("{id}: grid")))?;
+        media.push((grid, str(&c["pixel_values_sha256"])?.to_string()));
+    }
+    Ok(RequestInputs { ids, media })
+}
+
 fn sha256(t: &HostTensor) -> String {
+    f32_sha256(&t.data)
+}
+
+/// sha256 of f32 values as little-endian bytes (the fixtures' pixel hash).
+pub fn f32_sha256(data: &[f32]) -> String {
     let mut h = Sha256::new();
-    for x in &t.data {
+    for x in data {
         h.update(x.to_le_bytes());
     }
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
@@ -297,4 +331,23 @@ fn num(v: &Value) -> Result<f64> {
 
 fn usizes(v: &Value) -> Option<Vec<usize>> {
     v.as_array()?.iter().map(|x| x.as_u64().map(|x| x as usize)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_inputs_use_chat_backend() {
+        let dir = crate::fixture_dir("processor/qwen3-vl");
+        let req = request_inputs(&dir, "image").unwrap();
+        let f = Fixture { cases: read_json(&dir.join("cases.json")).unwrap(), dir };
+        let sha = |backend: &str| {
+            let c = f.list("images").iter().find(|c| c["name"] == "a" && c["backend"] == backend).unwrap();
+            c["pixel_values_sha256"].as_str().unwrap().to_string()
+        };
+        assert_eq!(req.ids.len(), 84);
+        assert_eq!(req.media, vec![([1, 14, 20], sha("torchvision"))]);
+        assert_ne!(sha("torchvision"), sha("pil"));
+    }
 }
