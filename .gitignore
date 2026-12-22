@@ -29,3 +29,7 @@ codex-*-last.txt
 *.metallib
 /bench/out/
 /fixtures/hf/
+# RL run artifacts: keep config / metrics / evals, not trajectories, media or adapters
+/bench/results/**/trajectories.jsonl
+/bench/results/**/media/
+/bench/results/**/adapter/

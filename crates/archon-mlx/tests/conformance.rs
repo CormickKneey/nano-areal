@@ -100,3 +100,13 @@ fn mlx_train_suite() {
     println!("{}", report.details());
     report.assert_ok();
 }
+
+/// The RL runtime on MLX: on-policy within tolerance, bounded staleness,
+/// learning (not bit-reproducible: MLX picks kernels by shape).
+#[test]
+fn mlx_rl_suite() {
+    let settings = archon_conformance::rl::Settings::new(false);
+    let report = archon_conformance::rl::check_fixture::<Mlx>(fixture_dir("tiny-qwen3-vl"), &settings).expect("rl run");
+    println!("{}", report.details());
+    report.assert_ok();
+}

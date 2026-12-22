@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use archon_engine::{EngineHandle, MediaHash, SamplingParams};
+use archon_engine::{EngineHandle, MediaItem, SamplingParams};
 use archon_models::{GenerationConfig, Processor};
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -93,13 +93,20 @@ impl Default for ServerConfig {
     }
 }
 
+/// Header naming the episode a request belongs to (see [`Interaction::episode`]).
+pub const EPISODE_HEADER: &str = "x-archon-episode";
+
 /// One completed generation (all choices), as served.
 #[derive(Clone, Debug)]
 pub struct Interaction {
     pub id: String,
     pub dialect: Dialect,
+    /// The [`EPISODE_HEADER`] of the request: an agent's turns share it, so
+    /// a sink can chain them into one trajectory (`archon_rl::EpisodeRecorder`).
+    pub episode: Option<String>,
     pub prompt: Vec<u32>,
-    pub media: Vec<MediaHash>,
+    /// The prompt's media, in placeholder order.
+    pub media: Vec<MediaItem>,
     pub choices: Vec<ChoiceRecord>,
 }
 
@@ -149,7 +156,14 @@ impl AppState {
         SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
     }
 
-    pub(crate) fn record(&self, id: &str, dialect: Dialect, prepared: &Prepared, collector: &Collector) {
+    pub(crate) fn record(
+        &self,
+        id: &str,
+        dialect: Dialect,
+        prepared: &Prepared,
+        collector: &Collector,
+        episode: Option<&str>,
+    ) {
         let Some(sink) = &self.sink else { return };
         if collector.choices.iter().any(|c| c.end.is_none()) {
             return;
@@ -157,11 +171,19 @@ impl AppState {
         sink.record(Interaction {
             id: id.to_string(),
             dialect,
+            episode: episode.map(str::to_string),
             prompt: prepared.prompt.clone(),
-            media: prepared.media.iter().map(|m| m.hash).collect(),
+            media: prepared.media.clone(),
             choices: collector.choices.clone(),
         });
     }
+}
+
+/// The request's episode id: [`EPISODE_HEADER`] if it is non-empty
+/// visible ASCII of at most 128 bytes (anything else is ignored).
+pub(crate) fn episode(headers: &HeaderMap) -> Option<String> {
+    let v = headers.get(EPISODE_HEADER)?.to_str().ok()?;
+    (!v.is_empty() && v.len() <= 128 && v.bytes().all(|b| b.is_ascii_graphic())).then(|| v.to_string())
 }
 
 fn splitmix64(mut x: u64) -> u64 {

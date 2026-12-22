@@ -323,6 +323,13 @@ the request). The engine depends only on `archon-core`'s `Model<B>` /
   engine seed and their arrival index. Reported logprobs are
   `log_softmax(logits / T)` of the unmodified logits (T = 1 for greedy, or
   `LogprobMode::Raw`): the distribution a trainer recomputes.
+  The model's media placeholder ids (`<|image_pad|>`, `<|video_pad|>`,
+  `<|audio_pad|>`) are outside the action space: never sampled on any path
+  (masked in the adjusted row; an unadjusted or greedy draw that lands on one
+  is redrawn from the masked row with an independent Philox key — exact
+  rejection sampling), while the reported logprob stays that of the unmasked
+  distribution, like logit bias and min_tokens. A sampled placeholder would
+  be read back as media by the trainer's and the next turn's layout.
 - **Finish**: stop ids (included), eos unless `ignore_eos`, `max_tokens`, or
   `max_model_len`; KV is released at once. `abort(id)` (running or waiting)
   yields `Finished { reason: Abort }` and nothing after it; a failed forward
@@ -390,8 +397,8 @@ pipeline (`generate.rs`), so they agree token for token.
   async runtime.
 - **Lifecycle**: a client that disconnects aborts its requests (their KV is
   released). Each completed generation is offered to an `InteractionSink`
-  (prompt ids, media hashes, output tokens and logprobs) — the RL runtime's
-  recording hook.
+  (prompt ids, media, output tokens with logprobs and policy versions, and
+  the `x-archon-episode` header) — the RL runtime's recording hook.
 - **Auth**: with `--api-key`, API routes need `Authorization: Bearer` or
   `x-api-key` (compared in constant time); errors use the route's dialect.
 
@@ -449,6 +456,56 @@ fuses the LM head with the loss in `head_rows` chunks.
   steps (the trainer's GPU work interleaves with serving); a job typed for
   another backend fails instead of running.
 
+## 2g. RL runtime (`archon_rl`)
+
+One process: rollouts are tasks on the tokio runtime talking to the engine
+in-process; the trainer's micro-batches run as **idle jobs** on the engine
+thread (between engine steps, only when no request is runnable — inference
+first), then gradients + AdamW + the adapter swap as one job. Requests in
+flight across a swap continue under the new version (partial rollout).
+
+- **Trajectory**: tokens, loss mask, behavior logprob and the policy version
+  of every sampled token, media by content hash, reward, finish. Stored
+  append-only as `trajectories.jsonl` + content-addressed `media/`; replay
+  (`load_trajectories`) gives the same training samples.
+- **Staleness capacity** (AReaL): a group starts only while
+  `consumed + pending < (steps done + η + 1) · groups_per_step`,
+  `inflight < max_inflight` and fewer than `steps · groups_per_step` groups
+  have started. **Off-policy filter** at consumption (v0.2's contract): a
+  group whose oldest token version is older than `version − η` is discarded
+  whole; groups train in index order.
+- **Truncation**: `ZeroReward` (default) — a length-finished trajectory
+  trains with reward 0; `Keep`.
+- **Rewards** are computed in-process from the decoded completion
+  (`NumberMatch`, `ChoiceMatch` on the last `<answer>` tag); an agent never
+  reports its own reward.
+- **Multi-turn** (`EpisodeBuilder`, `EpisodeRecorder` as the server's
+  `InteractionSink`): a turn whose prompt extends the previous turn's prompt +
+  completion continues the same sequence (the extension is environment
+  output, mask 0); otherwise it starts a new segment. Every segment gets the
+  episode's reward.
+
+`rl::check_fixture` (`archon parity --suite rl`, tiny fixture with image /
+video tasks, toy reward = fraction of even token ids):
+
+| check | contract |
+|---|---|
+| buffer | η = 0 / 2 filter on hand-built groups |
+| truncation | `ZeroReward` zeroes only `Length` finishes; `Keep` keeps all |
+| replay | 64 stored trajectories (with media) reload to identical samples |
+| sync versions | η = 0: every trained token's version == the step |
+| sync drift | η = 0: per-step max \|behavior − trainer\| logprob 0 (exact backends), ≤ 2e-3 otherwise (MLX 5.7e-6) |
+| learning | toy reward, second half of 8 steps > first half (reference 0.729 → 0.917) |
+| reproducible | exact backends: same seed → byte-identical `trajectories.jsonl`, `media/` and adapter |
+| async | η = 1: lag ≤ 1, some group with lag ≥ 1, versions monotone within a trajectory, nothing discarded |
+
+`crates/archon-rl/tests/recorder.rs` drives two-turn episodes through the
+real HTTP server and checks the recorded trajectories against the served
+tokens. On the real 4-bit Qwen3-VL-4B with bf16 activations, MLX's
+shape-dependent kernels give behavior drift MAE 0.010–0.019 per step (max
+0.5–2.2 on rare low-probability tokens, flat over 30 CLEVR steps, ratio mean
+within 1 ± 1.2e-3) — bit-exactness on MLX is M6's exact mode.
+
 ## 3. MLX precision policy
 
 MLX ≥ 0.33 runs float32 matmuls in TF32 on Neural-Accelerator (NAX) GPUs by
@@ -483,15 +540,12 @@ leaks its blocks) plus a batch-variant backend served in exact mode, and the
 autodiff rules through `archon_train::grad::GradFlaw` (feature `flaws`:
 RMSNorm backward without the mean term, rotary backward with the forward
 rotation, SDPA backward without the softmax row term, matmul right-operand
-gradient without the transpose); each must make a suite fail on the check
-that names it.
+gradient without the transpose) and the RL runtime through
+`archon_rl::flaws::RlFlaw` (a buffer without the staleness filter, truncated
+trajectories that keep their reward); each must make a suite fail on the
+check that names it.
 
 ## 5. Planned (later milestones)
 
 - **Exact mode on MLX (M6)**: batch-invariant matmul / attention kernels so
   the §2f on-policy equality holds bit for bit on MLX too (today: reference).
-- **RL contract (M3)**: loss / advantage / truncation / version-filter cases
-  ported from v0.2.
-- **Reproducibility**: exact mode, same seed → byte-identical trajectories
-  (M1.4 already guarantees a seeded request's tokens are independent of batch
-  composition on batch-invariant backends, §2d).

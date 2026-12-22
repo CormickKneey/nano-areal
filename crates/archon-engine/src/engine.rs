@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use archon_core::{
-    Adapter, Backend, Error, KvStore, LogitsRows, MediaEmbedding, MediaInput, Model, Result, SeqChunk, SeqId,
+    Adapter, Backend, Error, KvStore, LogitsRows, MediaEmbedding, MediaInput, Modality, Model, Result, SeqChunk, SeqId,
     SequenceLayout, forward_step,
 };
 use archon_nn::{BlockHash, PagedConfig, PagedStore, PrefixHit};
@@ -99,6 +99,8 @@ pub struct Engine<B: Backend> {
     store: PagedStore<B>,
     encoder: EncodeCache<B>,
     eos: Vec<u32>,
+    /// Media placeholder ids: never sampled.
+    never: Vec<u32>,
     vocab: usize,
     max_model_len: usize,
     waiting: VecDeque<Seq<B>>,
@@ -288,8 +290,13 @@ impl<B: Backend> Engine<B> {
                 eos.push(t);
             }
         }
+        let never = [Modality::Image, Modality::Video, Modality::Audio]
+            .into_iter()
+            .filter_map(|m| spec.special.placeholder(m))
+            .collect();
         Ok(Self {
             eos,
+            never,
             vocab: spec.vocab_size,
             encoder: EncodeCache::new(cfg.encoder_cache_bytes),
             model,
@@ -769,9 +776,9 @@ impl<B: Backend> Engine<B> {
                 row.as_deref().map(|row| (row, &s.sampling, s.generated(), (s.seed, draw as u64)))
             })
             .collect();
-        let (eos, version) = (&self.eos, self.policy_version);
+        let (eos, never, version) = (&self.eos[..], &self.never[..], self.policy_version);
         let pick = |&(row, p, generated, rng): &(&[f32], &SamplingParams, usize, (u64, u64))| {
-            sample(row, p, eos, generated, rng)
+            sample(row, p, (eos, never), generated, rng)
         };
         // Rows are independent; a draw depends only on its own row and stream.
         let mut picks = match jobs.len() {

@@ -23,6 +23,7 @@ archon-media = { path = "crates/archon-media" }
 archon-engine = { path = "crates/archon-engine" }
 archon-server = { path = "crates/archon-server" }
 archon-train = { path = "crates/archon-train" }
+archon-rl = { path = "crates/archon-rl" }
 
 anyhow = "1"
 thiserror = "2"
@@ -30,6 +31,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokenizers = { version = "1.0.0", default-features = false, features = ["serialize", "bpe", "normalizers", "convert"] }
 safetensors = "0.6"
+parquet = { version = "57", default-features = false, features = ["snap"] }
 half = { version = "2", features = ["bytemuck"] }
 bytemuck = "1"
 sha2 = "0.10"

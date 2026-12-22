@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use archon_core::{Adapter, Backend, Error, Model, Result};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -24,6 +25,11 @@ enum Command {
     Abort(RequestId),
     /// A [`Job<B>`], type-erased so the handle is not generic.
     Job(Box<dyn Any + Send>),
+    /// A job run once no request is queued or running (or at `deadline`).
+    IdleJob {
+        job: Box<dyn Any + Send>,
+        deadline: Option<Instant>,
+    },
     Shutdown,
 }
 
@@ -149,6 +155,27 @@ impl EngineHandle {
         JobResult(rx)
     }
 
+    /// Like [`job`](Self::job), but inference first: `f` runs only when no
+    /// request is queued or running, so serving never waits for it — unless
+    /// it has waited `max_wait` (then it runs between two steps, bounding
+    /// the starvation of e.g. training under constant traffic). Idle jobs
+    /// run one at a time in submission order, and requests that arrive
+    /// meanwhile go first.
+    pub fn idle_job<B, R, F>(&self, max_wait: Option<Duration>, f: F) -> JobResult<R>
+    where
+        B: Backend,
+        R: Send + 'static,
+        F: FnOnce(&mut Engine<B>) -> R + Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel();
+        let job: Job<B> = Box::new(move |engine| {
+            let _ = tx.send(f(engine));
+        });
+        let deadline = max_wait.map(|w| Instant::now() + w);
+        let _ = self.inner.tx.send(Command::IdleJob { job: Box::new(job), deadline });
+        JobResult(rx)
+    }
+
     /// Serve `adapter` as policy `version` ([`Engine::set_adapter`]).
     pub fn set_adapter<B: Backend>(&self, adapter: Option<Arc<dyn Adapter<B>>>, version: u64) -> JobResult<Result<()>> {
         self.job(move |e: &mut Engine<B>| e.set_adapter(adapter, version))
@@ -266,9 +293,16 @@ fn serve<B: Backend>(mut engine: Engine<B>, rx: Receiver<Command>, stats: &Mutex
             streams.remove(&o.id);
         }
     };
+    let mut idle: std::collections::VecDeque<(Box<dyn Any + Send>, Option<Instant>)> = Default::default();
+    let run_job = |engine: &mut Engine<B>, job: Box<dyn Any + Send>| {
+        // Another backend's job is dropped, which fails its JobResult.
+        if let Ok(job) = job.downcast::<Job<B>>() {
+            job(engine);
+        }
+    };
     loop {
-        // Block only when idle.
-        let first = if engine.has_work() {
+        // Block only when idle with nothing deferred.
+        let first = if engine.has_work() || !idle.is_empty() {
             match rx.try_recv() {
                 Ok(c) => Some(c),
                 Err(TryRecvError::Empty) => None,
@@ -295,18 +329,26 @@ fn serve<B: Backend>(mut engine: Engine<B>, rx: Receiver<Command>, stats: &Mutex
                         deliver(&mut engine, &mut streams, o);
                     }
                 }
-                // Another backend's job is dropped, which fails its JobResult.
-                Command::Job(job) => {
-                    if let Ok(job) = job.downcast::<Job<B>>() {
-                        job(&mut engine);
-                    }
-                }
+                Command::Job(job) => run_job(&mut engine, job),
+                Command::IdleJob { job, deadline } => idle.push_back((job, deadline)),
                 Command::Shutdown => {
                     for o in engine.abort_all() {
                         deliver(&mut engine, &mut streams, o);
                     }
                     return;
                 }
+            }
+        }
+        // One idle job per loop turn, so requests submitted while it ran are
+        // admitted before the next one.
+        let due = idle.front().is_some_and(|(_, d)| d.is_some_and(|d| Instant::now() >= d));
+        if (!engine.has_work() || due)
+            && let Some((job, _)) = idle.pop_front()
+        {
+            run_job(&mut engine, job);
+            *stats.lock().unwrap_or_else(|p| p.into_inner()) = engine.stats();
+            if !engine.has_work() {
+                continue;
             }
         }
         if engine.has_work() {

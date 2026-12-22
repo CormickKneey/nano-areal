@@ -1,5 +1,5 @@
 //! `archon`: one binary for probing the machine, checking backend/model
-//! conformance, benchmarking and (from M1 on) serving and training.
+//! conformance, benchmarking, serving and RL training.
 
 mod backends;
 mod bench;
@@ -7,6 +7,7 @@ mod bench_engine;
 mod bench_train;
 mod parity;
 mod probe;
+mod rl;
 mod serve;
 
 use std::process::ExitCode;
@@ -31,6 +32,9 @@ enum Cmd {
     Bench(bench::BenchCmd),
     /// Serve a model over OpenAI- and Anthropic-compatible HTTP APIs.
     Serve(Box<serve::ServeArgs>),
+    /// GRPO with a verifiable reward on a parquet dataset (rollouts and
+    /// training in one process).
+    Rl(Box<rl::RlArgs>),
 }
 
 fn main() -> ExitCode {
@@ -40,6 +44,7 @@ fn main() -> ExitCode {
         Cmd::Parity(a) => parity::run(a),
         Cmd::Bench(c) => bench::run(c),
         Cmd::Serve(a) => serve::run(*a),
+        Cmd::Rl(a) => rl::run(*a),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,

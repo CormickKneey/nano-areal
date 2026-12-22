@@ -12,6 +12,7 @@ use archon_tokenizer::{RenderOptions, ToolCall};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -376,11 +377,11 @@ fn plan(state: &AppState, req: ChatRequest) -> ApiResult<Plan> {
     })
 }
 
-pub async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    chat(state, body).await.unwrap_or_else(IntoResponse::into_response)
+pub async fn chat_completions(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    chat(state, &headers, body).await.unwrap_or_else(IntoResponse::into_response)
 }
 
-async fn chat(state: Arc<AppState>, body: Bytes) -> ApiResult<Response> {
+async fn chat(state: Arc<AppState>, headers: &HeaderMap, body: Bytes) -> ApiResult<Response> {
     let req: ChatRequest = serde_json::from_slice(&body)?;
     let mut plan = plan(&state, req)?;
     let prepared = state.prepare(plan.conversation).await?;
@@ -396,6 +397,7 @@ async fn chat(state: Arc<AppState>, body: Bytes) -> ApiResult<Response> {
         state: state.clone(),
         prepared,
         collector: Collector::new(n),
+        episode: crate::episode(headers),
     };
     if plan.stream {
         return Ok(sse::respond(rx, out));
@@ -414,6 +416,7 @@ struct Out {
     state: Arc<AppState>,
     prepared: Prepared,
     collector: Collector,
+    episode: Option<String>,
 }
 
 fn finish_str(f: Finish) -> &'static str {
@@ -521,7 +524,7 @@ impl Out {
         if self.report.token_ids {
             out["prompt_token_ids"] = json!(self.prepared.prompt);
         }
-        self.state.record(&self.id, Dialect::OpenAi, &self.prepared, &self.collector);
+        self.state.record(&self.id, Dialect::OpenAi, &self.prepared, &self.collector, self.episode.as_deref());
         Ok(Json(out).into_response())
     }
 }
@@ -592,7 +595,7 @@ impl Formatter for Out {
     }
 
     fn end(&mut self) -> Vec<axum::response::sse::Event> {
-        self.state.record(&self.id, Dialect::OpenAi, &self.prepared, &self.collector);
+        self.state.record(&self.id, Dialect::OpenAi, &self.prepared, &self.collector, self.episode.as_deref());
         let mut events = vec![];
         if self.report.include_usage {
             let mut c = self.chunk(json!([]));

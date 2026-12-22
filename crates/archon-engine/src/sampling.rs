@@ -2,7 +2,10 @@
 //!
 //! Order (as vLLM): `logit_bias` and `min_tokens` masking -> temperature ->
 //! `min_p` -> `top_k` -> `top_p` -> one draw. Greedy (temperature below
-//! [`GREEDY_EPS`]) is argmax, the lowest id winning ties.
+//! [`GREEDY_EPS`]) is argmax, the lowest id winning ties. A model's `never`
+//! ids (media placeholders: a generated one would be read as media when the
+//! sequence is laid out again, by the next turn or the trainer) are masked
+//! like a `-inf` bias.
 //!
 //! Randomness is counter-based: draw `k` of a request is Philox4x32-10 at
 //! counter `k` under the request's seed, so its tokens depend only on its own
@@ -15,6 +18,8 @@ use archon_core::{Error, Result};
 
 /// Temperatures below this sample greedily.
 pub const GREEDY_EPS: f32 = 1e-5;
+/// Seed tweak for the redraw after a rejected `never` id.
+const REDRAW_KEY: u64 = 0x6E65_7665_7221_2121;
 /// Most alternatives a request may ask per token (OpenAI's cap).
 pub const MAX_TOP_LOGPROBS: usize = 20;
 
@@ -126,37 +131,48 @@ pub struct Sampled {
 ///
 /// `generated` is how many tokens the request already produced (gates
 /// `min_tokens`); `(seed, draw)` selects the uniform (the engine passes the
-/// request's seed and `generated`).
+/// request's seed and `generated`). `never` ids are never sampled.
 pub fn sample(
     logits: &[f32],
     p: &SamplingParams,
-    eos: &[u32],
+    (eos, never): (&[u32], &[u32]),
     generated: usize,
     (seed, draw): (u64, u64),
 ) -> Result<Sampled> {
     let raw_max = finite_max(logits)?;
     let masking = generated < p.min_tokens;
     let eos = if p.ignore_eos { &[][..] } else { eos };
-    let adjusted = !p.logit_bias.is_empty() || masking && !(p.stop_token_ids.is_empty() && eos.is_empty());
+    let filtered = p.top_k > 0 || p.top_p < 1.0 || p.min_p > 0.0;
+    // Filters see `never` masked; plain draws mask it by rejection (below).
+    let adjusted = !p.logit_bias.is_empty()
+        || masking && !(p.stop_token_ids.is_empty() && eos.is_empty())
+        || filtered && !never.is_empty();
+    let mask = |a: &mut [f32], ids: &[u32]| {
+        for &t in ids {
+            if let Some(v) = a.get_mut(t as usize) {
+                *v = f32::NEG_INFINITY;
+            }
+        }
+    };
     let adj: Cow<'_, [f32]> = if adjusted {
         let mut a = logits.to_vec();
         for &(t, b) in &p.logit_bias {
             a[t as usize] += b;
         }
         if masking {
-            for &t in p.stop_token_ids.iter().chain(eos) {
-                if let Some(v) = a.get_mut(t as usize) {
-                    *v = f32::NEG_INFINITY;
-                }
-            }
+            mask(&mut a, &p.stop_token_ids);
+            mask(&mut a, eos);
         }
+        mask(&mut a, never);
         Cow::Owned(a)
     } else {
         Cow::Borrowed(logits)
     };
     let t = if p.is_greedy() || p.logprob_mode == LogprobMode::Raw { 1.0 } else { p.temperature };
     let sums = ExpSums::new(logits, raw_max, t);
-    let filtered = p.top_k > 0 || p.top_p < 1.0 || p.min_p > 0.0;
+    let plain = |a: &[f32], m: f32, u: f64| {
+        (m > f32::NEG_INFINITY).then(|| ExpSums::new(a, m, p.temperature)).and_then(|s| s.draw(a, u))
+    };
     let token = if p.is_greedy() {
         argmax(&adj)
     } else if filtered {
@@ -164,10 +180,18 @@ pub fn sample(
     } else if !adjusted && t == p.temperature {
         sums.draw(logits, uniform(seed, draw))
     } else {
-        let m = if adjusted { max_of(&adj) } else { raw_max };
-        (m > f32::NEG_INFINITY)
-            .then(|| ExpSums::new(&adj, m, p.temperature))
-            .and_then(|s| s.draw(&adj, uniform(seed, draw)))
+        plain(&adj, if adjusted { max_of(&adj) } else { raw_max }, uniform(seed, draw))
+    };
+    // An unmasked draw that hit a `never` id is redrawn from the masked row
+    // with an independent uniform: P(x) + P(never) * P(x) / (1 - P(never)) is
+    // exactly the masked distribution, without a copy per token.
+    let token = match token {
+        Some(tok) if !adjusted && never.contains(&(tok as u32)) => {
+            let mut a = logits.to_vec();
+            mask(&mut a, never);
+            if p.is_greedy() { argmax(&a) } else { plain(&a, max_of(&a), uniform(seed ^ REDRAW_KEY, draw)) }
+        }
+        tok => tok,
     };
     let token = token.ok_or_else(|| Error::invalid("every token is masked"))?;
     let lse = sums.lse();
@@ -438,7 +462,7 @@ mod tests {
     fn freq(logits: &[f32], p: &SamplingParams, n: u64) -> Vec<f64> {
         let mut f = vec![0.0; logits.len()];
         for d in 0..n {
-            f[sample(logits, p, &[], 0, (7, d)).unwrap().token as usize] += 1.0 / n as f64;
+            f[sample(logits, p, (&[], &[]), 0, (7, d)).unwrap().token as usize] += 1.0 / n as f64;
         }
         f
     }
@@ -447,14 +471,14 @@ mod tests {
     fn greedy_takes_the_lowest_id_among_ties_and_masks_until_min_tokens() {
         let l = [1.0, 3.0, 3.0, -1.0];
         let p = SamplingParams::greedy(4);
-        assert_eq!(sample(&l, &p, &[], 0, (0, 0)).unwrap().token, 1);
+        assert_eq!(sample(&l, &p, (&[], &[]), 0, (0, 0)).unwrap().token, 1);
         let p = SamplingParams { min_tokens: 2, stop_token_ids: vec![2], ..SamplingParams::greedy(4) };
-        assert_eq!(sample(&l, &p, &[1], 1, (0, 0)).unwrap().token, 0);
-        assert_eq!(sample(&l, &p, &[1], 2, (0, 0)).unwrap().token, 1);
+        assert_eq!(sample(&l, &p, (&[1], &[]), 1, (0, 0)).unwrap().token, 0);
+        assert_eq!(sample(&l, &p, (&[1], &[]), 2, (0, 0)).unwrap().token, 1);
         let p = SamplingParams { ignore_eos: true, ..p };
-        assert_eq!(sample(&l, &p, &[1], 1, (0, 0)).unwrap().token, 1);
+        assert_eq!(sample(&l, &p, (&[1], &[]), 1, (0, 0)).unwrap().token, 1);
         let p = SamplingParams { logit_bias: vec![(3, 10.0)], ..SamplingParams::greedy(4) };
-        assert_eq!(sample(&l, &p, &[], 0, (0, 0)).unwrap().token, 3);
+        assert_eq!(sample(&l, &p, (&[], &[]), 0, (0, 0)).unwrap().token, 3);
     }
 
     #[test]
@@ -481,11 +505,37 @@ mod tests {
     }
 
     #[test]
+    fn never_ids_are_masked_on_every_path() {
+        let l = logits_of(&[0.1, 0.6, 0.2, 0.1]);
+        let never: &[u32] = &[1];
+        let masked = [0.25, 0.0, 0.5, 0.25];
+        let paths = [
+            SamplingParams { temperature: 1.0, ..Default::default() },
+            SamplingParams { temperature: 1.0, top_k: 3, ..Default::default() },
+            SamplingParams { temperature: 1.0, logit_bias: vec![(0, 0.0)], ..Default::default() },
+        ];
+        for p in paths {
+            let n = 40_000u64;
+            let mut f = [0.0f64; 4];
+            for d in 0..n {
+                f[sample(&l, &p, (&[], never), 0, (9, d)).unwrap().token as usize] += 1.0 / n as f64;
+            }
+            for (got, want) in f.iter().zip(masked) {
+                assert!((got - want).abs() < 0.01, "{p:?}: {f:?} vs {masked:?}");
+            }
+            // Logprobs stay those of the model's distribution.
+            let s = sample(&l, &p, (&[], never), 0, (9, 0)).unwrap();
+            assert!((s.logprob - log_softmax_at(&l, 1.0, s.token as usize)).abs() < 1e-6);
+        }
+        assert_eq!(sample(&l, &SamplingParams::greedy(1), (&[], never), 0, (0, 0)).unwrap().token, 2);
+    }
+
+    #[test]
     fn nucleus_grows_past_its_first_head() {
         // 300 equal tokens: top_p 0.9 needs 270 of them, beyond the 64 first selected.
         let l = vec![0.0f32; 300];
         let p = SamplingParams { top_p: 0.9, ..SamplingParams::default() };
-        let seen = (0..4000).map(|d| sample(&l, &p, &[], 0, (1, d)).unwrap().token).max().unwrap();
+        let seen = (0..4000).map(|d| sample(&l, &p, (&[], &[]), 0, (1, d)).unwrap().token).max().unwrap();
         assert!((260..270).contains(&seen), "{seen}");
     }
 
@@ -493,9 +543,9 @@ mod tests {
     fn a_draw_depends_only_on_seed_and_index() {
         let l = logits_of(&[0.2, 0.2, 0.2, 0.2, 0.2]);
         let p = SamplingParams::default();
-        let a: Vec<u32> = (0..32).map(|d| sample(&l, &p, &[], 0, (42, d)).unwrap().token).collect();
-        let b: Vec<u32> = (0..32).map(|d| sample(&l, &p, &[], 0, (42, d)).unwrap().token).collect();
-        let c: Vec<u32> = (0..32).map(|d| sample(&l, &p, &[], 0, (43, d)).unwrap().token).collect();
+        let a: Vec<u32> = (0..32).map(|d| sample(&l, &p, (&[], &[]), 0, (42, d)).unwrap().token).collect();
+        let b: Vec<u32> = (0..32).map(|d| sample(&l, &p, (&[], &[]), 0, (42, d)).unwrap().token).collect();
+        let c: Vec<u32> = (0..32).map(|d| sample(&l, &p, (&[], &[]), 0, (43, d)).unwrap().token).collect();
         assert_eq!(a, b);
         assert_ne!(a, c);
     }
@@ -504,14 +554,14 @@ mod tests {
     fn logprobs_are_the_scaled_model_distribution() {
         let l = [2.0f32, 0.5, -1.0];
         let p = SamplingParams { temperature: 0.7, logprobs: 2, logit_bias: vec![(2, 50.0)], ..Default::default() };
-        let s = sample(&l, &p, &[], 0, (3, 0)).unwrap();
+        let s = sample(&l, &p, (&[], &[]), 0, (3, 0)).unwrap();
         assert_eq!(s.token, 2, "bias steers the draw");
         let z: Vec<f64> = l.iter().map(|&x| f64::from(x / 0.7)).collect();
         let lse = z.iter().map(|v| v.exp()).sum::<f64>().ln();
         assert!((f64::from(s.logprob) - (z[2] - lse)).abs() < 1e-6, "bias is not in the logprob");
         assert_eq!(s.top.iter().map(|t| t.0).collect::<Vec<_>>(), [0, 1]);
         let raw = SamplingParams { logprob_mode: LogprobMode::Raw, ..p };
-        let r = sample(&l, &raw, &[], 0, (3, 0)).unwrap();
+        let r = sample(&l, &raw, (&[], &[]), 0, (3, 0)).unwrap();
         assert!((r.logprob - log_softmax_at(&l, 1.0, 2)).abs() < 1e-7);
     }
 

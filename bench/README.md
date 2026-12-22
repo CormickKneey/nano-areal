@@ -213,3 +213,44 @@ HF_HUB_OFFLINE=1 ./target/release/archon bench train --model mlx-community/Qwen3
   --steps 2 --image 1280x720 --out bench/results/m2/train-s4-image.json
 # 分规则剖析：--sequences 6 --steps 1 --profile
 ```
+
+## M3 验收：CLEVR-count GRPO（2026-12-26）
+
+`archon rl`：真实 `mlx-community/Qwen3-VL-4B-Instruct-4bit`，训练集
+`BUAADreamer/clevr_count_70k` 的 `train-00000-of-00021.parquet`（前 1024 行），held-out =
+`test-00000-of-00001.parquet` 前 100 行（greedy，256 token）。GRPO（无 KL）、LoRA rank 16、lr 4e-5、
+每步 8 组 × 8 条、温度 1.0、`max_tokens` 256、截断给 0 奖励、η = 1（每步训练与下一步的生成交错，
+都在同一个引擎线程上）。奖励 = `<answer>` 里的整数等于标准答案（格式 = 有 `<think>` 与 `<answer>`）。
+原始结果：`bench/results/m3/clevr/{run,config}.json`、`metrics.jsonl`（逐步）、`evals.jsonl`（含样例）。
+
+| policy 版本 | 0 | 5 | 10 | 15 | 20 | 25 | 30 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| held-out 正确率 | 0.60 | 0.73 | **0.78** | 0.77 | 0.75 | 0.72 | 0.74 |
+| held-out 格式率 | 0.70 | 0.86 | 0.92 | 0.97 | 0.98 | 1.00 | 0.99 |
+
+| 训练步 | 1–5 | 6–10 | 11–15 | 16–20 | 21–25 | 26–30 |
+|---|---:|---:|---:|---:|---:|---:|
+| 训练奖励 | 0.71 | 0.75 | 0.90 | 0.92 | 0.94 | 0.93 |
+| 平均长度 (token) | 196 | 183 | 136 | 113 | 105 | 86 |
+| 截断（/64） | 17.8 | 15.2 | 5.2 | 1.8 | 1.4 | 1.4 |
+| 每步 (s) | 59.9 | 65.8 | 48.7 | 29.8 | 38.4 | 27.9 |
+
+- 基线的主要失败是推理过长被 256 token 截断；GRPO 先学会在预算内给出答案（格式率 0.70 → 0.99，
+  长度 196 → 86），held-out 正确率 +18 点后在 0.72–0.78 之间（100 题的标准误约 0.04）。训练奖励继续
+  升到 0.93，与 held-out 的差距是 train 分片较简单 + 只训 240 个 prompt。
+- v0.2 在 CLEVR 上只有一个单样本监督 loss 探针（`git show v0.2:docs/s3-multimodal.md`，“not held-out
+  accuracy or GRPO”），没有 GRPO 曲线可复现；这是本仓库第一条 VLM GRPO 曲线。
+- 30 步 1684 s（含 7 次评测约 330 s），共生成 195k token；训练从不等数据（wait ≤ 7e-5 s），
+  同时在途的版本差 ≤ 1，没有组被丢弃。每次 update 平均 21.1k token（8.7k 计分）、5.8 个 micro-batch：
+  encode 0.3 s、forward 8.2 s、head 0.8 s、backward 29.0 s、AdamW 0.05 s——backward 仍是热点（M6）。
+  有 2 步整组奖励相同（全对/全错），优势全 0，训练器跳过反向。
+- behavior 与训练端 logprob：逐步 MAE 0.010–0.019、ratio 均值 1 ± 1.2e-3，30 步内不增长（不是同步
+  问题，是 MLX 按形状选核的非 batch-invariant；逐位一致是 M6 exact 模式）。
+
+```sh
+D=~/.cache/archon/datasets/clevr_count_70k
+HF_HUB_OFFLINE=1 ./target/release/archon rl --model mlx-community/Qwen3-VL-4B-Instruct-4bit \
+  --train $D/train-00000-of-00021.parquet --test $D/test-00000-of-00001.parquet --test-limit 100 \
+  --steps 30 --groups-per-step 8 --group-size 8 --lr 4e-5 --eval-every 5 --save-every 10 \
+  --out bench/results/m3/clevr
+```

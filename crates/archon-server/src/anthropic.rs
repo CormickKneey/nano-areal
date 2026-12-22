@@ -13,6 +13,7 @@ use archon_tokenizer::{RenderOptions, ToolCall};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -287,11 +288,11 @@ fn anthropic(e: ApiError) -> ApiError {
     e.with_dialect(Dialect::Anthropic)
 }
 
-pub async fn messages(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    run(state, body).await.unwrap_or_else(|e| anthropic(e).into_response())
+pub async fn messages(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    run(state, &headers, body).await.unwrap_or_else(|e| anthropic(e).into_response())
 }
 
-async fn run(state: Arc<AppState>, body: Bytes) -> ApiResult<Response> {
+async fn run(state: Arc<AppState>, headers: &HeaderMap, body: Bytes) -> ApiResult<Response> {
     let req: MessagesRequest = serde_json::from_slice(&body)?;
     let mut plan = plan(&state, req, false)?;
     let prepared = state.prepare(plan.conversation).await?;
@@ -306,6 +307,7 @@ async fn run(state: Arc<AppState>, body: Bytes) -> ApiResult<Response> {
         blocks: 0,
         text_open: false,
         pending_ws: String::new(),
+        episode: crate::episode(headers),
     };
     if plan.stream {
         return Ok(sse::respond(rx, out));
@@ -345,6 +347,7 @@ struct Out {
     /// Leading whitespace not yet emitted: a text block is only opened for
     /// real text, so whitespace before a tool call does not create one.
     pending_ws: String,
+    episode: Option<String>,
 }
 
 impl Out {
@@ -373,7 +376,7 @@ impl Out {
         }
         let (stop_reason, stop_sequence) = stop_fields(end.finish, &end.stop_reason);
         let usage = self.collector.usage();
-        self.state.record(&self.id, Dialect::Anthropic, &self.prepared, &self.collector);
+        self.state.record(&self.id, Dialect::Anthropic, &self.prepared, &self.collector, self.episode.as_deref());
         Ok(Json(json!({
             "id": self.id,
             "type": "message",
@@ -485,7 +488,7 @@ impl Formatter for Out {
     }
 
     fn end(&mut self) -> Vec<Event> {
-        self.state.record(&self.id, Dialect::Anthropic, &self.prepared, &self.collector);
+        self.state.record(&self.id, Dialect::Anthropic, &self.prepared, &self.collector, self.episode.as_deref());
         vec![event("message_stop", json!({}))]
     }
 }

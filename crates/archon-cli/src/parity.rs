@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use archon_conformance::{Report, backend, engine, fixture_dir, grad, kv, model, processor, train};
+use archon_conformance::{Report, backend, engine, fixture_dir, grad, kv, model, processor, rl, train};
 use archon_core::Backend;
 use clap::{Args, ValueEnum};
 
@@ -33,6 +33,11 @@ pub enum Suite {
     /// (bit-exact on batch-invariant backends), partial rollout across an
     /// adapter swap, a GRPO step that learns, PEFT save/load.
     Train,
+    /// The RL runtime on each model fixture: off-policy filter and
+    /// truncation contracts, sync runs on-policy (bit-exact on
+    /// batch-invariant backends) and reproducible, async runs within the
+    /// staleness bound, a toy reward that rises.
+    Rl,
     All,
 }
 
@@ -139,6 +144,16 @@ impl WithBackend for Run<'_> {
                 let t = Instant::now();
                 let report = train::check_fixture::<B>(dir, &settings)
                     .with_context(|| format!("train on fixture {}", dir.display()))?;
+                reports.push(show(report, t, self.args.verbose));
+            }
+        }
+        if matches!(self.args.suite, Suite::Rl | Suite::All) {
+            let settings =
+                rl::Settings { max_new: self.args.max_new, ..rl::Settings::new(self.args.backend.batch_invariant()) };
+            for dir in self.fixtures {
+                let t = Instant::now();
+                let report = rl::check_fixture::<B>(dir, &settings)
+                    .with_context(|| format!("rl on fixture {}", dir.display()))?;
                 reports.push(show(report, t, self.args.verbose));
             }
         }

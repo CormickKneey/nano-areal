@@ -454,18 +454,22 @@ async fn every_generation_is_recorded() {
     let sink = Arc::new(Recorder::default());
     let s = start_with(ServerConfig::default(), Some(sink.clone())).await;
     let (_, r) = s.post("/v1/chat/completions", &image_chat(json!({"return_token_ids": true, "logprobs": true}))).await;
-    let events = s
-        .stream(
-            "/v1/messages",
-            &json!({"max_tokens": 3, "stream": true, "messages": [{"role": "user", "content": "hi"}]}),
-        )
-        .await;
-    assert_eq!(events.last().unwrap().0.as_deref(), Some("message_stop"));
+    let r2 = s
+        .http
+        .post(format!("{}/v1/messages", s.url))
+        .header(archon_server::EPISODE_HEADER, "ep-1")
+        .json(&json!({"max_tokens": 3, "stream": true, "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    let events = r2.text().await.unwrap();
+    assert!(events.contains("message_stop"));
     let got = sink.0.lock().unwrap().clone();
     assert_eq!(got.len(), 2);
     assert_eq!(got[0].id, r["id"].as_str().unwrap());
     assert_eq!(got[0].prompt, ids(&r["prompt_token_ids"]));
     assert_eq!(got[0].media.len(), 1);
+    assert_eq!((got[0].episode.as_deref(), got[1].episode.as_deref()), (None, Some("ep-1")));
     let tokens: Vec<u32> = got[0].choices[0].tokens.iter().map(|t| t.id).collect();
     assert_eq!(tokens, ids(&r["choices"][0]["token_ids"]));
     let lps: Vec<f32> = r["choices"][0]["logprobs"]["content"]

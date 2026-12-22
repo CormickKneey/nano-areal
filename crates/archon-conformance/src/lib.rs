@@ -20,6 +20,10 @@
 //! * [`train::check_fixture`] — the trainer against the engine: on-policy
 //!   logprobs equal the engine's sampling logprobs (bit for bit on an exact
 //!   backend), partial rollouts across an adapter swap, learning, saving.
+//! * [`rl::check_fixture`] — the RL runtime end to end: the off-policy
+//!   filter and truncation contracts, the on-policy theorem through the
+//!   rollout → buffer → idle-job training loop, seeded reproducibility,
+//!   bounded staleness with async rollouts, learning, replayable logs.
 //! * [`Composed`] — runs a backend with only its primitives, so the default
 //!   fused-op compositions are checked too.
 //!
@@ -33,6 +37,7 @@ pub mod kv;
 pub mod model;
 pub mod processor;
 mod report;
+pub mod rl;
 mod rng;
 pub mod train;
 mod wrap;

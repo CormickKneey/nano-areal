@@ -145,3 +145,26 @@ fn jobs_and_adapter_swaps() {
     assert_eq!((stats.policy_version, stats.adapter_swaps), (3, 1));
     wait_idle(&handle);
 }
+
+#[test]
+fn idle_jobs_wait_for_requests() {
+    let handle = EngineHandle::spawn(config(), load).unwrap();
+    // Park the engine in a job so the request and the idle job queue behind it.
+    let gate = handle.job(|_: &mut Engine<Reference>| std::thread::sleep(Duration::from_millis(50)));
+    let stream = handle.submit(request(0, 6));
+    let idle = handle.idle_job(None, |e: &mut Engine<Reference>| (e.has_work(), e.stats().generated_tokens));
+    gate.blocking_wait().unwrap();
+    let (busy, generated) = idle.blocking_wait().unwrap();
+    assert!(!busy, "an idle job ran while a request was live");
+    assert_eq!(generated, 6, "the idle job ran before the request finished");
+    assert_eq!(stream.blocking_collect().unwrap().tokens.len(), 6);
+
+    // A due deadline runs it between two steps instead.
+    let gate = handle.job(|_: &mut Engine<Reference>| std::thread::sleep(Duration::from_millis(20)));
+    let stream = handle.submit(request(1, 40));
+    let due = handle.idle_job(Some(Duration::ZERO), |e: &mut Engine<Reference>| e.has_work());
+    gate.blocking_wait().unwrap();
+    assert!(due.blocking_wait().unwrap(), "a due idle job waited for the request");
+    assert_eq!(stream.blocking_collect().unwrap().tokens.len(), 40);
+    wait_idle(&handle);
+}

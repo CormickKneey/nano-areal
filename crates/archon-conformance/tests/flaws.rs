@@ -534,3 +534,20 @@ fn grad_suite_catches_backward_flaws() {
         assert!(report.has_failure(op), "{flaw:?} not caught by {op} cases:\n{}", report.details());
     }
 }
+
+/// A buffer without the staleness filter and a truncation policy that keeps
+/// truncated rewards both fail the rl contracts.
+#[test]
+fn rl_contracts_catch_flaws() {
+    use archon_conformance::rl;
+    use archon_rl::flaws::{RlFlaw, set_flaw};
+    rl::check_contracts().assert_ok();
+    for (flaw, case) in
+        [(RlFlaw::NoStaleFilter, "buffer: η=0"), (RlFlaw::KeepTruncatedReward, "truncation: Length under ZeroReward")]
+    {
+        set_flaw(flaw);
+        let report = rl::check_contracts();
+        set_flaw(RlFlaw::None);
+        assert!(report.has_failure(case), "{flaw:?} not caught by {case}:\n{}", report.details());
+    }
+}
