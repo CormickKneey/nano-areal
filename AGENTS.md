@@ -32,6 +32,7 @@ cargo clippy --workspace --all-targets          # must be warning-free
 cargo fmt --all                                 # rustfmt.toml: max_width 120
 cargo run --release -p archon-cli -- probe --gemm
 cargo run --release -p archon-cli -- parity --backend mlx      # ops + fixtures
+cargo run --release -p archon-cli -- bench table bench/results/m0/*.json   # baseline report
 uv run tools/fixtures/gen_fixtures.py --out fixtures            # regenerate fixtures
 ```
 
@@ -59,6 +60,9 @@ uv run tools/fixtures/gen_fixtures.py --out fixtures            # regenerate fix
   code in `archon-models`/`archon-nn`.
 - **Flaws**: each new contract gets a deliberately broken variant in
   `crates/archon-conformance/tests/flaws.rs` that must fail.
+- **Performance claims** come from `archon bench serve` on the fixed corpus;
+  reports go in `bench/results/<milestone>/` with methodology in `bench/README.md`.
+  M1+ must meet the M0 targets there (same command, same machine).
 - **MLX precision**: archon-mlx disables MLX's default TF32 f32 GEMMs at init
   (`MLX_ENABLE_TF32=0` via `archon_mlx_config_update`); only `--mode fast` may
   call `archon_mlx::set_tf32(true)`.

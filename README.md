@@ -71,14 +71,25 @@ device     Apple M5 Pro (applegpu_g17s, gpu gen 17, metal yes)
 NAX        yes
 memory     24.0 GiB unified, GPU working set 17.8 GiB, max buffer 13.3 GiB
 mlx        0.33.0 (tf32 off)
-gemm 4096³  bf16 24.3 TFLOP/s | f32 5.9 | f32+tf32 18.7
+gemm 4096³  bf16 24.5 TFLOP/s | f32 5.9 | f32+tf32 19.6
 ```
+
+M0 服务基线（Qwen3-VL-4B-Instruct-4bit，每请求一张 1280x720 图，固定解码 256 token，详见 [bench/README.md](bench/README.md)）：
+
+| engine | c | TTFT p50 (s) | decode tok/s/req | output tok/s | peak mem (GiB) |
+|---|---:|---:|---:|---:|---:|
+| mlx-vlm 0.8.6 | 1 | 0.554 | 91.4 | 76.6 | 5.51 |
+| mlx-vlm 0.8.6 | 8 | 4.125 | 45.6 | 211.3 | 7.41 |
+| vllm-metal 0.35.0 | 1 | 0.516 | 83.6 | 71.7 | 6.24 |
+| vllm-metal 0.35.0 | 8 | 3.408 | 47.7 | 234.7 | 6.86 |
+
+archon M1 引擎的目标是逐档不差于两者较优值。
 
 ## 进度
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
-| **M0 探针** | workspace、mlx-c FFI（macOS 26.2 SDK / NAX）、autograd·custom VJP·compile 探针、tiny Qwen3-VL 在 reference + MLX 对齐 HF、基线测量 | 进行中 |
+| **M0 探针** | workspace、mlx-c FFI（macOS 26.2 SDK / NAX）、autograd·custom VJP·compile 探针、tiny Qwen3-VL 在 reference + MLX 对齐 HF、基线测量 | 完成 |
 | M1 多模态引擎 | ViT + M-RoPE + DeepStack + 4bit 语言塔、paged KV、含媒体的连续批处理、前缀缓存、OpenAI/Anthropic SSE | |
 | M2 训推一体 | QLoRA 共享基座、backward、4 种 loss、AdamW、adapter 热切换、exact 模式 | |
 | M3 RL 运行时 | 轨迹存储、推理优先时分调度、off-policy、partial rollout | |
