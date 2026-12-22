@@ -2,7 +2,7 @@
 //! and DeepStack injection, run as one packed step over many sequences.
 
 use archon_core::{AttentionStore, Backend, DType, Error, LogitsRows, Result, SeqChunk, Tensor};
-use archon_nn::{Activation, Embedding, Linear, RmsNorm, Weights, rope_tables};
+use archon_nn::{Activation, Embedding, FusedLinear, Linear, RmsNorm, Weights, rope_tables};
 
 use super::config::Config;
 use super::positions::{inv_freq, mrope_angles};
@@ -10,16 +10,18 @@ use super::positions::{inv_freq, mrope_angles};
 struct Layer<B: Backend> {
     input_norm: RmsNorm<B>,
     post_norm: RmsNorm<B>,
-    q: Linear<B>,
-    k: Linear<B>,
-    v: Linear<B>,
+    /// q, k, v projections.
+    qkv: FusedLinear<B>,
     o: Linear<B>,
     q_norm: RmsNorm<B>,
     k_norm: RmsNorm<B>,
-    gate: Linear<B>,
-    up: Linear<B>,
+    /// gate, up projections.
+    gate_up: FusedLinear<B>,
     down: Linear<B>,
 }
+
+/// Layers per [`Tensor::async_eval`] chunk of the forward graph.
+const ASYNC_EVAL_LAYERS: usize = 6;
 
 pub struct TextTower<B: Backend> {
     embed: Embedding<B>,
@@ -56,14 +58,18 @@ impl<B: Backend> TextTower<B> {
                 Ok(Layer {
                     input_norm: RmsNorm::load(&l.pp("input_layernorm"), hs, eps)?,
                     post_norm: RmsNorm::load(&l.pp("post_attention_layernorm"), hs, eps)?,
-                    q: Linear::load(&a.pp("q_proj"), hs, t.num_attention_heads * d, false)?,
-                    k: Linear::load(&a.pp("k_proj"), hs, t.num_key_value_heads * d, false)?,
-                    v: Linear::load(&a.pp("v_proj"), hs, t.num_key_value_heads * d, false)?,
+                    qkv: FusedLinear::new(vec![
+                        Linear::load(&a.pp("q_proj"), hs, t.num_attention_heads * d, false)?,
+                        Linear::load(&a.pp("k_proj"), hs, t.num_key_value_heads * d, false)?,
+                        Linear::load(&a.pp("v_proj"), hs, t.num_key_value_heads * d, false)?,
+                    ])?,
                     o: Linear::load(&a.pp("o_proj"), t.num_attention_heads * d, hs, false)?,
                     q_norm: RmsNorm::load(&a.pp("q_norm"), d, eps)?,
                     k_norm: RmsNorm::load(&a.pp("k_norm"), d, eps)?,
-                    gate: Linear::load(&m.pp("gate_proj"), hs, t.intermediate_size, false)?,
-                    up: Linear::load(&m.pp("up_proj"), hs, t.intermediate_size, false)?,
+                    gate_up: FusedLinear::new(vec![
+                        Linear::load(&m.pp("gate_proj"), hs, t.intermediate_size, false)?,
+                        Linear::load(&m.pp("up_proj"), hs, t.intermediate_size, false)?,
+                    ])?,
                     down: Linear::load(&m.pp("down_proj"), t.intermediate_size, hs, false)?,
                 })
             })
@@ -187,16 +193,40 @@ impl<B: Backend> TextTower<B> {
         let (cos, sin) = rope_tables::<B>(&angles, total, half, self.dtype)?;
         let (cos, sin) = (cos.reshape(&[total, 1, self.head_dim])?, sin.reshape(&[total, 1, self.head_dim])?);
 
+        // Residual adds are fused into the following norm: `delta` is the
+        // pending update of `x` at the top of each layer.
+        let mut delta: Option<Tensor<B>> = None;
         for (li, layer) in self.layers.iter().enumerate() {
-            let h = layer.input_norm.forward(&x)?;
+            let h = match delta.take() {
+                Some(r) => {
+                    let (s, h) = layer.input_norm.forward_add(&x, &r)?;
+                    x = s;
+                    h
+                }
+                None => layer.input_norm.forward(&x)?,
+            };
             let a = self.attention(li, layer, &h, &cos, &sin, attn)?;
-            x = x.add(&layer.o.forward(&a)?)?;
-            let h = layer.post_norm.forward(&x)?;
-            let mlp = layer.down.forward(&self.act.apply(&layer.gate.forward(&h)?)?.mul(&layer.up.forward(&h)?)?)?;
-            x = x.add(&mlp)?;
-            if let Some(d) = deepstack.get(li) {
-                x = x.add(d)?;
+            let (s, h) = layer.post_norm.forward_add(&x, &layer.o.forward(&a)?)?;
+            x = s;
+            let gu = layer.gate_up.forward(&h)?;
+            let mlp = layer.down.forward(&self.act.glu(&gu[0], &gu[1])?)?;
+            delta = Some(match deepstack.get(li) {
+                Some(d) => {
+                    x = x.add(&mlp)?;
+                    d.clone()
+                }
+                None => mlp,
+            });
+            // Let the device start on the layers built so far (the pending
+            // update depends on everything else of the layer).
+            if li % ASYNC_EVAL_LAYERS == ASYNC_EVAL_LAYERS - 1
+                && let Some(d) = &delta
+            {
+                d.async_eval()?;
             }
+        }
+        if let Some(r) = delta {
+            x = x.add(&r)?;
         }
 
         let mut picks = Vec::new();
@@ -238,9 +268,10 @@ impl<B: Backend> TextTower<B> {
         attn: &mut dyn AttentionStore<B>,
     ) -> Result<Tensor<B>> {
         let (n, d) = (h.dim(0)?, self.head_dim);
-        let q = layer.q_norm.forward(&layer.q.forward(h)?.reshape(&[n, self.heads, d])?)?.rope(cos, sin)?;
-        let k = layer.k_norm.forward(&layer.k.forward(h)?.reshape(&[n, self.kv_heads, d])?)?.rope(cos, sin)?;
-        let v = layer.v.forward(h)?.reshape(&[n, self.kv_heads, d])?;
+        let qkv = layer.qkv.forward(h)?;
+        let q = layer.q_norm.forward_rope(&qkv[0].reshape(&[n, self.heads, d])?, cos, sin)?;
+        let k = layer.k_norm.forward_rope(&qkv[1].reshape(&[n, self.kv_heads, d])?, cos, sin)?;
+        let v = qkv[2].reshape(&[n, self.kv_heads, d])?;
         attn.attend(li, &q, &k, &v, (d as f32).powf(-0.5))?.reshape(&[n, self.heads * d])
     }
 }

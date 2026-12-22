@@ -1,4 +1,4 @@
-use archon_core::{Backend, DType, Error, QuantSpec, Result, Tensor};
+use archon_core::{Backend, DType, Error, QuantSpec, Result, Tensor, UnaryOp};
 
 use crate::Weights;
 
@@ -120,6 +120,99 @@ impl<B: Backend> Linear<B> {
     }
 }
 
+/// Linears sharing an input (q/k/v, gate/up), run as one matmul when their
+/// weights stack — all dense of one dtype, or all quantized with one spec —
+/// and split back along the last axis. Each output column is the same dot
+/// product either way, so fusing changes launch count, not results.
+#[derive(Clone, Debug)]
+pub struct FusedLinear<B: Backend> {
+    stacked: Option<Linear<B>>,
+    parts: Vec<Linear<B>>,
+    sizes: Vec<usize>,
+}
+
+impl<B: Backend> FusedLinear<B> {
+    pub fn new(parts: Vec<Linear<B>>) -> Result<Self> {
+        let sizes = parts.iter().map(Linear::out_dim).collect();
+        let stacked = Linear::stack(&parts)?;
+        let parts = if stacked.is_some() { Vec::new() } else { parts };
+        Ok(Self { stacked, parts, sizes })
+    }
+
+    pub fn forward(&self, x: &Tensor<B>) -> Result<Vec<Tensor<B>>> {
+        let Some(l) = &self.stacked else {
+            return self.parts.iter().map(|p| p.forward(x)).collect();
+        };
+        let y = l.forward(x)?;
+        let mut at = 0;
+        self.sizes
+            .iter()
+            .map(|&n| {
+                at += n;
+                y.slice(-1, at - n, at)
+            })
+            .collect()
+    }
+}
+
+impl<B: Backend> Linear<B> {
+    /// `parts` stacked along the output dim (materialized, so the parts can be
+    /// dropped); `None` when their weights do not stack.
+    fn stack(parts: &[Linear<B>]) -> Result<Option<Self>> {
+        let Some(first) = parts.first() else { return Ok(None) };
+        if parts.iter().any(|p| p.b.is_some() != first.b.is_some()) {
+            return Ok(None);
+        }
+        let cat = |ts: Vec<&Tensor<B>>| -> Result<Tensor<B>> {
+            let t = Tensor::concat(&ts, 0)?;
+            t.eval()?;
+            Ok(t)
+        };
+        let w = match &first.w {
+            LinearWeight::Dense(w0) => {
+                let ws: Option<Vec<&Tensor<B>>> = parts
+                    .iter()
+                    .map(|p| match &p.w {
+                        LinearWeight::Dense(w) if w.dtype() == w0.dtype() && w.shape()[1..] == w0.shape()[1..] => {
+                            Some(w)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let Some(ws) = ws else { return Ok(None) };
+                LinearWeight::Dense(cat(ws)?)
+            }
+            LinearWeight::Quantized(q0) => {
+                let qs: Option<Vec<&QuantizedMatrix<B>>> = parts
+                    .iter()
+                    .map(|p| match &p.w {
+                        LinearWeight::Quantized(q)
+                            if q.spec == q0.spec
+                                && q.w.shape()[1] == q0.w.shape()[1]
+                                && q.scales.dtype() == q0.scales.dtype() =>
+                        {
+                            Some(q)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let Some(qs) = qs else { return Ok(None) };
+                LinearWeight::Quantized(QuantizedMatrix {
+                    w: cat(qs.iter().map(|q| &q.w).collect())?,
+                    scales: cat(qs.iter().map(|q| &q.scales).collect())?,
+                    biases: cat(qs.iter().map(|q| &q.biases).collect())?,
+                    spec: q0.spec,
+                })
+            }
+        };
+        let b = match first.b {
+            Some(_) => Some(cat(parts.iter().filter_map(|p| p.b.as_ref()).collect())?),
+            None => None,
+        };
+        Ok(Some(Self { w, b }))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RmsNorm<B: Backend> {
     w: Tensor<B>,
@@ -133,6 +226,16 @@ impl<B: Backend> RmsNorm<B> {
 
     pub fn forward(&self, x: &Tensor<B>) -> Result<Tensor<B>> {
         x.rms_norm(&self.w, self.eps)
+    }
+
+    /// `(x + r, forward(x + r))`, fused where the backend can.
+    pub fn forward_add(&self, x: &Tensor<B>, r: &Tensor<B>) -> Result<(Tensor<B>, Tensor<B>)> {
+        x.add_rms_norm(r, &self.w, self.eps)
+    }
+
+    /// `forward(x).rope(cos, sin)`, fused where the backend can.
+    pub fn forward_rope(&self, x: &Tensor<B>, cos: &Tensor<B>, sin: &Tensor<B>) -> Result<Tensor<B>> {
+        x.rms_norm_rope(&self.w, self.eps, cos, sin)
     }
 }
 
@@ -201,12 +304,21 @@ impl Activation {
         })
     }
 
-    pub fn apply<B: Backend>(self, x: &Tensor<B>) -> Result<Tensor<B>> {
+    pub fn op(self) -> UnaryOp {
         match self {
-            Activation::Silu => x.silu(),
-            Activation::GeluTanh => x.gelu_tanh(),
-            Activation::GeluErf => x.gelu_erf(),
+            Activation::Silu => UnaryOp::Silu,
+            Activation::GeluTanh => UnaryOp::GeluTanh,
+            Activation::GeluErf => UnaryOp::GeluErf,
         }
+    }
+
+    pub fn apply<B: Backend>(self, x: &Tensor<B>) -> Result<Tensor<B>> {
+        x.unary(self.op())
+    }
+
+    /// Gated MLP core `act(gate) * up` ([`Backend::glu`]).
+    pub fn glu<B: Backend>(self, gate: &Tensor<B>, up: &Tensor<B>) -> Result<Tensor<B>> {
+        gate.glu(self.op(), up)
     }
 }
 

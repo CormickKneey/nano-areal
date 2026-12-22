@@ -3,6 +3,7 @@
 
 mod backends;
 mod bench;
+mod bench_engine;
 mod parity;
 mod probe;
 mod serve;

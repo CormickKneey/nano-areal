@@ -111,3 +111,57 @@ q_len 1；36 次调用一起 eval、取 5 轮平均（GPU 先预热）。复现�
 （c=8 ctx=4096，134 MB）280 GB/s，已到带宽上限。c=1 短上下文只有 8 个 threadgroup，并行度不足，
 split-KV 留给 M1.6。
 
+
+## M1 验收：archon（M1.6，2026-12-24）
+
+同一台机器（M5 Pro 24 GB，共享）、同一语料与命令（上文协议），`archon serve --max-num-seqs 8`
+（默认 `--kv-cache-gib 2 --max-batched-tokens 2048 --max-encoder-tokens 2048 --mlx-cache-gib 1`）。
+原始结果：`bench/results/m1/archon.json`。
+
+| c | TTFT p50 (s) | 目标 ≤ | decode tok/s/req p50 | 目标 ≥ | output tok/s | 目标 ≥ | peak mem (GiB) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | **0.497** ✅ | 0.516 | **93.8** ✅ | 91.4 | **79.7** ✅ | 76.6 | 6.90 |
+| 4 | **1.419** ✅ | 1.783 | 61.5 ❌ | 63.0 | **183.7** ✅ | 167.2 | 7.38 |
+| 8 | **2.362** ✅ | 3.408 | 42.6 ❌ | 47.7 | **245.4** ✅ | 234.7 | 7.91 |
+
+c=1 三项全部达标；c=4/8 的 TTFT 与吞吐达标（TTFT 比两家都低 20–31%），单请求 decode 未达标。
+端到端时延（TTFT + 255 / decode）每档都优于两家：c=4 5.57 s（vllm-metal 6.01、mlx-vlm 6.39），
+c=8 8.35 s（8.76、9.72）。
+
+**为什么 c≥4 的单请求 decode 与 TTFT 是此消彼长**：闭环里每个请求的生命周期要与另外约 c−1 个
+请求的 prefill（每个 ≈ 0.45 s，ViT 0.16 s + 文本 0.29 s，已在 MLX 25 TFLOP/s 的 roofline 上）重叠，
+这段时间要么算进自己的 TTFT（先把整波 prefill 做完再 decode，vllm-metal 的点），要么算进别人的
+decode 窗口（prefill 分块与 decode 同步混跑，archon 默认）。把预算调到整波一次 prefill
+（`--max-batched-tokens 8192 --max-encoder-tokens 8192`，`bench/results/m1/archon-b8192.json`）
+就换到另一侧：c=8 decode 55.5–55.8 ✅、TTFT 3.7–4.4 s ❌（c=4 decode 68.7–69.0 ✅、TTFT 1.87–2.10 s ❌；
+共享机器上两次复测波动较大）。预算调小（512/1024）只会更差（c=8 decode 36–37）。
+
+要两项同时达标只能缩短纯 decode 步：c=8 默认策略需要 ≤ 14.9 ms/步，而 roofline（4bit 权重
+9.4 ms + lm_head ≈ 1 ms + KV 读取 ≈ 4 ms）≈ 14.4 ms，实测 17.85 ms。剩余开销（每层约 14 个小
+kernel 的调度、KV 写入两次 scatter、采样前的 logits 回读与 CPU 采样期间 GPU 空闲）转入 M6：
+流水化 decode（GPU 侧取样结果直接喂下一步）、KV 写入与 q/k norm+rope 合并、可选 int8 KV。
+
+进程内引擎（`archon bench engine`，同语料，所有请求同时提交；纯 decode 步均值）：
+
+| c | TTFT p50 (s) | decode tok/s/req | output tok/s | decode 步 (ms) |
+|---:|---:|---:|---:|---:|
+| 1 | 0.454 | 94.0 | 80.9 | 10.63 |
+| 4 | 1.850 | 69.2 | 185.0 | 14.46 |
+| 8 | 2.765 | 46.7 | 248.7 | 17.85 |
+
+M1.6 的优化：阶段计时与 `archon bench engine`；
+融合 Metal kernel（激活、GLU、rope 含 f32 表、`add_rms_norm`、`rms_norm_rope`，32 位索引）；
+带偏置 linear 走 `addmm`；qkv 与 gate_up 权重拼接（`FusedLinear`）；残差加法并入下一个 norm；
+split-KV paged decode（每分区 256 key）；rayon 并行 CPU 采样；每 6 层 `async_eval` 让 GPU 与建图重叠；
+`--mlx-cache-gib` 限制 MLX buffer 缓存。正确性：真实 fixture 179/179（max|err| 4.2e-3 / 6.3e-4 /
+5.0e-3），ops 套件 517 项。
+
+```sh
+HF_HUB_OFFLINE=1 ./target/release/archon serve --model mlx-community/Qwen3-VL-4B-Instruct-4bit \
+  --port 8011 --max-num-seqs 8 &
+./target/release/archon bench serve --url http://127.0.0.1:8011 \
+  --model mlx-community/Qwen3-VL-4B-Instruct-4bit --label "archon M1.6" --concurrency 1,4,8 \
+  --extra "$EXTRA" --pid $! --out bench/results/m1/archon.json
+HF_HUB_OFFLINE=1 ./target/release/archon bench engine --model mlx-community/Qwen3-VL-4B-Instruct-4bit \
+  --concurrency 1,4,8 --max-tokens 256 --temperature 0
+```

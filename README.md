@@ -105,7 +105,7 @@ archon M1 引擎的目标是逐档不差于两者较优值。
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
 | **M0 探针** | workspace、mlx-c FFI（macOS 26.2 SDK / NAX）、autograd·custom VJP·compile 探针、tiny Qwen3-VL 在 reference + MLX 对齐 HF、基线测量 | 完成 |
-| M1 多模态引擎 | ViT + M-RoPE + DeepStack + 4bit 语言塔、paged KV、含媒体的连续批处理、前缀缓存、OpenAI/Anthropic SSE | 进行中：M1.1 量化与真实权重完成；M1.2 完成——处理器（图像/视频/模板/token ids）对 HF 逐位一致，真实媒体请求端到端 logits/greedy 对 HF(bf16) 与 mlx-vlm(4bit) 一致；M1.3 完成——`AttentionStore`/`KvStore` 契约、PagedStore 与 dense 一致（reference 逐位、MLX 容差内、batch-invariant 逐位），MSL paged decode 内核比 gather + sdpa 快 3.2–4.4×；M1.4 完成——连续批处理引擎（含媒体分块 prefill、前缀/编码缓存、抢占、Philox 采样），批组成不改输出；M1.5 完成——`archon serve`（OpenAI + Anthropic），代理契约测试全过，真实 4bit 模型服务 skydive 式 prompt（2.5k token + 1280x720 帧 + tools） |
+| M1 多模态引擎 | ViT + M-RoPE + DeepStack + 4bit 语言塔、paged KV、含媒体的连续批处理、前缀缓存、OpenAI/Anthropic SSE | 完成：M1.1 量化与真实权重完成；M1.2 完成——处理器（图像/视频/模板/token ids）对 HF 逐位一致，真实媒体请求端到端 logits/greedy 对 HF(bf16) 与 mlx-vlm(4bit) 一致；M1.3 完成——`AttentionStore`/`KvStore` 契约、PagedStore 与 dense 一致（reference 逐位、MLX 容差内、batch-invariant 逐位），MSL paged decode 内核比 gather + sdpa 快 3.2–4.4×；M1.4 完成——连续批处理引擎（含媒体分块 prefill、前缀/编码缓存、抢占、Philox 采样），批组成不改输出；M1.5 完成——`archon serve`（OpenAI + Anthropic），代理契约测试全过，真实 4bit 模型服务 skydive 式 prompt（2.5k token + 1280x720 帧 + tools）；M1.6 完成——融合 Metal kernel、split-KV、权重拼接、async eval，c=1 三项与 c=4/8 的 TTFT/吞吐达到 M0 目标，c≥4 单请求 decode 转 M6（见 `bench/README.md`） |
 | M2 训推一体 | QLoRA 共享基座、backward、4 种 loss、AdamW、adapter 热切换、exact 模式 | |
 | M3 RL 运行时 | 轨迹存储、推理优先时分调度、off-policy、partial rollout | |
 | M4 mini-skydive | Rust 智能体、回放环境、执行器、在线 RL 无重启 | |

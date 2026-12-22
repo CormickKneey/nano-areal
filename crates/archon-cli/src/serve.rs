@@ -95,9 +95,17 @@ pub struct ServeArgs {
     /// Skip the startup request that compiles the kernels.
     #[arg(long)]
     no_warmup: bool,
+    /// MLX keeps freed GPU buffers for reuse up to this much (MLX's default,
+    /// the device's memory limit, lets the footprint grow far past the live
+    /// working set).
+    #[arg(long, default_value_t = 1.0)]
+    mlx_cache_gib: f64,
 }
 
 pub fn run(a: ServeArgs) -> Result<()> {
+    if a.backend == BackendKind::Mlx {
+        archon_mlx::set_cache_limit((a.mlx_cache_gib * (1u64 << 30) as f64) as usize)?;
+    }
     dispatch(a.backend, false, Serve(a))
 }
 

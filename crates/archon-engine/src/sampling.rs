@@ -9,6 +9,8 @@
 //! logits, seed and output index — never on which requests share the batch,
 //! its slot in it, or preemption.
 
+use std::borrow::Cow;
+
 use archon_core::{Error, Result};
 
 /// Temperatures below this sample greedily.
@@ -132,25 +134,43 @@ pub fn sample(
     generated: usize,
     (seed, draw): (u64, u64),
 ) -> Result<Sampled> {
-    if logits.iter().any(|v| v.is_nan()) {
-        return Err(Error::invalid("NaN logits"));
-    }
-    let mut adj = logits.to_vec();
-    for &(t, b) in &p.logit_bias {
-        adj[t as usize] += b;
-    }
-    if generated < p.min_tokens {
-        let eos = if p.ignore_eos { &[][..] } else { eos };
-        for &t in p.stop_token_ids.iter().chain(eos) {
-            if let Some(v) = adj.get_mut(t as usize) {
-                *v = f32::NEG_INFINITY;
+    let raw_max = finite_max(logits)?;
+    let masking = generated < p.min_tokens;
+    let eos = if p.ignore_eos { &[][..] } else { eos };
+    let adjusted = !p.logit_bias.is_empty() || masking && !(p.stop_token_ids.is_empty() && eos.is_empty());
+    let adj: Cow<'_, [f32]> = if adjusted {
+        let mut a = logits.to_vec();
+        for &(t, b) in &p.logit_bias {
+            a[t as usize] += b;
+        }
+        if masking {
+            for &t in p.stop_token_ids.iter().chain(eos) {
+                if let Some(v) = a.get_mut(t as usize) {
+                    *v = f32::NEG_INFINITY;
+                }
             }
         }
-    }
-    let token = if p.is_greedy() { argmax(&adj) } else { draw_token(&adj, p, uniform(seed, draw)) };
-    let token = token.ok_or_else(|| Error::invalid("every token is masked"))?;
+        Cow::Owned(a)
+    } else {
+        Cow::Borrowed(logits)
+    };
     let t = if p.is_greedy() || p.logprob_mode == LogprobMode::Raw { 1.0 } else { p.temperature };
-    let lse = log_sum_exp(logits, t);
+    let sums = ExpSums::new(logits, raw_max, t);
+    let filtered = p.top_k > 0 || p.top_p < 1.0 || p.min_p > 0.0;
+    let token = if p.is_greedy() {
+        argmax(&adj)
+    } else if filtered {
+        draw_token(&adj, p, uniform(seed, draw))
+    } else if !adjusted && t == p.temperature {
+        sums.draw(logits, uniform(seed, draw))
+    } else {
+        let m = if adjusted { max_of(&adj) } else { raw_max };
+        (m > f32::NEG_INFINITY)
+            .then(|| ExpSums::new(&adj, m, p.temperature))
+            .and_then(|s| s.draw(&adj, uniform(seed, draw)))
+    };
+    let token = token.ok_or_else(|| Error::invalid("every token is masked"))?;
+    let lse = sums.lse();
     let lp = |i: usize| (f64::from(logits[i] / t) - lse) as f32;
     let top = top_n(logits, p.logprobs).into_iter().map(|i| (i as u32, lp(i))).collect();
     Ok(Sampled { token: token as u32, logprob: lp(token), top })
@@ -158,23 +178,139 @@ pub fn sample(
 
 /// `log_softmax(logits / t)[token]` as [`sample`] reports it.
 pub fn log_softmax_at(logits: &[f32], t: f32, token: usize) -> f32 {
-    (f64::from(logits[token] / t) - log_sum_exp(logits, t)) as f32
+    let lse = ExpSums::new(logits, max_of(logits), t).lse();
+    (f64::from(logits[token] / t) - lse) as f32
 }
 
-fn log_sum_exp(logits: &[f32], t: f32) -> f64 {
-    let m = logits.iter().map(|&x| f64::from(x / t)).fold(f64::NEG_INFINITY, f64::max);
-    m + logits.iter().map(|&x| (f64::from(x / t) - m).exp()).sum::<f64>().ln()
+/// Elements per partial sum of [`ExpSums`].
+const CHUNK: usize = 256;
+
+/// `exp(x / t - m)` (`m = max(x) / t`, so every term is in `[0, 1]`) summed
+/// per [`CHUNK`] in f64: the log-sum-exp, and the CDF an inverse-CDF draw
+/// walks without materializing per-token weights.
+struct ExpSums {
+    t: f32,
+    m: f32,
+    chunks: Vec<f64>,
+    total: f64,
+}
+
+impl ExpSums {
+    fn new(v: &[f32], max: f32, t: f32) -> Self {
+        let m = max / t;
+        let chunks: Vec<f64> = v.chunks(CHUNK).map(|c| exp_sum(c, t, m)).collect();
+        let total = chunks.iter().sum();
+        Self { t, m, chunks, total }
+    }
+
+    fn lse(&self) -> f64 {
+        f64::from(self.m) + self.total.ln()
+    }
+
+    /// The first token whose cumulative weight exceeds `u` of the total.
+    fn draw(&self, v: &[f32], u: f64) -> Option<usize> {
+        // NaN totals fail this too.
+        if self.total.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return None;
+        }
+        let target = u * self.total;
+        let mut cum = 0.0;
+        let mut last = None;
+        for (k, &c) in self.chunks.iter().enumerate() {
+            if c == 0.0 {
+                continue;
+            }
+            let base = k * CHUNK;
+            let chunk = &v[base..(base + CHUNK).min(v.len())];
+            if cum + c > target {
+                let mut inner = cum;
+                for (j, &x) in chunk.iter().enumerate() {
+                    let w = f64::from(exp_neg(x / self.t - self.m));
+                    if w > 0.0 {
+                        inner += w;
+                        last = Some(base + j);
+                        if inner > target {
+                            return last;
+                        }
+                    }
+                }
+                // Rounding between the chunk's lane sum and the in-order sum.
+                return last;
+            }
+            cum += c;
+            last = chunk.iter().rposition(|&x| exp_neg(x / self.t - self.m) > 0.0).map(|j| base + j);
+        }
+        last
+    }
+}
+
+/// `sum(exp(x / t - m))` over `v`, in eight f64 lanes (vectorizes).
+fn exp_sum(v: &[f32], t: f32, m: f32) -> f64 {
+    let mut acc = [0f64; 8];
+    let mut it = v.chunks_exact(8);
+    for c in &mut it {
+        for j in 0..8 {
+            acc[j] += f64::from(exp_neg(c[j] / t - m));
+        }
+    }
+    let rest: f64 = it.remainder().iter().map(|&x| f64::from(exp_neg(x / t - m))).sum();
+    acc.iter().sum::<f64>() + rest
+}
+
+/// `e^x` for `x <= 0` within 2 ulp (Cephes `expf`), flushing `x < -87`
+/// (below `f32::MIN_POSITIVE`, `-inf` and NaN) to 0. Branch-free so the
+/// callers' loops vectorize.
+#[inline(always)]
+fn exp_neg(x: f32) -> f32 {
+    const C1: f32 = 0.693_359_4;
+    const C2: f32 = -2.121_944_4e-4;
+    let xc = x.max(-87.0);
+    let n = (xc * std::f32::consts::LOG2_E).round();
+    let r = n.mul_add(-C2, n.mul_add(-C1, xc));
+    let mut p = 1.987_569_1e-4f32;
+    p = p.mul_add(r, 1.398_199_9e-3);
+    p = p.mul_add(r, 8.333_452e-3);
+    p = p.mul_add(r, 4.166_579_6e-2);
+    p = p.mul_add(r, 0.166_666_65);
+    p = p.mul_add(r, 0.5);
+    let y = (p * r).mul_add(r, r) + 1.0;
+    let scale = f32::from_bits(((n as i32 + 127) << 23) as u32);
+    if x >= -87.0 { y * scale } else { 0.0 }
+}
+
+/// Largest value; `Err` on NaN.
+fn finite_max(v: &[f32]) -> Result<f32> {
+    let mut nan = [false; 8];
+    let mut it = v.chunks_exact(8);
+    for c in &mut it {
+        for j in 0..8 {
+            nan[j] |= c[j].is_nan();
+        }
+    }
+    if nan.iter().any(|&b| b) || it.remainder().iter().any(|x| x.is_nan()) {
+        return Err(Error::invalid("NaN logits"));
+    }
+    Ok(max_of(v))
+}
+
+fn max_of(v: &[f32]) -> f32 {
+    let mut acc = [f32::NEG_INFINITY; 8];
+    let mut it = v.chunks_exact(8);
+    for c in &mut it {
+        for j in 0..8 {
+            acc[j] = if c[j] > acc[j] { c[j] } else { acc[j] };
+        }
+    }
+    it.remainder().iter().chain(&acc).fold(f32::NEG_INFINITY, |m, &x| if x > m { x } else { m })
 }
 
 /// Highest finite value, lowest index on ties.
 fn argmax(v: &[f32]) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    for (i, &x) in v.iter().enumerate() {
-        if x > f32::NEG_INFINITY && best.is_none_or(|b| x > v[b]) {
-            best = Some(i);
-        }
+    let m = max_of(v);
+    if m == f32::NEG_INFINITY {
+        return None;
     }
-    best
+    v.iter().position(|&x| x == m)
 }
 
 /// Indices of the `n` largest values (desc, ties by lower index).
@@ -196,13 +332,13 @@ fn top_n(v: &[f32], n: usize) -> Vec<usize> {
 /// Temperature, `min_p`, `top_k`, `top_p`, then the inverse CDF at `u` over
 /// the kept tokens in id order.
 fn draw_token(adj: &[f32], p: &SamplingParams, u: f64) -> Option<usize> {
-    let z: Vec<f32> = adj.iter().map(|&x| x / p.temperature).collect();
-    let m = z.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let t = p.temperature;
+    let m = max_of(adj) / t;
     if m == f32::NEG_INFINITY {
         return None;
     }
     // Weights relative to the top token: w = p / p_max.
-    let w: Vec<f64> = z.iter().map(|&x| f64::from(x - m).exp()).collect();
+    let w: Vec<f64> = adj.iter().map(|&x| f64::from(exp_neg(x / t - m))).collect();
     let min_w = f64::from(p.min_p);
     let mut kept: Vec<usize> = (0..w.len()).filter(|&i| w[i] > 0.0 && w[i] >= min_w).collect();
     let order = |a: &usize, b: &usize| w[*b].total_cmp(&w[*a]).then(a.cmp(b));
@@ -377,6 +513,39 @@ mod tests {
         let raw = SamplingParams { logprob_mode: LogprobMode::Raw, ..p };
         let r = sample(&l, &raw, &[], 0, (3, 0)).unwrap();
         assert!((r.logprob - log_softmax_at(&l, 1.0, 2)).abs() < 1e-7);
+    }
+
+    #[test]
+    fn exp_neg_is_within_two_ulp_and_flushes_the_far_tail() {
+        for i in 0..=870_000 {
+            let x = -(i as f32) * 1e-4;
+            let want = f64::from(x).exp();
+            let got = f64::from(exp_neg(x));
+            assert!((got - want).abs() <= 2.5 * want * f64::from(f32::EPSILON), "{x}: {got} vs {want}");
+        }
+        assert_eq!(exp_neg(-88.0), 0.0);
+        assert_eq!(exp_neg(f32::NEG_INFINITY), 0.0);
+        assert_eq!(exp_neg(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn chunked_draws_match_a_plain_inverse_cdf() {
+        // Several chunks, a masked run, and draws near both ends.
+        let l: Vec<f32> =
+            (0..1000).map(|i| if (300..700).contains(&i) { f32::NEG_INFINITY } else { (i % 7) as f32 * 0.3 }).collect();
+        let s = ExpSums::new(&l, max_of(&l), 0.9);
+        let w: Vec<f64> = l.iter().map(|&x| (f64::from(x / 0.9) - f64::from(s.m)).exp()).collect();
+        let total: f64 = w.iter().sum();
+        for u in [0.0, 1e-9, 0.25, 0.37, 0.61, 0.75, 0.999_999] {
+            let got = s.draw(&l, u).unwrap();
+            let mut cum = 0.0;
+            let want = w.iter().position(|&x| {
+                cum += x;
+                cum > u * total
+            });
+            assert_eq!(Some(got), want, "u {u}");
+            assert!(!(300..700).contains(&got));
+        }
     }
 
     #[test]

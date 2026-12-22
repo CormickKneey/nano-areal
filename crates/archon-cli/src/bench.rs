@@ -12,6 +12,8 @@ use serde_json::{Map, Value};
 pub enum BenchCmd {
     /// Load an OpenAI-compatible streaming server with image requests.
     Serve(Box<ServeArgs>),
+    /// Run the engine in-process (no HTTP) with a per-phase step breakdown.
+    Engine(Box<crate::bench_engine::EngineArgs>),
     /// Render saved `serve` reports as one markdown table.
     Table {
         /// Report JSON files.
@@ -62,6 +64,7 @@ pub struct ServeArgs {
 pub fn run(cmd: BenchCmd) -> Result<()> {
     match cmd {
         BenchCmd::Serve(a) => serve(*a),
+        BenchCmd::Engine(a) => crate::bench_engine::run(*a),
         BenchCmd::Table { reports } => {
             let reports = reports
                 .iter()

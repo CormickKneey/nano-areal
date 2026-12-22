@@ -69,6 +69,11 @@ pub enum Op {
     /// Inputs `x, w[, b]`.
     Linear,
     RmsNorm(f32),
+    /// Inputs `x, r, w`; the output stacks `(x + r, rms_norm(x + r))` on a
+    /// new leading axis.
+    AddRmsNorm(f32),
+    /// Inputs `x, w, cos, sin`.
+    RmsNormRope(f32),
     /// Inputs `x[, w][, b]`.
     LayerNorm {
         eps: f32,
@@ -76,6 +81,8 @@ pub enum Op {
         bias: bool,
     },
     Rope,
+    /// Inputs `gate, up`.
+    Glu(UnaryOp),
     Sdpa {
         scale: f32,
         mask: Mask,
@@ -106,8 +113,11 @@ impl Op {
             Op::Softmax(_)
                 | Op::Linear
                 | Op::RmsNorm(_)
+                | Op::AddRmsNorm(_)
+                | Op::RmsNormRope(_)
                 | Op::LayerNorm { .. }
                 | Op::Rope
+                | Op::Glu(_)
                 | Op::Sdpa { .. }
                 | Op::Dequantize(_)
                 | Op::QuantizedMatmul(_)
@@ -225,12 +235,19 @@ pub fn apply<X: Backend>(op: &Op, ins: &[X::Tensor]) -> Result<X::Tensor> {
         Op::Softmax(axis) => X::softmax(&ins[0], *axis),
         Op::Linear => X::linear(&ins[0], &ins[1], ins.get(2)),
         Op::RmsNorm(eps) => X::rms_norm(&ins[0], &ins[1], *eps),
+        Op::AddRmsNorm(eps) => {
+            let (s, n) = X::add_rms_norm(&ins[0], &ins[1], &ins[2], *eps)?;
+            let lead = |t: &X::Tensor| X::reshape(t, &[&[1], X::shape(t).as_slice()].concat());
+            X::concat(&[&lead(&s)?, &lead(&n)?], 0)
+        }
+        Op::RmsNormRope(eps) => X::rms_norm_rope(&ins[0], &ins[1], *eps, &ins[2], &ins[3]),
         Op::LayerNorm { eps, weight, bias } => {
             let w = weight.then(|| &ins[1]);
             let b = bias.then(|| &ins[1 + *weight as usize]);
             X::layer_norm(&ins[0], w, b, *eps)
         }
         Op::Rope => X::rope(&ins[0], &ins[1], &ins[2]),
+        Op::Glu(act) => X::glu(*act, &ins[0], &ins[1]),
         Op::Sdpa { scale, mask } => X::sdpa(&ins[0], &ins[1], &ins[2], *scale, mask.as_mask()),
         Op::Dequantize(spec) => X::dequantize(&ins[0], &ins[1], &ins[2], *spec),
         Op::QuantizedMatmul(spec) => X::quantized_matmul(&ins[0], &ins[1], &ins[2], &ins[3], *spec),
@@ -534,6 +551,26 @@ pub fn cases(seed: u64) -> Vec<Case> {
             vec![x.clone(), Input::random(r, &[d], dt, 0.5, 1.5)],
             t,
         ));
+        for d in [d, r.range(300, 700)] {
+            let shape = [r.range(1, 4), d];
+            let ins = vec![
+                Input::random(r, &shape, dt, -3.0, 3.0),
+                Input::random(r, &shape, dt, -3.0, 3.0),
+                Input::random(r, &[d], dt, 0.5, 1.5),
+            ];
+            out.push(case(format!("add_rms_norm {dt} d {d}"), Op::AddRmsNorm(1e-6), ins, t));
+        }
+        for (hd, tables) in [(2 * r.range(1, 9), dt), (128, dt), (64, DType::F32)] {
+            // q/k heads `(L, H, D)` read as a strided view, tables `(L, 1, D)`.
+            let (l, h) = (r.range(1, 6), r.range(1, 5));
+            let ins = vec![
+                Input::random(r, &[l, h, hd], dt, -3.0, 3.0).strided(&[1, 0, 2]),
+                Input::random(r, &[hd], dt, 0.5, 1.5),
+                Input::random(r, &[l, 1, hd], tables, -1.0, 1.0),
+                Input::random(r, &[l, 1, hd], tables, -1.0, 1.0),
+            ];
+            out.push(case(format!("rms_norm_rope {dt} d {hd} {tables} tables"), Op::RmsNormRope(1e-6), ins, t));
+        }
         for (weight, bias) in [(true, true), (true, false), (false, false)] {
             let mut ins = vec![x.clone()];
             if weight {
@@ -555,6 +592,29 @@ pub fn cases(seed: u64) -> Vec<Case> {
         out.push(case(format!("rope {dt} (B,H,L,D) x (L,D)"), Op::Rope, ins, t));
         let ins = vec![Input::random(r, &[l, h, hd], dt, -2.0, 2.0), cs(r, &[l, 1, hd]), cs(r, &[l, 1, hd])];
         out.push(case(format!("rope {dt} (L,H,D) x (L,1,D)"), Op::Rope, ins, t));
+        if dt != DType::F32 {
+            // f32 tables: rotate in f32, round once (HF's vision rotary).
+            let f = |r: &mut Rng, s: &[usize]| Input::random(r, s, DType::F32, -1.0, 1.0);
+            let ins = vec![Input::random(r, &[l, h, hd], dt, -2.0, 2.0), f(r, &[l, 1, hd]), f(r, &[l, 1, hd])];
+            out.push(case(format!("rope {dt} x f32 tables"), Op::Rope, ins, t));
+        }
+        for act in [UnaryOp::Silu, UnaryOp::GeluTanh, UnaryOp::GeluErf] {
+            let shape = r.shape(2, 9);
+            let ins = vec![Input::random(r, &shape, dt, -4.0, 4.0), Input::random(r, &shape, dt, -2.0, 2.0)];
+            out.push(case(format!("glu {act:?} {dt} {shape:?}"), Op::Glu(act), ins, t));
+        }
+        let shape = r.shape(3, 6);
+        let ins = vec![
+            Input::random(r, &shape, dt, -4.0, 4.0).strided(&[2, 0, 1]),
+            Input::random(r, &[shape[2]], dt, -2.0, 2.0),
+        ];
+        out.push(case(format!("glu Silu {dt} strided x broadcast"), Op::Glu(UnaryOp::Silu), ins, t));
+        let shape = [r.range(1, 5), r.range(1, 4), 4 * r.range(1, 4)];
+        let ins = vec![
+            Input::random(r, &shape, dt, -4.0, 4.0).strided(&[1, 2, 0]),
+            Input::random(r, &shape, dt, -2.0, 2.0).strided(&[2, 0, 1]),
+        ];
+        out.push(case(format!("glu GeluTanh {dt} strided x strided"), Op::Glu(UnaryOp::GeluTanh), ins, t));
 
         for (mask_kind, batch, rep) in [(0, 2, 1), (1, 1, 2), (1, 2, 3), (2, 1, 2)] {
             let (hkv, d) = (r.range(1, 3), r.range(2, 17));

@@ -14,6 +14,7 @@ flaws = []
 [dependencies]
 archon-core.workspace = true
 archon-nn.workspace = true
+rayon.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 

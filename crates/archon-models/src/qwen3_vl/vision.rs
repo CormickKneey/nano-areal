@@ -195,8 +195,8 @@ impl<B: Backend> VisionTower<B> {
         let part = |i: usize, rope: bool| -> Result<Tensor<B>> {
             let mut t = qkv.slice(1, i, i + 1)?.reshape(&[np, hh, d])?;
             if rope {
-                // HF applies the vision rotary in f32.
-                t = t.cast(DType::F32)?.rope(cos, sin)?.cast(self.dtype)?;
+                // f32 tables: HF applies the vision rotary in f32.
+                t = t.rope(cos, sin)?;
             }
             t.permute(&[1, 0, 2])?.reshape(&[1, hh, np, d])
         };

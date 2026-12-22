@@ -23,7 +23,7 @@ mod request;
 pub mod sampling;
 
 pub use config::{EngineConfig, Flaw};
-pub use engine::{Engine, EngineInfo, EngineStats};
+pub use engine::{Engine, EngineInfo, EngineStats, StepTimes};
 pub use handle::{Completion, EngineHandle, RequestStream};
 pub use hash::MediaHash;
 pub use request::{Event, FinishReason, MediaItem, Output, Request, RequestId, TokenOutput, Usage};

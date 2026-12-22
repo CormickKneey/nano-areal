@@ -85,6 +85,11 @@ impl<B: Backend> Tensor<B> {
         B::eval(&[&self.inner])
     }
 
+    /// See [`Backend::async_eval`].
+    pub fn async_eval(&self) -> Result<()> {
+        B::async_eval(&[&self.inner])
+    }
+
     pub fn shape(&self) -> Vec<usize> {
         B::shape(&self.inner)
     }
@@ -228,11 +233,24 @@ impl<B: Backend> Tensor<B> {
     pub fn rms_norm(&self, w: &Self, eps: f32) -> Result<Self> {
         B::rms_norm(&self.inner, &w.inner, eps).map(Self::from_inner)
     }
+    /// `(self + r, rms_norm(self + r))`; see [`Backend::add_rms_norm`].
+    pub fn add_rms_norm(&self, r: &Self, w: &Self, eps: f32) -> Result<(Self, Self)> {
+        let (s, n) = B::add_rms_norm(&self.inner, &r.inner, &w.inner, eps)?;
+        Ok((Self::from_inner(s), Self::from_inner(n)))
+    }
+    /// `rope(rms_norm(self))`; see [`Backend::rms_norm_rope`].
+    pub fn rms_norm_rope(&self, w: &Self, eps: f32, cos: &Self, sin: &Self) -> Result<Self> {
+        B::rms_norm_rope(&self.inner, &w.inner, eps, &cos.inner, &sin.inner).map(Self::from_inner)
+    }
     pub fn layer_norm(&self, w: Option<&Self>, b: Option<&Self>, eps: f32) -> Result<Self> {
         B::layer_norm(&self.inner, w.map(|w| &w.inner), b.map(|b| &b.inner), eps).map(Self::from_inner)
     }
     pub fn rope(&self, cos: &Self, sin: &Self) -> Result<Self> {
         B::rope(&self.inner, &cos.inner, &sin.inner).map(Self::from_inner)
+    }
+    /// `act(self) * up`; see [`Backend::glu`].
+    pub fn glu(&self, act: UnaryOp, up: &Self) -> Result<Self> {
+        B::glu(act, &self.inner, &up.inner).map(Self::from_inner)
     }
 
     // ---- quantized weights ------------------------------------------------------------

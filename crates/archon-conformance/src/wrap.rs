@@ -47,6 +47,9 @@ impl<B: Backend> Backend for Composed<B> {
     fn eval(ts: &[&Self::Tensor]) -> Result<()> {
         B::eval(ts)
     }
+    fn async_eval(ts: &[&Self::Tensor]) -> Result<()> {
+        B::async_eval(ts)
+    }
     fn cast(t: &Self::Tensor, dtype: DType) -> Result<Self::Tensor> {
         B::cast(t, dtype)
     }

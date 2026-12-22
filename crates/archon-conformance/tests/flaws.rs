@@ -25,6 +25,9 @@ const NIBBLE_REVERSED: u8 = 5;
 const PAGED_TOP_LEFT: u8 = 6;
 const SCATTER_OFF_BY_ONE: u8 = 7;
 const BATCH_VARIANT: u8 = 8;
+const GLU_SWAPPED: u8 = 9;
+const ADD_RMS_STALE: u8 = 10;
+const RMS_ROPE_UNWEIGHTED: u8 = 11;
 
 /// `Reference` with flaw `K` injected.
 #[derive(Copy, Clone, Default, Debug)]
@@ -101,6 +104,27 @@ impl<const K: u8> Backend for Flawed<K> {
     }
     fn layer_norm(x: &CpuTensor, w: Option<&CpuTensor>, b: Option<&CpuTensor>, eps: f32) -> Result<CpuTensor> {
         Reference::layer_norm(x, w, b, eps)
+    }
+    fn glu(act: UnaryOp, gate: &CpuTensor, up: &CpuTensor) -> Result<CpuTensor> {
+        if K == GLU_SWAPPED {
+            return Reference::glu(act, up, gate);
+        }
+        Reference::glu(act, gate, up)
+    }
+    fn add_rms_norm(x: &CpuTensor, r: &CpuTensor, w: &CpuTensor, eps: f32) -> Result<(CpuTensor, CpuTensor)> {
+        let (s, n) = Reference::add_rms_norm(x, r, w, eps)?;
+        if K == ADD_RMS_STALE {
+            // Normalizes the residual stream before the update landed.
+            return Ok((s, Reference::rms_norm(x, w, eps)?));
+        }
+        Ok((s, n))
+    }
+    fn rms_norm_rope(x: &CpuTensor, w: &CpuTensor, eps: f32, cos: &CpuTensor, sin: &CpuTensor) -> Result<CpuTensor> {
+        if K == RMS_ROPE_UNWEIGHTED {
+            let ones = Reference::full(&Reference::shape(w), 1.0, Reference::dtype(w))?;
+            return Reference::rms_norm_rope(x, &ones, eps, cos, sin);
+        }
+        Reference::rms_norm_rope(x, w, eps, cos, sin)
     }
     fn rope(x: &CpuTensor, cos: &CpuTensor, sin: &CpuTensor) -> Result<CpuTensor> {
         if K == ROPE_NO_ROTATE {
@@ -180,6 +204,9 @@ fn backend_suite_catches_operator_flaws() {
     assert_caught(&backend::check_all::<Flawed<NO_CAUSAL>>(), "Causal");
     assert_caught(&backend::check_all::<Flawed<SEGMENTS_AS_NONE>>(), "Segments");
     assert_caught(&backend::check_all::<Flawed<ROPE_NO_ROTATE>>(), "rope");
+    assert_caught(&backend::check_all::<Flawed<GLU_SWAPPED>>(), "glu");
+    assert_caught(&backend::check_all::<Flawed<ADD_RMS_STALE>>(), "add_rms_norm");
+    assert_caught(&backend::check_all::<Flawed<RMS_ROPE_UNWEIGHTED>>(), "rms_norm_rope");
     assert_caught(&backend::check_all::<Flawed<BF16_TRUNCATE>>(), "cast f32->bf16");
     let reversed = backend::check_all::<Flawed<NIBBLE_REVERSED>>();
     for op in ["dequantize", "quantized_matmul", "quantized_gather"] {

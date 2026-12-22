@@ -17,6 +17,7 @@ archon-conformance.workspace = true
 archon-reference.workspace = true
 archon-mlx.workspace = true
 archon-engine.workspace = true
+archon-media.workspace = true
 archon-models.workspace = true
 archon-server.workspace = true
 archon-tokenizer.workspace = true

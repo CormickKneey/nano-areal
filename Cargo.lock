@@ -130,6 +130,7 @@ dependencies = [
  "archon-conformance",
  "archon-core",
  "archon-engine",
+ "archon-media",
  "archon-mlx",
  "archon-models",
  "archon-reference",
@@ -175,6 +176,7 @@ dependencies = [
  "archon-models",
  "archon-nn",
  "archon-reference",
+ "rayon",
  "sha2",
  "tokio",
 ]

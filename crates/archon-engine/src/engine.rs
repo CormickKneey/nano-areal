@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Instant;
 
 use archon_core::{
     Backend, Error, KvStore, LogitsRows, MediaEmbedding, MediaInput, Model, Result, SeqChunk, SeqId, SequenceLayout,
@@ -13,6 +14,8 @@ use crate::config::{EngineConfig, Flaw};
 use crate::encode_cache::EncodeCache;
 use crate::hash::{MediaHash, chain_root, extend_chain};
 use crate::request::{Event, FinishReason, MediaItem, Output, Request, RequestId, TokenOutput, Usage};
+use rayon::prelude::*;
+
 use crate::sampling::{SamplingParams, sample};
 
 /// Static facts about a loaded engine.
@@ -52,6 +55,23 @@ pub struct EngineStats {
     /// Media items served from the encoder cache.
     pub encode_cache_hits: u64,
     pub encode_cache_bytes: usize,
+    /// Cumulative wall time per step phase.
+    pub time: StepTimes,
+}
+
+/// Cumulative engine-thread wall time (microseconds) per step phase.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StepTimes {
+    /// Scheduling and prefix-cache bookkeeping.
+    pub schedule_us: u64,
+    /// Media encoding (graph build and evaluation).
+    pub encode_us: u64,
+    /// Building the forward graph.
+    pub build_us: u64,
+    /// Evaluating the forward graph and reading back the logits.
+    pub eval_us: u64,
+    /// Sampling and committing results.
+    pub sample_us: u64,
 }
 
 /// A continuous-batching engine over one model.
@@ -415,7 +435,9 @@ impl<B: Backend> Engine<B> {
     /// [`Event::Error`]; `Err` means the engine's own state is broken.
     pub fn step(&mut self) -> Result<Vec<Output>> {
         let mut out = Vec::new();
+        let t0 = Instant::now();
         let sched = self.schedule()?;
+        self.stats.time.schedule_us += t0.elapsed().as_micros() as u64;
         let mut gone = vec![false; self.running.len()];
         if sched.plan.is_empty() {
             let preempted = sched.preempted.iter().any(|&p| p);
@@ -430,7 +452,11 @@ impl<B: Backend> Engine<B> {
             self.stats.steps += 1;
             self.stats.forward_tokens += sched.plan.iter().map(|p| p.1 as u64).sum::<u64>();
             match self.run(&sched) {
-                Ok(rows) => self.advance(&sched, &rows, &mut gone, &mut out)?,
+                Ok(rows) => {
+                    let t = Instant::now();
+                    self.advance(&sched, &rows, &mut gone, &mut out)?;
+                    self.stats.time.sample_us += t.elapsed().as_micros() as u64;
+                }
                 Err(e) => {
                     for &(i, _) in &sched.plan {
                         let s = &mut self.running[i];
@@ -586,8 +612,13 @@ impl<B: Backend> Engine<B> {
     /// Encode, forward and read back the logits rows of a scheduled step.
     fn run(&mut self, sched: &Schedule) -> Result<Vec<Option<Vec<f32>>>> {
         if !sched.encode.order.is_empty() {
+            let t = Instant::now();
             let inputs: Vec<&MediaInput> = sched.encode.order.iter().map(|(_, x)| &**x).collect();
             let embeds = self.model.encode_media(&inputs)?;
+            let ts: Vec<&B::Tensor> =
+                embeds.iter().flat_map(|e| std::iter::once(&e.embeds).chain(&e.extra)).map(|t| t.inner()).collect();
+            B::eval(&ts)?;
+            self.stats.time.encode_us += t.elapsed().as_micros() as u64;
             if embeds.len() != inputs.len() {
                 return Err(Error::invalid(format!("{} media encoded into {}", inputs.len(), embeds.len())));
             }
@@ -609,6 +640,7 @@ impl<B: Backend> Engine<B> {
         }
 
         // Each chunk's spans index a compact list of the embeddings it uses.
+        let t_build = Instant::now();
         let running = &self.running;
         let mut layouts = Vec::with_capacity(sched.plan.len());
         let mut refs: Vec<Vec<&MediaEmbedding<B>>> = Vec::with_capacity(sched.plan.len());
@@ -643,13 +675,15 @@ impl<B: Backend> Engine<B> {
         let seqs: Vec<SeqId> =
             sched.plan.iter().map(|&(i, _)| running[i].kv.expect("planned requests hold kv")).collect();
         let logits = forward_step(&*self.model, &mut self.store, &seqs, &chunks)?;
+        let t_eval = Instant::now();
+        self.stats.time.build_us += (t_eval - t_build).as_micros() as u64;
 
         // Lazy backends: materialize this step's KV writes with the logits.
         let mut ts: Vec<&B::Tensor> = self.store.pools().map(|t| t.inner()).collect();
         ts.extend(logits.iter().flatten().map(|t| t.inner()));
         B::eval(&ts)?;
         let vocab = self.vocab;
-        logits
+        let rows = logits
             .into_iter()
             .map(|l| {
                 let Some(t) = l else { return Ok(None) };
@@ -659,7 +693,9 @@ impl<B: Backend> Engine<B> {
                     false => Err(Error::shape(format!("logits {:?} for vocab {vocab}", t.shape()))),
                 }
             })
-            .collect()
+            .collect();
+        self.stats.time.eval_us += t_eval.elapsed().as_micros() as u64;
+        rows
     }
 
     /// Commit a step's progress: cache full blocks, release media no longer
@@ -673,7 +709,29 @@ impl<B: Backend> Engine<B> {
     ) -> Result<()> {
         let bs = self.store.block_size();
         let with_media = !self.cfg.has(Flaw::PrefixIgnoresMedia);
-        for (k, (&(i, n), row)) in sched.plan.iter().zip(rows).enumerate() {
+        let by_slot = self.cfg.has(Flaw::RngBySlot);
+        let jobs: Vec<_> = sched
+            .plan
+            .iter()
+            .zip(rows)
+            .enumerate()
+            .filter_map(|(k, (&(i, _), row))| {
+                let s = &self.running[i];
+                let draw = if by_slot { k } else { s.generated() };
+                row.as_deref().map(|row| (row, &s.sampling, s.generated(), (s.seed, draw as u64)))
+            })
+            .collect();
+        let eos = &self.eos;
+        let pick = |&(row, p, generated, rng): &(&[f32], &SamplingParams, usize, (u64, u64))| {
+            sample(row, p, eos, generated, rng)
+        };
+        // Rows are independent; a draw depends only on its own row and stream.
+        let mut picks = match jobs.len() {
+            0 | 1 => jobs.iter().map(pick).collect::<Vec<_>>(),
+            _ => jobs.par_iter().map(pick).collect(),
+        }
+        .into_iter();
+        for (&(i, n), row) in sched.plan.iter().zip(rows) {
             let s = &mut self.running[i];
             let kv = s.kv.expect("planned requests hold kv");
             s.computed += n;
@@ -686,10 +744,10 @@ impl<B: Backend> Engine<B> {
                 s.extend_hashes(bs, with_media);
                 self.store.cache_blocks(kv, &s.hashes)?;
             }
-            let Some(row) = row else { continue };
-            let generated = s.generated();
-            let draw = if self.cfg.has(Flaw::RngBySlot) { k } else { generated };
-            let event = match sample(row, &s.sampling, &self.eos, generated, (s.seed, draw as u64)) {
+            if row.is_none() {
+                continue;
+            }
+            let event = match picks.next().expect("one pick per sampled row") {
                 Ok(x) => {
                     s.tokens.push(x.token);
                     s.layout.push_text(1);

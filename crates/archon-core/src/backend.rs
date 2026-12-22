@@ -153,6 +153,12 @@ pub trait Backend: Copy + Clone + Default + Debug + Send + Sync + 'static {
     fn eval(_ts: &[&Self::Tensor]) -> Result<()> {
         Ok(())
     }
+    /// Start materializing `ts` without waiting (a scheduling hint: lazy
+    /// backends overlap the device work with building the rest of the graph).
+    /// Values are unaffected. Eager backends do nothing.
+    fn async_eval(_ts: &[&Self::Tensor]) -> Result<()> {
+        Ok(())
+    }
 
     // ---- layout ------------------------------------------------------------
 
@@ -217,6 +223,33 @@ pub trait Backend: Copy + Clone + Default + Debug + Send + Sync + 'static {
         Self::binary(BinaryOp::Mul, &y, &Self::cast(w, dt)?)
     }
 
+    /// Residual add then RMSNorm (the pre-norm transformer seam):
+    /// `s = x + r` rounded to the dtype, returns `(s, rms_norm(s, w, eps))`.
+    /// requires: `x`, `r` of one float dtype.
+    fn add_rms_norm(
+        x: &Self::Tensor,
+        r: &Self::Tensor,
+        w: &Self::Tensor,
+        eps: f32,
+    ) -> Result<(Self::Tensor, Self::Tensor)> {
+        let s = Self::binary(BinaryOp::Add, x, r)?;
+        let n = Self::rms_norm(&s, w, eps)?;
+        Ok((s, n))
+    }
+
+    /// `rope(rms_norm(x, w, eps), cos, sin)`: per-head q/k normalization
+    /// followed by the rotary embedding, the normalized value rounded to the
+    /// dtype in between. Same requirements as [`Backend::rope`].
+    fn rms_norm_rope(
+        x: &Self::Tensor,
+        w: &Self::Tensor,
+        eps: f32,
+        cos: &Self::Tensor,
+        sin: &Self::Tensor,
+    ) -> Result<Self::Tensor> {
+        Self::rope(&Self::rms_norm(x, w, eps)?, cos, sin)
+    }
+
     /// `(x - mean) / sqrt(var + eps) * w + b` over the last axis (biased variance).
     fn layer_norm(
         x: &Self::Tensor,
@@ -242,22 +275,21 @@ pub trait Backend: Copy + Clone + Default + Debug + Send + Sync + 'static {
         Self::cast(&y, dt)
     }
 
+    /// Gated linear unit `act(gate) * up` (the SwiGLU / GeGLU MLP core):
+    /// the activation rounded to the input dtype, then the product rounded.
+    /// requires: `gate` and `up` of one float dtype, broadcast-compatible.
+    fn glu(act: UnaryOp, gate: &Self::Tensor, up: &Self::Tensor) -> Result<Self::Tensor> {
+        Self::binary(BinaryOp::Mul, &Self::unary(act, gate)?, up)
+    }
+
     /// Rotary embedding, "rotate-half" convention:
     /// `x * cos + concat(-x[.., D/2:], x[.., :D/2]) * sin`.
     /// `cos`/`sin` broadcast against `x` (typically `(L, D)` vs `(.., L, D)`).
+    /// Tables of another float dtype (one for both) set the compute dtype:
+    /// `x` is cast to it and the result cast back once (HF rotates vision
+    /// q/k in f32).
     fn rope(x: &Self::Tensor, cos: &Self::Tensor, sin: &Self::Tensor) -> Result<Self::Tensor> {
-        let shape = Self::shape(x);
-        let last = shape.len() - 1;
-        let d = shape[last];
-        if d % 2 != 0 {
-            return Err(Error::shape(format!("rope needs an even last dim, got {d}")));
-        }
-        let x1 = Self::slice(x, last, 0, d / 2)?;
-        let x2 = Self::slice(x, last, d / 2, d)?;
-        let rot = Self::concat(&[&Self::unary(UnaryOp::Neg, &x2)?, &x1], last)?;
-        let a = Self::binary(BinaryOp::Mul, x, cos)?;
-        let b = Self::binary(BinaryOp::Mul, &rot, sin)?;
-        Self::binary(BinaryOp::Add, &a, &b)
+        rope_composed::<Self>(x, cos, sin)
     }
 
     /// Scaled dot-product attention with grouped KV heads.
@@ -374,4 +406,30 @@ pub trait Backend: Copy + Clone + Default + Debug + Send + Sync + 'static {
         let g = |t: &Self::Tensor| Self::gather(t, ids);
         Self::dequantize(&g(w)?, &g(scales)?, &g(biases)?, spec)
     }
+}
+
+/// The default [`Backend::rope`] composition, callable by overrides that
+/// fall back for shapes their kernel does not cover.
+pub fn rope_composed<B: Backend>(x: &B::Tensor, cos: &B::Tensor, sin: &B::Tensor) -> Result<B::Tensor> {
+    let shape = B::shape(x);
+    let Some(last) = shape.len().checked_sub(1) else {
+        return Err(Error::shape("rope needs rank >= 1"));
+    };
+    let d = shape[last];
+    if d % 2 != 0 {
+        return Err(Error::shape(format!("rope needs an even last dim, got {d}")));
+    }
+    let (xt, ct) = (B::dtype(x), B::dtype(cos));
+    if ct != xt {
+        if B::dtype(sin) != ct || !ct.is_float() || !xt.is_float() {
+            return Err(Error::DType(format!("rope x {xt} with cos {ct} / sin {}", B::dtype(sin))));
+        }
+        return B::cast(&rope_composed::<B>(&B::cast(x, ct)?, cos, sin)?, xt);
+    }
+    let x1 = B::slice(x, last, 0, d / 2)?;
+    let x2 = B::slice(x, last, d / 2, d)?;
+    let rot = B::concat(&[&B::unary(UnaryOp::Neg, &x2)?, &x1], last)?;
+    let a = B::binary(BinaryOp::Mul, x, cos)?;
+    let b = B::binary(BinaryOp::Mul, &rot, sin)?;
+    B::binary(BinaryOp::Add, &a, &b)
 }

@@ -12,21 +12,21 @@
 //!   operator stays batch-invariant. Shapes the kernel does not cover fall
 //!   back to the composition.
 
-use std::cell::OnceCell;
-use std::ffi::{CString, c_char, c_int};
-
 use archon_core::attention::{PagedMeta, check_scatter, paged_attention_composed, paged_attention_seq};
 use archon_core::host::HostData;
 use archon_core::{Backend, DType, Result};
 use archon_mlx_sys as sys;
 
-use crate::ffi::{self, Array, VecArray, check, dims, err, to_mlx};
+use crate::ffi::Array;
+use crate::kernels::{Launch, Spec, TArg};
 use crate::{Mlx, scalar};
 
 /// Longest query chunk served by the decode kernel.
 pub(crate) const DECODE_MAX_Q: usize = 8;
 /// Threadgroup memory the kernel's merge buffers may use.
 const TG_BYTES: usize = 16 * 1024;
+/// Keys per split-KV decode partition (rounded up to whole blocks).
+const PARTITION_KEYS: usize = 256;
 const SOURCE: &str = include_str!("paged_attention.metal");
 
 pub(crate) fn scatter_rows(dst: &Array, idx: &Array, src: &Array) -> Result<Array> {
@@ -101,8 +101,10 @@ pub(crate) fn paged_attention(
     Mlx::concat(&parts.iter().collect::<Vec<_>>(), 0)
 }
 
-/// The decode kernel over `rows` (`[q row, seq, visible keys]` triples):
-/// `(R, Hq, D)`.
+/// The decode kernels over `rows` (`[q row, seq, visible keys]` triples):
+/// `(R, Hq, D)`. Each row's keys split into partitions of
+/// [`partition_blocks`] blocks (one threadgroup per partition and kv head,
+/// so a single long sequence still fills the GPU), merged in order.
 fn decode(
     q: &Array,
     k_pool: &Array,
@@ -114,117 +116,89 @@ fn decode(
 ) -> Result<Array> {
     let (r, rep) = (rows.len() / 3, hq / hkv);
     let nsg = simdgroups(rep, d);
-    let rows = Mlx::from_host(HostData::I32(rows), &[r, 3])?;
-    let params = [meta.block_size(), meta.max_blocks(), hkv].map(|v| v as i32);
-    let params = Mlx::from_host(HostData::I32(&params), &[3])?;
-    let scale = scalar(scale)?;
-    let inputs = VecArray::new(&[q, k_pool, v_pool, meta.block_tables(), &rows, &params, &scale]);
-    let config = Config::new()?;
-    let out_shape = dims(&[r, hq, d])?;
-    let width = (32 * nsg) as c_int;
-    // SAFETY: `config` is live; names are NUL-terminated and copied by mlx-c.
-    unsafe {
-        let c = config.0;
-        check(
-            sys::mlx_fast_metal_kernel_config_add_output_arg(c, out_shape.as_ptr(), 3, to_mlx(q.dtype())),
-            "kernel output",
-        )?;
-        check(sys::mlx_fast_metal_kernel_config_set_grid(c, width, dims(&[r])?[0], hkv as c_int), "kernel grid")?;
-        check(sys::mlx_fast_metal_kernel_config_set_thread_group(c, width, 1, 1), "kernel threadgroup")?;
-        check(
-            sys::mlx_fast_metal_kernel_config_add_template_arg_dtype(c, c"T".as_ptr(), to_mlx(q.dtype())),
-            "kernel T",
-        )?;
-        for (name, v) in [(c"D", d), (c"REP", rep), (c"NSG", nsg)] {
-            check(sys::mlx_fast_metal_kernel_config_add_template_arg_int(c, name.as_ptr(), v as c_int), "kernel arg")?;
+    let bs = meta.block_size();
+    let pb = partition_blocks(bs);
+    let (mut work, mut merge) = (Vec::new(), Vec::with_capacity(2 * r));
+    for row in rows.chunks_exact(3) {
+        let parts = (row[2] as usize).div_ceil(bs).div_ceil(pb);
+        merge.extend([(work.len() / 4) as i32, parts as i32]);
+        for p in 0..parts {
+            work.extend([row[0], row[1], row[2], p as i32]);
         }
     }
-    let mut outputs = VecArray::empty();
-    KERNEL.with(|k| -> Result<()> {
-        let kernel = k.get_or_init(Kernel::new);
-        let kernel = kernel.as_ref().map_err(|e| err(format!("paged_attention kernel: {e}")))?;
-        // SAFETY: live kernel, inputs and config; writes the output vector.
-        check(
-            unsafe {
-                sys::mlx_fast_metal_kernel_apply(outputs.raw_mut(), kernel.0, inputs.raw(), config.0, ffi::stream())
-            },
-            "paged_attention kernel",
-        )
-    })?;
-    outputs.get(0)
+    let w = work.len() / 4;
+    let work = Mlx::from_host(HostData::I32(&work), &[w, 4])?;
+    let merge = Mlx::from_host(HostData::I32(&merge), &[r, 2])?;
+    let params = [bs, meta.max_blocks(), hkv, pb].map(|v| v as i32);
+    let params = Mlx::from_host(HostData::I32(&params), &[4])?;
+    let scale = scalar(scale)?;
+    let width = 32 * nsg;
+    let parts = PARTIAL.launch(
+        &[q, k_pool, v_pool, meta.block_tables(), &work, &params, &scale],
+        Launch {
+            outputs: &[(&[w, hq], DType::F32), (&[w, hq], DType::F32), (&[w, hq, d], DType::F32)],
+            grid: [width, w, hkv],
+            threadgroup: [width, 1, 1],
+            template: &[TArg::Int(c"D", d as i32), TArg::Int(c"REP", rep as i32), TArg::Int(c"NSG", nsg as i32)],
+        },
+    )?;
+    let mut out = MERGE.launch(
+        &[&parts[0], &parts[1], &parts[2], &merge],
+        Launch {
+            outputs: &[(&[r, hq, d], q.dtype())],
+            grid: [d, hq, r],
+            threadgroup: [d, (256 / d).clamp(1, hq), 1],
+            template: &[TArg::Type(c"T", q.dtype())],
+        },
+    )?;
+    Ok(out.remove(0))
 }
 
-thread_local! {
-    static KERNEL: OnceCell<std::result::Result<Kernel, String>> = const { OnceCell::new() };
+/// Keys per decode partition, in blocks: a function of the block size only
+/// (batch invariance).
+fn partition_blocks(block_size: usize) -> usize {
+    PARTITION_KEYS.div_ceil(block_size).max(1)
 }
 
-struct Kernel(sys::mlx_fast_metal_kernel);
+static PARTIAL: Spec = Spec {
+    name: "archon_paged_attention",
+    inputs: &["q", "k_pool", "v_pool", "tables", "work", "params", "scale"],
+    outputs: &["pm", "pl", "pacc"],
+    source: SOURCE,
+    header: "",
+    row_contiguous: true,
+};
 
-impl Kernel {
-    fn new() -> std::result::Result<Self, String> {
-        ffi::init();
-        let names = |list: &[&str]| -> StringVec { StringVec::new(list) };
-        let (inputs, outputs) =
-            (names(&["q", "k_pool", "v_pool", "tables", "rows", "params", "scale"]), names(&["out"]));
-        let source = CString::new(SOURCE).map_err(|e| e.to_string())?;
-        // SAFETY: NUL-terminated strings and live string vectors, all copied by mlx-c.
-        let raw = unsafe {
-            sys::mlx_fast_metal_kernel_new(
-                c"archon_paged_attention".as_ptr(),
-                inputs.0,
-                outputs.0,
-                source.as_ptr(),
-                c"".as_ptr(),
-                true,
-                false,
-            )
-        };
-        if raw.ctx.is_null() { Err("mlx_fast_metal_kernel_new failed".into()) } else { Ok(Self(raw)) }
-    }
-}
-
-impl Drop for Kernel {
-    fn drop(&mut self) {
-        // SAFETY: we own this handle.
-        unsafe { sys::mlx_fast_metal_kernel_free(self.0) };
-    }
-}
-
-struct Config(sys::mlx_fast_metal_kernel_config);
-
-impl Config {
-    fn new() -> Result<Self> {
-        ffi::init();
-        // SAFETY: allocates a config.
-        let raw = unsafe { sys::mlx_fast_metal_kernel_config_new() };
-        if raw.ctx.is_null() { Err(err("mlx_fast_metal_kernel_config_new failed")) } else { Ok(Self(raw)) }
-    }
-}
-
-impl Drop for Config {
-    fn drop(&mut self) {
-        // SAFETY: we own this handle.
-        unsafe { sys::mlx_fast_metal_kernel_config_free(self.0) };
-    }
-}
-
-struct StringVec(sys::mlx_vector_string);
-
-impl StringVec {
-    fn new(list: &[&str]) -> Self {
-        let owned: Vec<CString> = list.iter().map(|s| CString::new(*s).expect("no NUL in kernel names")).collect();
-        let mut ptrs: Vec<*const c_char> = owned.iter().map(|s| s.as_ptr()).collect();
-        // SAFETY: `ptrs` holds `len` NUL-terminated strings; mlx-c copies them.
-        Self(unsafe { sys::mlx_vector_string_new_data(ptrs.as_mut_ptr(), ptrs.len()) })
-    }
-}
-
-impl Drop for StringVec {
-    fn drop(&mut self) {
-        // SAFETY: we own this handle.
-        unsafe { sys::mlx_vector_string_free(self.0) };
-    }
-}
+/// Combines a row's partitions in order: thread (d, query head, row).
+static MERGE: Spec = Spec {
+    name: "archon_paged_merge",
+    inputs: &["pm", "pl", "pacc", "merge"],
+    outputs: &["out"],
+    source: r#"
+  const int d = thread_position_in_grid.x;
+  const int h = thread_position_in_grid.y;
+  const int r = thread_position_in_grid.z;
+  const int D = threads_per_grid.x;
+  const int hq = threads_per_grid.y;
+  const int w0 = merge[2 * r];
+  const int np = merge[2 * r + 1];
+  float mx = -INFINITY;
+  for (int p = 0; p < np; ++p) {
+    mx = max(mx, pm[(w0 + p) * hq + h]);
+  }
+  float sum = 0.0f;
+  float o = 0.0f;
+  for (int p = 0; p < np; ++p) {
+    const size_t at = size_t(w0 + p) * hq + h;
+    const float w = exp(pm[at] - mx);
+    sum += pl[at] * w;
+    o += pacc[at * D + d] * w;
+  }
+  out[(size_t(r) * hq + h) * D + d] = static_cast<T>(o / sum);
+"#,
+    header: "",
+    row_contiguous: true,
+};
 
 #[cfg(test)]
 mod tests {
@@ -306,10 +280,26 @@ mod tests {
                 t.elapsed().as_secs_f64() * 1e6 / (5 * layers) as f64
             };
             let kernel = time(&|| paged_attention(&q, &kp, &vp, &meta, scale).unwrap());
+            // Dependent layers (each query is the previous output), as in a forward pass.
+            let chained = {
+                let run = || {
+                    let mut x = q.clone();
+                    for _ in 0..layers {
+                        x = paged_attention(&x, &kp, &vp, &meta, scale).unwrap();
+                    }
+                    Mlx::eval(&[&x]).unwrap();
+                };
+                run();
+                let t = std::time::Instant::now();
+                for _ in 0..5 {
+                    run();
+                }
+                t.elapsed().as_secs_f64() * 1e6 / (5 * layers) as f64
+            };
             let composed = time(&|| paged_attention_composed::<Mlx>(&q, &kp, &vp, &meta, scale).unwrap());
             let gb = (2 * c * ctx * hkv * d * 2) as f64 / 1e9;
             println!(
-                "c={c:<2} ctx={ctx:<5} kernel {kernel:7.1} us ({:5.1} GB/s)  gather+sdpa {composed:7.1} us  x{:.2}",
+                "c={c:<2} ctx={ctx:<5} kernel {kernel:7.1} us ({:5.1} GB/s) chained {chained:7.1} us  gather+sdpa {composed:7.1} us  x{:.2}",
                 gb / (kernel * 1e-6),
                 composed / kernel
             );

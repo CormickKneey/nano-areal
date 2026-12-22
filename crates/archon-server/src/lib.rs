@@ -234,7 +234,7 @@ async fn models(State(state): State<Arc<AppState>>) -> Response {
 
 async fn metrics(State(state): State<Arc<AppState>>) -> Response {
     let s = state.engine.stats();
-    let rows: [(&str, &str, u64); 15] = [
+    let rows: [(&str, &str, u64); 20] = [
         ("archon_requests_running", "gauge", s.running as u64),
         ("archon_requests_waiting", "gauge", s.waiting as u64),
         ("archon_kv_blocks_total", "gauge", s.kv_blocks_total as u64),
@@ -250,6 +250,11 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
         ("archon_preemptions_total", "counter", s.preemptions),
         ("archon_media_encoded_total", "counter", s.media_encoded),
         ("archon_encode_cache_hits_total", "counter", s.encode_cache_hits),
+        ("archon_step_schedule_us_total", "counter", s.time.schedule_us),
+        ("archon_step_encode_us_total", "counter", s.time.encode_us),
+        ("archon_step_build_us_total", "counter", s.time.build_us),
+        ("archon_step_eval_us_total", "counter", s.time.eval_us),
+        ("archon_step_sample_us_total", "counter", s.time.sample_us),
     ];
     let text: String = rows.iter().map(|(name, kind, v)| format!("# TYPE {name} {kind}\n{name} {v}\n")).collect();
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text).into_response()

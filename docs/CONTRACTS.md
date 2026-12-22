@@ -9,8 +9,37 @@ index and the tolerance table.
 A backend is a zero-sized marker type with an associated tensor handle. It
 implements ~25 **primitives** (host transfer, `full`, `cast`, shape ops,
 unary/binary/reduce, `matmul`, `gather`). **Fused operators** — `softmax`,
-`linear`, `rms_norm`, `layer_norm`, `rope`, `sdpa` — have default compositions
-over the primitives and may be overridden by fast kernels.
+`linear`, `rms_norm`, `layer_norm`, `rope`, `sdpa`, `glu`, `add_rms_norm`,
+`rms_norm_rope` — have default compositions over the primitives and may be
+overridden by fast kernels. Each fused operator rounds where its composition
+rounds:
+
+- `glu(gate, up, act)` = `act(gate) * up`, the activation rounded to the
+  dtype before the product (SwiGLU / GeGLU MLP core).
+- `add_rms_norm(x, r, w, eps)` = `(s, rms_norm(s, w, eps))` with `s = x + r`
+  rounded (the pre-norm residual seam; models carry the pending residual into
+  the next norm instead of materializing it separately).
+- `rms_norm_rope(x, w, eps, cos, sin)` = `rope(rms_norm(x, w, eps), cos, sin)`,
+  the normalized value rounded in between (per-head q/k norm, applied to
+  strided head views of a fused qkv projection).
+- `rope` tables of another float dtype set the compute dtype: `x` is cast to
+  it and the result cast back once (HF rotates vision q/k in f32).
+- `linear` with a bias is one `addmm` on MLX (bias added in the GEMM
+  epilogue); the composition rounds `x Wᵀ` before the add, which the §1
+  table absorbs.
+
+`eval(ts)` materializes lazy tensors; `async_eval(ts)` is a scheduling hint
+(start the device work, do not wait) that never changes values — the text
+tower issues it every 6 layers so the GPU runs while the rest of the step's
+graph is built.
+
+MLX kernels (`archon-mlx/src/fused.rs`, runtime-compiled MSL): elementwise
+activations and `glu` (one pass, 32-bit index math), `rope` (any strides,
+mixed-dtype tables), `add_rms_norm` (one threadgroup per row, f32 sum of
+squares, `rsqrt(mean + eps)`, output `w * T(x * inv)` like `fast_rms_norm`)
+and `rms_norm_rope` (one simdgroup per head row, D ≤ 512, reading strided
+q/k views in place). Shapes outside a kernel's limits fall back to the
+composition.
 
 **Quantized operators** — `dequantize`, `quantized_matmul` (`x W^T`),
 `quantized_gather` (embedding rows) — use MLX's affine layout
@@ -32,9 +61,11 @@ host scatter, and per-sequence gather + `sdpa` (`paged_attention_seq`, the
 executable spec). The reference overrides both natively with `sdpa`'s
 accumulation order, so paged == dense bit for bit there. MLX: `mlx::scatter`,
 and a Metal decode kernel (`archon-mlx/src/paged_attention.metal`) for
-sequences with `q_len <= 8` — one threadgroup per (row, kv head), simdgroups
-over a fixed block partition that depends only on (Hq/Hkv, D), fixed-order
-merge — with longer chunks on gather + `fast_sdpa`; heads outside
+sequences with `q_len <= 8` — split-KV: each row's keys are cut into
+partitions of 256 keys (whole blocks), one threadgroup per (row, partition,
+kv head) with simdgroups over a fixed block order, then a second kernel merges
+the partitions in index order; the partition size depends only on the block
+size, never on the batch — with longer chunks on gather + `fast_sdpa`; heads outside
 D ∈ 32·{1..8}, Hq/Hkv ≤ 8, Hq/Hkv·D ≤ 1024 use the composition. Cases: two
 scatters and six paged steps (decode / mixed / long / prefill / shared-pool
 mixes, D ∈ {8..128}, shuffled blocks, garbage in unused rows) per float dtype.
@@ -283,7 +314,8 @@ the request). The engine depends only on `archon-core`'s `Model<B>` /
   blocks (the last prompt token always runs to produce logits), and a request
   whose next block is being computed by a running request waits for it
   instead of duplicating it.
-- **Sampling**: per request; greedy = lowest id among the maxima; otherwise
+- **Sampling** (on the host, one rayon task per sampled row, after one
+  logits readback): per request; greedy = lowest id among the maxima; otherwise
   logit bias → min_tokens masks → temperature / top-k / top-p / min-p, with
   the uniform drawn from Philox4x32-10 at `(seed, tokens generated)` — never
   from the batch slot — so a seeded request's tokens do not depend on which
@@ -390,7 +422,8 @@ suite detects TF32 on NAX hardware.
 
 `crates/archon-conformance/tests/flaws.rs` injects known bugs into the
 reference backend (no causal mask, segments ignored, RoPE without rotation,
-bf16 truncation instead of rounding, 4-bit codes unpacked most-significant
+bf16 truncation instead of rounding, `glu` with gate and up swapped,
+`add_rms_norm` normalizing the stale input, `rms_norm_rope` without the norm weight, 4-bit codes unpacked most-significant
 first, top-left instead of bottom-right paged causal mask, `scatter_rows`
 off by one row, batch-size-dependent paged numerics — caught by the kv
 suite's `batch invariant` check although `paged == dense` stays in

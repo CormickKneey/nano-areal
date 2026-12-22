@@ -3,8 +3,9 @@
 //! Primitives map one-to-one onto MLX ops (lazy graph, evaluated on
 //! [`Backend::eval`] or readback). Fused operators use MLX's fast kernels
 //! where their semantics match the contract exactly (`softmax` precise,
-//! `rms_norm`, `layer_norm`, `sdpa`); `rope` keeps the default composition
-//! because M-RoPE tables are not expressible with `mlx::fast::rope`.
+//! `rms_norm`, `layer_norm`, `sdpa`). Activations, `glu` and `rope` (M-RoPE
+//! tables are not expressible with `mlx::fast::rope`) run our own Metal
+//! kernels (`fused.rs`) that round exactly like the default compositions.
 //! Quantized weights use MLX's affine `dequantize` / `quantized_matmul`
 //! kernels directly (the checkpoint layout is MLX's own). Paged KV uses
 //! `mlx::scatter` and a Metal decode-attention kernel (`paged.rs`).
@@ -17,6 +18,8 @@
 
 mod device;
 mod ffi;
+mod fused;
+mod kernels;
 mod paged;
 #[cfg(test)]
 mod probe;
@@ -257,6 +260,15 @@ impl Backend for Mlx {
         check(unsafe { sys::mlx_eval(v.raw()) }, "eval")
     }
 
+    fn async_eval(ts: &[&Array]) -> Result<()> {
+        if ts.is_empty() {
+            return Ok(());
+        }
+        let v = VecArray::new(ts);
+        // SAFETY: live vector of live arrays.
+        check(unsafe { sys::mlx_async_eval(v.raw()) }, "async_eval")
+    }
+
     fn cast(t: &Array, dtype: DType) -> Result<Array> {
         astype(t, dtype)
     }
@@ -348,29 +360,8 @@ impl Backend for Mlx {
             Sigmoid => sys::mlx_sigmoid,
             Sin => sys::mlx_sin,
             Cos => sys::mlx_cos,
-            // Composite activations: evaluated in f32, rounded once.
-            Silu | GeluTanh | GeluErf => {
-                let x = astype(t, DType::F32)?;
-                let mul = |a: &Array, b: &Array| binary_raw(sys::mlx_multiply, a, b, "multiply");
-                let add = |a: &Array, b: &Array| binary_raw(sys::mlx_add, a, b, "add");
-                let y = match op {
-                    Silu => mul(&x, &unary_raw(sys::mlx_sigmoid, &x, "sigmoid")?)?,
-                    GeluTanh => {
-                        let x3 = mul(&mul(&x, &x)?, &x)?;
-                        let inner = mul(
-                            &add(&x, &mul(&x3, &scalar(0.044_715)?)?)?,
-                            &scalar((2.0 / std::f32::consts::PI).sqrt())?,
-                        )?;
-                        let t = add(&unary_raw(sys::mlx_tanh, &inner, "tanh")?, &scalar(1.0)?)?;
-                        mul(&mul(&x, &t)?, &scalar(0.5)?)?
-                    }
-                    _ => {
-                        let e = unary_raw(sys::mlx_erf, &mul(&x, &scalar(std::f32::consts::FRAC_1_SQRT_2)?)?, "erf")?;
-                        mul(&mul(&x, &add(&e, &scalar(1.0)?)?)?, &scalar(0.5)?)?
-                    }
-                };
-                return astype(&y, dt);
-            }
+            // Activations: one kernel, evaluated in f32 and rounded once.
+            Silu | GeluTanh | GeluErf => return fused::activation(op, t).expect("activation op"),
         };
         unary_raw(f, t, &format!("{op:?}"))
     }
@@ -413,6 +404,23 @@ impl Backend for Mlx {
         Array::op("reduce", |res, s| unsafe { f(res, t.raw(), axis as c_int, keepdim, s) })
     }
 
+    /// Bias fused into the GEMM epilogue (`addmm`: one rounding of
+    /// `x W^T + b`, as cuBLAS/PyTorch `nn.Linear`), not a separate add.
+    fn linear(x: &Array, w: &Array, b: Option<&Array>) -> Result<Array> {
+        let wt = Self::permute(w, &[1, 0])?;
+        let Some(b) = b else { return Self::matmul(x, &wt) };
+        let (sx, sw) = (x.shape(), w.shape());
+        if sx.len() < 2 || sw.len() != 2 || sx[sx.len() - 1] != sw[1] || b.shape() != [sw[0]] {
+            return Err(err(format!("linear x {sx:?}, w {sw:?}, b {:?}", b.shape())));
+        }
+        if x.dtype() != w.dtype() || b.dtype() != x.dtype() {
+            return Err(err(format!("linear dtypes {} / {} / {}", x.dtype(), w.dtype(), b.dtype())));
+        }
+        require_float("linear", x.dtype())?;
+        // SAFETY: live arrays.
+        Array::op("addmm", |res, s| unsafe { sys::mlx_addmm(res, b.raw(), x.raw(), wt.raw(), 1.0, 1.0, s) })
+    }
+
     fn matmul(a: &Array, b: &Array) -> Result<Array> {
         let (sa, sb) = (a.shape(), b.shape());
         let (ra, rb) = (sa.len(), sb.len());
@@ -443,6 +451,20 @@ impl Backend for Mlx {
         Array::op("softmax", |res, s| unsafe { sys::mlx_softmax_axis(res, t.raw(), axis as c_int, true, s) })
     }
 
+    fn glu(act: UnaryOp, gate: &Array, up: &Array) -> Result<Array> {
+        match fused::glu(act, gate, up) {
+            Some(r) => r,
+            None => Self::binary(BinaryOp::Mul, &Self::unary(act, gate)?, up),
+        }
+    }
+
+    fn rope(x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
+        match fused::rope(x, cos, sin) {
+            Some(r) => r,
+            None => archon_core::backend::rope_composed::<Self>(x, cos, sin),
+        }
+    }
+
     fn rms_norm(x: &Array, w: &Array, eps: f32) -> Result<Array> {
         let dt = x.dtype();
         require_float("rms_norm", dt)?;
@@ -453,6 +475,24 @@ impl Backend for Mlx {
         let w = astype(w, dt)?;
         // SAFETY: live arrays.
         Array::op("rms_norm", |res, s| unsafe { sys::mlx_fast_rms_norm(res, x.raw(), w.raw(), eps, s) })
+    }
+
+    fn add_rms_norm(x: &Array, r: &Array, w: &Array, eps: f32) -> Result<(Array, Array)> {
+        match fused::add_rms_norm(x, r, w, eps) {
+            Some(out) => out,
+            None => {
+                let s = Self::binary(BinaryOp::Add, x, r)?;
+                let n = Self::rms_norm(&s, w, eps)?;
+                Ok((s, n))
+            }
+        }
+    }
+
+    fn rms_norm_rope(x: &Array, w: &Array, eps: f32, cos: &Array, sin: &Array) -> Result<Array> {
+        match fused::rms_norm_rope(x, w, eps, cos, sin) {
+            Some(out) => out,
+            None => Self::rope(&Self::rms_norm(x, w, eps)?, cos, sin),
+        }
     }
 
     fn layer_norm(x: &Array, w: Option<&Array>, b: Option<&Array>, eps: f32) -> Result<Array> {
