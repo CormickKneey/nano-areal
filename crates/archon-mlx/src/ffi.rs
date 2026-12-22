@@ -198,17 +198,12 @@ impl VecArray {
     }
 }
 
-// ---- closure plumbing (autograd / compile). Only the probe tests use it
-// until the M2 training backend lands. ----------------------------------------
-
-#[cfg(test)]
 impl Array {
     pub(crate) fn raw_mut(&mut self) -> *mut sys::mlx_array {
         &mut self.0
     }
 }
 
-#[cfg(test)]
 impl VecArray {
     pub(crate) fn empty() -> Self {
         init();
@@ -220,6 +215,7 @@ impl VecArray {
         &mut self.0
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         vec_len(self.0)
     }
@@ -230,14 +226,12 @@ impl VecArray {
 }
 
 /// Length of a borrowed vector handle.
-#[cfg(test)]
 pub(crate) fn vec_len(v: sys::mlx_vector_array) -> usize {
     // SAFETY: live vector handle.
     unsafe { sys::mlx_vector_array_size(v) }
 }
 
 /// Element `i` of a borrowed vector handle (e.g. a closure's input).
-#[cfg(test)]
 pub(crate) fn vec_get(v: sys::mlx_vector_array, i: usize) -> Result<Array> {
     if i >= vec_len(v) {
         return Err(err(format!("vector index {i} out of range")));
@@ -247,6 +241,9 @@ pub(crate) fn vec_get(v: sys::mlx_vector_array, i: usize) -> Result<Array> {
     check(unsafe { sys::mlx_vector_array_get(a.raw_mut(), v, i) }, "vector get")?;
     Ok(a)
 }
+
+// ---- closure plumbing (autograd / compile). Only the probe tests use it
+// until the M2 training backend lands. ----------------------------------------
 
 /// Fill a closure's output vector.
 ///

@@ -2,10 +2,11 @@
 //! If one of these starts passing, a suite has lost its teeth.
 
 use archon_conformance::model::{FixtureTol, check_model};
-use archon_conformance::{Report, backend, fixture_dir, model, processor};
+use archon_conformance::{Report, backend, fixture_dir, kv, model, processor};
+use archon_core::attention::paged_attention_composed;
 use archon_core::{
-    AttnMask, Backend, BinaryOp, DType, HostData, Media, MediaInput, MediaMeta, MediaProcessor, Modality,
-    ProcessedMedia, QuantSpec, ReduceOp, Result, RgbImage, SafetensorsStore, UnaryOp,
+    AttnMask, Backend, BinaryOp, DType, HostData, Media, MediaInput, MediaMeta, MediaProcessor, Modality, PagedMeta,
+    PagedSeq, ProcessedMedia, QuantSpec, ReduceOp, Result, RgbImage, SafetensorsStore, UnaryOp,
 };
 use archon_media::qwen_vl::{QwenVlProcessor, patchify};
 use archon_media::{Resampler, resize_bicubic};
@@ -20,6 +21,9 @@ const SEGMENTS_AS_NONE: u8 = 2;
 const ROPE_NO_ROTATE: u8 = 3;
 const BF16_TRUNCATE: u8 = 4;
 const NIBBLE_REVERSED: u8 = 5;
+const PAGED_TOP_LEFT: u8 = 6;
+const SCATTER_OFF_BY_ONE: u8 = 7;
+const BATCH_VARIANT: u8 = 8;
 
 /// `Reference` with flaw `K` injected.
 #[derive(Copy, Clone, Default, Debug)]
@@ -130,6 +134,34 @@ impl<const K: u8> Backend for Flawed<K> {
         }
         Reference::dequantize(w, scales, biases, spec)
     }
+    fn scatter_rows(dst: &CpuTensor, idx: &CpuTensor, src: &CpuTensor) -> Result<CpuTensor> {
+        if K == SCATTER_OFF_BY_ONE {
+            let n = dst.shape()[0] as i32;
+            let next: Vec<i32> = Reference::to_host_i32(idx)?.iter().map(|&r| (r + 1) % n).collect();
+            return Reference::scatter_rows(dst, &Reference::from_host(HostData::I32(&next), idx.shape())?, src);
+        }
+        Reference::scatter_rows(dst, idx, src)
+    }
+    fn paged_attention(
+        q: &CpuTensor,
+        k_pool: &CpuTensor,
+        v_pool: &CpuTensor,
+        meta: &PagedMeta<Self>,
+        scale: f32,
+    ) -> Result<CpuTensor> {
+        if K == PAGED_TOP_LEFT {
+            // Causal from the first key: row i sees keys 0..=i, not the cache.
+            let seqs = meta.seqs().iter().map(|s| PagedSeq { kv_len: s.q_len, ..s.clone() }).collect();
+            let top_left = PagedMeta::<Reference>::new(meta.block_size(), meta.num_blocks(), seqs)?;
+            return Reference::paged_attention(q, k_pool, v_pool, &top_left, scale);
+        }
+        if K == BATCH_VARIANT {
+            // Numerics that depend on the batch: within tolerance, not invariant.
+            let scale = scale * (1.0 + 1e-6 * (meta.seqs().len() - 1) as f32);
+            return paged_attention_composed::<Self>(q, k_pool, v_pool, meta, scale);
+        }
+        paged_attention_composed::<Self>(q, k_pool, v_pool, meta, scale)
+    }
 }
 
 #[track_caller]
@@ -151,6 +183,25 @@ fn backend_suite_catches_operator_flaws() {
     let reversed = backend::check_all::<Flawed<NIBBLE_REVERSED>>();
     for op in ["dequantize", "quantized_matmul", "quantized_gather"] {
         assert_caught(&reversed, op);
+    }
+    assert_caught(&backend::check_all::<Flawed<PAGED_TOP_LEFT>>(), "paged_attention");
+    assert_caught(&backend::check_all::<Flawed<SCATTER_OFF_BY_ONE>>(), "scatter_rows");
+}
+
+#[test]
+fn kv_suite_catches_paged_kv_flaws() {
+    assert_caught(&kv::check_all::<Flawed<PAGED_TOP_LEFT>>(), "paged == dense");
+    assert_caught(&kv::check_all::<Flawed<SCATTER_OFF_BY_ONE>>(), "paged == dense");
+    let variant = kv::check_all::<Flawed<BATCH_VARIANT>>();
+    assert_caught(&variant, "batch invariant");
+    assert!(!variant.has_failure("paged == dense"), "{variant}");
+}
+
+#[test]
+fn fixture_suite_catches_paged_kv_flaws() {
+    for report in [fixture::<Flawed<PAGED_TOP_LEFT>>(), fixture::<Flawed<SCATTER_OFF_BY_ONE>>()] {
+        assert_caught(&report, "logits paged batch");
+        assert!(!report.has_failure("logits packed batch"), "{report}");
     }
 }
 

@@ -1,14 +1,24 @@
-//! The MLX backend against `archon-reference` (operator suite) and against the
-//! HF golden fixtures (model suite).
+//! The MLX backend against `archon-reference` (operator suite), its paged KV
+//! store against the dense one (kv suite), and against the HF golden fixtures
+//! (model suite).
 
 use archon_conformance::backend::{self, Case, Input, Mask, Op, tol_for};
-use archon_conformance::{Rng, fixture_dir, model};
+use archon_conformance::{Rng, fixture_dir, kv, model};
 use archon_core::DType;
 use archon_mlx::Mlx;
 
 #[test]
 fn mlx_backend_suite() {
     let report = backend::check_all::<Mlx>();
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
+/// Paged == dense within tolerance; batch invariance holds exactly (the
+/// decode kernel's reduction order depends only on the sequence).
+#[test]
+fn mlx_kv_suite() {
+    let report = kv::check_all::<Mlx>();
     println!("{}", report.details());
     report.assert_ok();
 }

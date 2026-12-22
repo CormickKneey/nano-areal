@@ -1,7 +1,7 @@
 //! The reference backend against itself (trivial for primitives, real for the
 //! default fused compositions) and against the HF golden fixtures.
 
-use archon_conformance::{backend, fixture_dir, model};
+use archon_conformance::{backend, fixture_dir, kv, model};
 use archon_core::{DType, HostData, MemoryWeights, SafetensorsStore, WeightSource};
 use archon_models::LoadOptions;
 use archon_reference::Reference;
@@ -11,6 +11,16 @@ fn reference_backend_suite() {
     let report = backend::check_all::<Reference>();
     println!("{}", report.details());
     report.assert_ok();
+}
+
+/// On the reference, paged attention is the dense computation bit for bit.
+#[test]
+fn reference_kv_suite_is_exact() {
+    let report = kv::check_all::<Reference>();
+    println!("{}", report.details());
+    report.assert_ok();
+    let inexact: Vec<_> = report.checks.iter().filter(|c| c.max_abs != 0.0).map(|c| &c.name).collect();
+    assert!(inexact.is_empty(), "paged != dense exactly: {inexact:?}");
 }
 
 #[test]

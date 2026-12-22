@@ -298,6 +298,35 @@ pub trait Backend: Copy + Clone + Default + Debug + Send + Sync + 'static {
         Self::cast(&Self::reshape(&o, &[b, hq, l, d])?, dt)
     }
 
+    // ---- paged KV (see `crate::attention`) -----------------------------------
+
+    /// Functional row update: `dst (N, ..)` with rows `idx (T,)` replaced by
+    /// `src (T, ..)`. requires: float `dst`, `src` of the same dtype and row
+    /// shape, `idx` i32, distinct and `< N`. Backends update in place when
+    /// `dst` has no other users. The default reads back, overwrites and
+    /// uploads: correct everywhere, fast nowhere.
+    fn scatter_rows(dst: &Self::Tensor, idx: &Self::Tensor, src: &Self::Tensor) -> Result<Self::Tensor> {
+        crate::attention::scatter_rows_host::<Self>(dst, idx, src)
+    }
+
+    /// Causal attention of a packed step over paged pools: `q (T, Hq, D)`,
+    /// `k_pool / v_pool (slots, Hkv, D)` (this step's keys/values already
+    /// written at `meta.write_rows()`) -> `(T, Hq, D)`. Row `i` of sequence
+    /// `s` attends `s`'s first `kv_len - q_len + i + 1` keys (bottom-right
+    /// causal). Softmax in f32. ensures: batch-invariant — a sequence's rows
+    /// depend only on that sequence's rows, keys and values. The default
+    /// gathers each sequence's keys and runs [`Self::sdpa`]
+    /// ([`crate::attention::paged_attention_seq`]).
+    fn paged_attention(
+        q: &Self::Tensor,
+        k_pool: &Self::Tensor,
+        v_pool: &Self::Tensor,
+        meta: &crate::attention::PagedMeta<Self>,
+        scale: f32,
+    ) -> Result<Self::Tensor> {
+        crate::attention::paged_attention_composed::<Self>(q, k_pool, v_pool, meta, scale)
+    }
+
     // ---- quantized weights (see `crate::quant` for the packed layout) -------
 
     /// Unpack affine-quantized `w (.., Kp)` with `scales`/`biases (.., K/g)` to

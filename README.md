@@ -37,19 +37,20 @@ v0.2 在一台 Mac 上跑异步智能体 RL 需要三个进程、两份权重（
 ## 架构与扩展接口
 
 ```
-archon-core         Backend（算子契约，含 affine 量化算子）· Tensor<B> · Model<B> · KvCache<B> · WeightSource · WeightNaming
-archon-nn           泛型层：Linear · RmsNorm · LayerNorm · Embedding（稠密/量化）· DenseKvCache
+archon-core         Backend（算子契约，含 affine 量化与 paged KV 算子）· Tensor<B> · Model<B> · AttentionStore<B> / KvStore<B> · WeightSource · WeightNaming
+archon-nn           泛型层：Linear · RmsNorm · LayerNorm · Embedding（稠密/量化）· KV store：DenseStore / PagedStore（块分配）
 archon-media        图像解码 · 与 HF 逐位一致的缩放（torchvision / Pillow bicubic）· Qwen-VL patchify · 视频抽帧
 archon-tokenizer    tokenizers + minijinja chat 模板（Python 语义）· PromptExpander · ChatFormat · ToolParser（hermes）
 archon-models       模型族（qwen3_vl …）：Family 适配接口（模型 + 请求处理器）+ 按 HF model_type 分发的 families! 注册表
-backends            archon-reference（CPU oracle）· archon-mlx（Metal）· archon-metal（计划）
-archon-conformance  后端算子 / HF 模型 fixture / HF 处理器 fixture 三套一致性套件 + flaws
+backends            archon-reference（CPU oracle）· archon-mlx（Metal，含自写 MSL paged decode 内核）· archon-metal（计划）
+archon-conformance  后端算子 / KV store / HF 模型 fixture / HF 处理器 fixture 四套一致性套件 + flaws
 archon-bench        OpenAI 兼容流式压测（TTFT / decode / 吞吐 / 内存）
 archon-cli          archon probe | parity | bench（后续 serve | train）
 ```
 
-- **新增后端**：实现 `Backend` 的约 25 个原语（融合算子有默认组合实现，可覆盖为快核）→ 测试里调用 `check_all::<B>()` 与 `check_fixture::<B>()` → 在 `archon-cli/src/backends.rs` 注册一行。
+- **新增后端**：实现 `Backend` 的约 25 个原语（融合算子有默认组合实现，可覆盖为快核）→ 测试里调用 `backend::check_all::<B>()`、`kv::check_all::<B>()` 与 `check_fixture::<B>()` → 在 `archon-cli/src/backends.rs` 注册一行。
 - **新增模型**：在 `archon-models/<family>/` 实现 config / 位置计算 / `Model<B>`（按 HF 规范权重名编写；其他转换器的命名与布局差异由一个 `WeightNaming` 方言适配，如 mlx-community）和请求处理器（archon-media 的 `MediaProcessor` + 占位符 `PromptExpander` + `ToolParser` 组成 `ChatFormat`）→ 实现一个 `Family`（`NAME` / `MODEL_TYPES` / `load_model` / `processor`）→ 在 `families!` 注册表加一行 → 用 `gen_fixtures.py`、`gen_processor_fixtures.py` 生成 fixtures，跑同一套 conformance；真实检查点再用 `--checkpoint`（HF）/ `gen_mlx_fixtures.py`（量化）生成对拍。
+- **新增 KV 内存布局**：实现 `KvStore<B>`（`begin` → 每层 `attend` → `commit` / `abort`），按 kv 套件的随机调度与 `DenseStore` 对拍；模型只看到 `AttentionStore`，无需改动。
 - 模型代码只写一次，对所有后端单态化。契约与容差见 [docs/CONTRACTS.md](docs/CONTRACTS.md)。
 
 ## 快速开始
@@ -62,7 +63,7 @@ xcodebuild -downloadComponent MetalToolchain    # 若尚未安装
 cargo build --release -p archon-cli             # 首次会编译 MLX
 
 ./target/release/archon probe --gemm --bandwidth  # GPU / NAX / 内存预算 / GEMM 吞吐 / decode 带宽 roofline
-./target/release/archon parity --backend mlx    # 算子套件 + HF 模型 / 处理器 fixtures
+./target/release/archon parity --backend mlx    # 算子 + KV store 套件 + HF 模型 / 处理器 fixtures
 cargo test --workspace
 ```
 
@@ -96,7 +97,7 @@ archon M1 引擎的目标是逐档不差于两者较优值。
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
 | **M0 探针** | workspace、mlx-c FFI（macOS 26.2 SDK / NAX）、autograd·custom VJP·compile 探针、tiny Qwen3-VL 在 reference + MLX 对齐 HF、基线测量 | 完成 |
-| M1 多模态引擎 | ViT + M-RoPE + DeepStack + 4bit 语言塔、paged KV、含媒体的连续批处理、前缀缓存、OpenAI/Anthropic SSE | 进行中：M1.1 量化与真实权重完成；M1.2 完成——处理器（图像/视频/模板/token ids）对 HF 逐位一致，真实媒体请求端到端 logits/greedy 对 HF(bf16) 与 mlx-vlm(4bit) 一致 |
+| M1 多模态引擎 | ViT + M-RoPE + DeepStack + 4bit 语言塔、paged KV、含媒体的连续批处理、前缀缓存、OpenAI/Anthropic SSE | 进行中：M1.1 量化与真实权重完成；M1.2 完成——处理器（图像/视频/模板/token ids）对 HF 逐位一致，真实媒体请求端到端 logits/greedy 对 HF(bf16) 与 mlx-vlm(4bit) 一致；M1.3 完成——`AttentionStore`/`KvStore` 契约、PagedStore 与 dense 一致（reference 逐位、MLX 容差内、batch-invariant 逐位），MSL paged decode 内核比 gather + sdpa 快 3.2–4.4× |
 | M2 训推一体 | QLoRA 共享基座、backward、4 种 loss、AdamW、adapter 热切换、exact 模式 | |
 | M3 RL 运行时 | 轨迹存储、推理优先时分调度、off-policy、partial rollout | |
 | M4 mini-skydive | Rust 智能体、回放环境、执行器、在线 RL 无重启 | |

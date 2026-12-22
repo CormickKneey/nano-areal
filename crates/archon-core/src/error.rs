@@ -16,6 +16,9 @@ pub enum Error {
     Unsupported(String),
     #[error("invalid input: {0}")]
     Invalid(String),
+    /// A bounded resource (KV blocks) is exhausted; retry after freeing.
+    #[error("out of capacity: {0}")]
+    Capacity(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -39,6 +42,9 @@ impl Error {
     }
     pub fn unsupported(msg: impl fmt::Display) -> Self {
         Self::Unsupported(msg.to_string())
+    }
+    pub fn capacity(msg: impl fmt::Display) -> Self {
+        Self::Capacity(msg.to_string())
     }
 }
 

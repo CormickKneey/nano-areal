@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use archon_conformance::{Report, backend, fixture_dir, model, processor};
+use archon_conformance::{Report, backend, fixture_dir, kv, model, processor};
 use archon_core::Backend;
 use clap::{Args, ValueEnum};
 
@@ -14,6 +14,9 @@ use crate::backends::{BackendKind, WithBackend, dispatch};
 pub enum Suite {
     /// Every backend operator vs the reference on seeded random inputs.
     Ops,
+    /// Paged KV store vs the dense store on seeded random step schedules
+    /// (plus batch invariance, block accounting and capacity).
+    Kv,
     /// Model families vs HF golden fixtures.
     Model,
     /// Request processors (media, chat template, expansion, ids) vs HF
@@ -33,7 +36,7 @@ pub struct ParityArgs {
     /// `cases.json` are processor fixtures, the others model fixtures.
     #[arg(long)]
     fixture: Vec<String>,
-    /// Seed for the operator suite's random inputs.
+    /// Seed for the operator and kv suites' random inputs.
     #[arg(long, default_value_t = 0x00A2_C0DE)]
     seed: u64,
     /// Bypass the backend's fused-operator overrides (default compositions).
@@ -81,6 +84,10 @@ impl WithBackend for Run<'_> {
         if matches!(self.args.suite, Suite::Ops | Suite::All) {
             let t = Instant::now();
             reports.push(show(backend::check_all_seeded::<B>(self.args.seed), t, self.args.verbose));
+        }
+        if matches!(self.args.suite, Suite::Kv | Suite::All) {
+            let t = Instant::now();
+            reports.push(show(kv::check_all_seeded::<B>(self.args.seed), t, self.args.verbose));
         }
         if matches!(self.args.suite, Suite::Model | Suite::All) {
             for dir in self.fixtures {

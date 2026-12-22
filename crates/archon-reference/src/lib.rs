@@ -9,6 +9,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use archon_core::attention::{PagedMeta, check_rows, check_scatter};
 use archon_core::backend::{AttnMask, Backend, BinaryOp, ReduceOp, UnaryOp};
 use archon_core::host::{HostData, raw_to_f32, raw_to_i64};
 use archon_core::quant::{QuantSpec, dequantize_host};
@@ -493,6 +494,65 @@ impl Backend for Reference {
                     for (j, pj) in p.iter().enumerate() {
                         let vj = &v.data[ko + j * d..ko + (j + 1) * d];
                         for (o, vv) in out.iter_mut().zip(vj) {
+                            *o += pj / sum * vv;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(CpuTensor::rounded(q.shape.clone(), q.dtype, data))
+    }
+
+    fn scatter_rows(dst: &CpuTensor, idx: &CpuTensor, src: &CpuTensor) -> Result<CpuTensor> {
+        let n = check_scatter(&dst.shape, dst.dtype, &idx.shape, idx.dtype, &src.shape, src.dtype)?;
+        let rows: Vec<i32> = idx.data.iter().map(|&r| r as i32).collect();
+        check_rows(&rows, n)?;
+        let row = numel(&dst.shape[1..]);
+        let mut data = dst.data.clone();
+        let out = Arc::make_mut(&mut data);
+        for (i, &r) in rows.iter().enumerate() {
+            out[r as usize * row..][..row].copy_from_slice(&src.data[i * row..][..row]);
+        }
+        Ok(CpuTensor { shape: dst.shape.clone(), dtype: dst.dtype, data })
+    }
+
+    /// Straight from the contract: row `i` of sequence `s` attends the first
+    /// `kv_len - q_len + i + 1` positions of `s`, read through its block
+    /// table; the same accumulation order as [`Self::sdpa`], so paged and
+    /// dense attention agree bit for bit.
+    fn paged_attention(
+        q: &CpuTensor,
+        k_pool: &CpuTensor,
+        v_pool: &CpuTensor,
+        meta: &PagedMeta<Self>,
+        scale: f32,
+    ) -> Result<CpuTensor> {
+        let (hq, hkv, d) = meta.check(q, k_pool, v_pool)?;
+        let (bs, rep) = (meta.block_size(), hq / hkv);
+        let mut data = vec![0.0; q.data.len()];
+        let mut p = Vec::new();
+        for (s, seq) in meta.seqs().iter().enumerate() {
+            let slot = |pos: usize| seq.blocks[pos / bs] as usize * bs + pos % bs;
+            for i in 0..seq.q_len {
+                let visible = seq.kv_len - seq.q_len + i + 1;
+                for h in 0..hq {
+                    let row = |pos: usize| (slot(pos) * hkv + h / rep) * d;
+                    let qo = ((meta.cu_q()[s] + i) * hq + h) * d;
+                    let qi = &q.data[qo..qo + d];
+                    p.clear();
+                    p.extend((0..visible).map(|j| {
+                        let kj = &k_pool.data[row(j)..][..d];
+                        qi.iter().zip(kj).map(|(a, b)| a * b).sum::<f64>() * scale as f64
+                    }));
+                    let mx = p.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let mut sum = 0.0;
+                    for pj in p.iter_mut() {
+                        *pj = (*pj - mx).exp();
+                        sum += *pj;
+                    }
+                    let out = &mut data[qo..qo + d];
+                    for (j, pj) in p.iter().enumerate() {
+                        for (o, vv) in out.iter_mut().zip(&v_pool.data[row(j)..][..d]) {
                             *o += pj / sum * vv;
                         }
                     }

@@ -91,3 +91,23 @@ EXTRA='{"ignore_eos":true,"logit_bias":{"151645":-100,"151643":-100},"top_p":1.0
   --extra "$EXTRA" --pid "$(pgrep -f 'vllm serve' | head -1)" --out bench/results/m0/vllm-metal.json
 ./target/release/archon bench table bench/results/m0/*.json
 ```
+
+## M1.3 微基准：paged decode attention（2026-12-23）
+
+单层 decode attention，Qwen3-VL-4B 头布局（Hq 32 / Hkv 8 / D 128，bf16，块大小 16），每序列
+q_len 1；36 次调用一起 eval、取 5 轮平均（GPU 先预热）。复现：
+`cargo test -p archon-mlx --release --lib -- --ignored --nocapture bench_paged_decode`。
+
+| c | ctx | Metal 内核 (µs) | 有效带宽 (GB/s) | gather + fast_sdpa (µs) | 加速 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1024 | 19.5 | 215 | 65.7 | 3.4× |
+| 1 | 4096 | 51.7 | 324 | 180.8 | 3.5× |
+| 8 | 1024 | 102.3 | 328 | 444.0 | 4.3× |
+| 8 | 4096 | 479.4 | 280 | 1556.6 | 3.2× |
+| 32 | 1024 | 474.1 | 283 | 2073.3 | 4.4× |
+
+有效带宽 = 读取的 K/V 字节 / 内核时间。对照 `archon probe --bandwidth` 的 stream read 257 GB/s：
+36 次调用读同一份池，小工作集（c=1，8–34 MB）部分命中 SLC，数字偏高；大工作集
+（c=8 ctx=4096，134 MB）280 GB/s，已到带宽上限。c=1 短上下文只有 8 个 threadgroup，并行度不足，
+split-KV 留给 M1.6。
+

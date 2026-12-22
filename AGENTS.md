@@ -8,15 +8,16 @@ Plan: `docs/v0.3-plan.md`. Contracts and tolerances: `docs/CONTRACTS.md`.
 ## Layout
 
 ```
-crates/archon-core         Backend / Model / KvCache / WeightSource / WeightNaming contracts, QuantSpec, Tensor<B>
+crates/archon-core         Backend / Model / AttentionStore / KvStore / WeightSource / WeightNaming contracts, PagedMeta, QuantSpec, Tensor<B>
 crates/archon-reference    CPU oracle backend (f64 accumulation) = executable spec
 crates/archon-mlx-sys      builds vendored MLX + mlx-c (cmake) + bindgen; ext/ = our mlx-c extension
-crates/archon-mlx          MLX backend over our own FFI (`Mlx: Backend`), device/memory/TF32
-crates/archon-nn           generic layers (Linear, RmsNorm, LayerNorm, Embedding — dense or quantized; DenseKvCache, Weights)
+crates/archon-mlx          MLX backend over our own FFI (`Mlx: Backend`), device/memory/TF32, Metal kernels (*.metal)
+crates/archon-nn           generic layers (Linear, RmsNorm, LayerNorm, Embedding — dense or quantized; Weights);
+                           KV stores (DenseStore, PagedStore + BlockAllocator)
 crates/archon-media        image decode, HF-exact resize (torchvision / Pillow bicubic), Qwen-VL patchify + video sampling
 crates/archon-tokenizer    tokenizers + minijinja chat templates (Python semantics), PromptExpander, ChatFormat, ToolParser (hermes)
 crates/archon-models       model families (qwen3_vl): `Family` adapter (model + Processor) + `families!` registry by HF model_type
-crates/archon-conformance  backend op suite, HF-fixture model suite, HF processor suite, tests/flaws
+crates/archon-conformance  backend op suite, kv store suite, HF-fixture model suite, HF processor suite, tests/flaws
 crates/archon-bench        serving load generator, image corpus, memory sampler
 crates/archon-cli          `archon` binary: probe | parity | bench
 fixtures/                  HF golden fixtures (tiny random configs) + MANIFEST.json sha256
@@ -37,7 +38,7 @@ cargo test --workspace                          # all suites (GPU tests need Met
 cargo clippy --workspace --all-targets          # must be warning-free
 cargo fmt --all                                 # rustfmt.toml: max_width 120
 cargo run --release -p archon-cli -- probe --gemm --bandwidth  # GEMM TFLOP/s + decode roofline GB/s
-cargo run --release -p archon-cli -- parity --backend mlx      # ops + model + processor fixtures
+cargo run --release -p archon-cli -- parity --backend mlx      # ops + kv + model + processor fixtures
 cargo run --release -p archon-cli -- parity --suite processor -v   # processor checks only, per check
 cargo run --release -p archon-cli -- bench table bench/results/m0/*.json   # baseline report
 uv run tools/fixtures/gen_fixtures.py --out fixtures            # regenerate fixtures
@@ -63,7 +64,8 @@ cargo run --release -p archon-cli -- parity --suite model --fixture fixtures/hf/
   root-causing the error (e.g. the TF32 finding below).
 - **Adding a backend**: implement `archon_core::Backend` (primitives required,
   fused ops optional overrides) → add a test calling
-  `archon_conformance::backend::check_all::<B>()` and
+  `archon_conformance::backend::check_all::<B>()`,
+  `archon_conformance::kv::check_all::<B>()` and
   `archon_conformance::model::check_fixture::<B>(fixture_dir(..))` → register
   one `BackendKind` variant + one `dispatch` arm in `crates/archon-cli/src/backends.rs`.
 - **Adding a model family**: `archon-models/<family>/` with config (serde),
@@ -85,6 +87,15 @@ cargo run --release -p archon-cli -- parity --suite model --fixture fixtures/hf/
   processor chat means regenerating the `fixtures/hf/*` fixtures too.
 - **Model code is written once**, generic over `B: Backend`; no backend-specific
   code in `archon-models`/`archon-nn`.
+- **Models never own KV memory**: attention layers call
+  `AttentionStore::attend` with the step's packed rows; memory layouts are
+  stores (`KvStore` for the engine, step protocol `begin` → `attend` per layer
+  → `commit`/`abort`), checked against `DenseStore` by the kv suite.
+- **Metal kernels** (`crates/archon-mlx/src/*.metal`): kernel bodies compiled at
+  run time through `mlx_fast_metal_kernel` (no Metal toolchain); keep the
+  default composition as fallback for uncovered shapes, a unit test against
+  that composition, and the reduction partition a function of per-sequence
+  data only (batch invariance; the kv suite checks it exactly).
 - **Flaws**: each new contract gets a deliberately broken variant in
   `crates/archon-conformance/tests/flaws.rs` that must fail.
 - **Performance claims** come from `archon bench serve` on the fixed corpus;

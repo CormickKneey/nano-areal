@@ -1,8 +1,7 @@
 //! Qwen3-VL language tower: GQA decoder with q/k RMSNorm, interleaved M-RoPE
 //! and DeepStack injection, run as one packed step over many sequences.
 
-use archon_core::tensor::sdpa;
-use archon_core::{AttnMask, Backend, DType, Error, KvCache, LogitsRows, Result, SeqChunk, Tensor};
+use archon_core::{AttentionStore, Backend, DType, Error, LogitsRows, Result, SeqChunk, Tensor};
 use archon_nn::{Activation, Embedding, Linear, RmsNorm, Weights, rope_tables};
 
 use super::config::Config;
@@ -143,11 +142,12 @@ impl<B: Backend> TextTower<B> {
     pub fn forward(
         &self,
         chunks: &[SeqChunk<'_, B>],
-        caches: &mut [&mut dyn KvCache<B>],
+        attn: &mut dyn AttentionStore<B>,
         n_deepstack: usize,
     ) -> Result<Vec<Option<Tensor<B>>>> {
-        if chunks.len() != caches.len() {
-            return Err(Error::invalid(format!("{} chunks but {} caches", chunks.len(), caches.len())));
+        let lens: Vec<usize> = chunks.iter().map(|c| c.tokens.len()).collect();
+        if lens != attn.query_lens() {
+            return Err(Error::invalid(format!("chunk lengths {lens:?} but kv step {:?}", attn.query_lens())));
         }
         let mut rows = Vec::with_capacity(chunks.len());
         let (mut xs, mut ds, mut positions) = (Vec::new(), Vec::new(), Vec::new());
@@ -189,17 +189,14 @@ impl<B: Backend> TextTower<B> {
 
         for (li, layer) in self.layers.iter().enumerate() {
             let h = layer.input_norm.forward(&x)?;
-            let attn = self.attention(li, layer, &h, &cos, &sin, &rows, caches)?;
-            x = x.add(&layer.o.forward(&attn)?)?;
+            let a = self.attention(li, layer, &h, &cos, &sin, attn)?;
+            x = x.add(&layer.o.forward(&a)?)?;
             let h = layer.post_norm.forward(&x)?;
             let mlp = layer.down.forward(&self.act.apply(&layer.gate.forward(&h)?)?.mul(&layer.up.forward(&h)?)?)?;
             x = x.add(&mlp)?;
             if let Some(d) = deepstack.get(li) {
                 x = x.add(d)?;
             }
-        }
-        for (cache, r) in caches.iter_mut().zip(&rows) {
-            cache.advance(r.len)?;
         }
 
         let mut picks = Vec::new();
@@ -231,7 +228,6 @@ impl<B: Backend> TextTower<B> {
             .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn attention(
         &self,
         li: usize,
@@ -239,25 +235,12 @@ impl<B: Backend> TextTower<B> {
         h: &Tensor<B>,
         cos: &Tensor<B>,
         sin: &Tensor<B>,
-        rows: &[Rows],
-        caches: &mut [&mut dyn KvCache<B>],
+        attn: &mut dyn AttentionStore<B>,
     ) -> Result<Tensor<B>> {
         let (n, d) = (h.dim(0)?, self.head_dim);
         let q = layer.q_norm.forward(&layer.q.forward(h)?.reshape(&[n, self.heads, d])?)?.rope(cos, sin)?;
         let k = layer.k_norm.forward(&layer.k.forward(h)?.reshape(&[n, self.kv_heads, d])?)?.rope(cos, sin)?;
         let v = layer.v.forward(h)?.reshape(&[n, self.kv_heads, d])?;
-        let heads_first = |t: &Tensor<B>, r: &Rows, heads: usize| -> Result<Tensor<B>> {
-            t.slice(0, r.start, r.start + r.len)?.permute(&[1, 0, 2])?.reshape(&[1, heads, r.len, d])
-        };
-        let scale = (d as f32).powf(-0.5);
-        let mut outs = Vec::with_capacity(rows.len());
-        for (r, cache) in rows.iter().zip(caches.iter_mut()) {
-            let qc = heads_first(&q, r, self.heads)?;
-            let (kc, vc) =
-                cache.append(li, &heads_first(&k, r, self.kv_heads)?, &heads_first(&v, r, self.kv_heads)?)?;
-            let o = sdpa(&qc, &kc, &vc, scale, AttnMask::Causal)?;
-            outs.push(o.reshape(&[self.heads, r.len, d])?.permute(&[1, 0, 2])?.reshape(&[r.len, self.heads * d])?);
-        }
-        Tensor::concat(&outs.iter().collect::<Vec<_>>(), 0)
+        attn.attend(li, &q, &k, &v, (d as f32).powf(-0.5))?.reshape(&[n, self.heads * d])
     }
 }

@@ -5,6 +5,8 @@
 //! * [`model::check_fixture`] — a model family on a backend against HF golden
 //!   fixtures (layout, media encoders, full forward, incremental decode,
 //!   chunked prefill and packed multi-sequence batches).
+//! * [`kv::check_all`] — the paged KV store against the dense one on random
+//!   step schedules (and batch invariance, block accounting, capacity).
 //! * [`processor::check_fixture`] — a family's request processor (media
 //!   preprocessing, chat template, placeholder expansion, token ids) against
 //!   the HF processor, exactly.
@@ -15,6 +17,7 @@
 //! `archon_conformance::backend::check_all::<MyBackend>().assert_ok()`.
 
 pub mod backend;
+pub mod kv;
 pub mod model;
 pub mod processor;
 mod report;

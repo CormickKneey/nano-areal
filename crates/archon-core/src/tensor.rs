@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::attention::PagedMeta;
 use crate::backend::{AttnMask, Backend, BinaryOp, ReduceOp, UnaryOp};
 use crate::host::HostData;
 use crate::quant::QuantSpec;
@@ -263,6 +264,22 @@ impl<B: Backend> Tensor<B> {
         }
         B::quantized_gather(&self.inner, &scales.inner, &biases.inner, &ids.inner, spec).map(Self::from_inner)
     }
+
+    // ---- paged KV ---------------------------------------------------------------------
+
+    /// `self (N, ..)` with rows `idx (T,)` replaced by `src (T, ..)`; see
+    /// [`Backend::scatter_rows`].
+    pub fn scatter_rows(&self, idx: &Self, src: &Self) -> Result<Self> {
+        crate::attention::check_scatter(
+            &self.shape(),
+            self.dtype(),
+            &idx.shape(),
+            idx.dtype(),
+            &src.shape(),
+            src.dtype(),
+        )?;
+        B::scatter_rows(&self.inner, &idx.inner, &src.inner).map(Self::from_inner)
+    }
 }
 
 /// Validate packed operands `(w, scales, biases)`; returns the logical `K`.
@@ -280,4 +297,17 @@ pub fn sdpa<B: Backend>(
     mask: AttnMask<'_>,
 ) -> Result<Tensor<B>> {
     B::sdpa(q.inner(), k.inner(), v.inner(), scale, mask).map(Tensor::from_inner)
+}
+
+/// Causal attention of a packed step over paged pools; see
+/// [`Backend::paged_attention`].
+pub fn paged_attention<B: Backend>(
+    q: &Tensor<B>,
+    k_pool: &Tensor<B>,
+    v_pool: &Tensor<B>,
+    meta: &PagedMeta<B>,
+    scale: f32,
+) -> Result<Tensor<B>> {
+    meta.check(q.inner(), k_pool.inner(), v_pool.inner())?;
+    B::paged_attention(q.inner(), k_pool.inner(), v_pool.inner(), meta, scale).map(Tensor::from_inner)
 }

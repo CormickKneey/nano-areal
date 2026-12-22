@@ -15,11 +15,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use archon_core::{
-    Backend, DType, Error, HostTensor, KvCache, LogitsRows, MediaEmbedding, MediaInput, MediaMeta, Model, Result,
-    SafetensorsStore, SeqChunk, SequenceLayout, Tensor, WeightSource,
+    Backend, DType, Error, HostTensor, KvStore, LogitsRows, MediaEmbedding, MediaInput, MediaMeta, Model, Result,
+    SafetensorsStore, SeqChunk, SeqId, SequenceLayout, Tensor, WeightSource, forward_step,
 };
 use archon_models::LoadOptions;
-use archon_nn::DenseKvCache;
+use archon_nn::{DenseStore, PagedConfig, PagedStore};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -255,16 +255,21 @@ pub fn check_model<B: Backend>(dir: &Path, model: &dyn Model<B>, tol: FixtureTol
     for l in &loaded {
         let c = &l.spec.name;
         let media: Vec<&MediaEmbedding<B>> = l.media.iter().collect();
-        let step = |cache: &mut DenseKvCache<B>, a: usize, b: usize, logits: LogitsRows| -> Result<Option<Vec<f32>>> {
+        let step = |store: &mut DenseStore<B>, a: usize, b: usize, logits: LogitsRows| -> Result<Option<Vec<f32>>> {
             let layout = l.layout.slice(a, b)?;
             let c = SeqChunk { tokens: &l.tokens[a..b], layout: &layout, media: &media, logits };
-            let out = model.forward(&[c], &mut [cache as &mut dyn KvCache<B>])?;
+            let out = forward_step(model, store, &[SeqId(0)], &[c])?;
             out.into_iter().next().flatten().map(|t| t.to_vec_f32()).transpose()
+        };
+        let fresh = || {
+            let mut store = DenseStore::<B>::new(layers);
+            store.add_seq();
+            store
         };
         let (p, n) = (l.spec.prompt_len, l.spec.total_len);
 
         // Full sequence in one step.
-        let mut cache = DenseKvCache::<B>::new(layers);
+        let mut cache = fresh();
         let got = step(&mut cache, 0, n, LogitsRows::All)?.unwrap_or_default();
         report.compare(format!("{c}: logits full"), &got, &rows(l, 0, n), tol.logits);
         if l.spec.decode == DecodeKind::Greedy {
@@ -272,7 +277,7 @@ pub fn check_model<B: Backend>(dir: &Path, model: &dyn Model<B>, tol: FixtureTol
         }
 
         // Prefill (last row) + one-token decode steps.
-        let mut cache = DenseKvCache::<B>::new(layers);
+        let mut cache = fresh();
         let got = step(&mut cache, 0, p, LogitsRows::Last)?.unwrap_or_default();
         report.compare(format!("{c}: logits prefill last"), &got, &rows(l, p - 1, p), tol.logits);
         for i in p..n {
@@ -283,19 +288,33 @@ pub fn check_model<B: Backend>(dir: &Path, model: &dyn Model<B>, tol: FixtureTol
         // Chunked prefill split inside the first media span (or mid-prompt),
         // then the decode tokens as one multi-token chunk.
         let split = l.layout.spans.first().map_or(p / 2, |s| s.start + s.len / 2).clamp(1, p - 1);
-        let mut cache = DenseKvCache::<B>::new(layers);
+        let mut cache = fresh();
         let mut got = step(&mut cache, 0, split, LogitsRows::All)?.unwrap_or_default();
         got.extend(step(&mut cache, split, p, LogitsRows::None)?.unwrap_or_default());
         got.extend(step(&mut cache, p, n, LogitsRows::All)?.unwrap_or_default());
         let mut want = rows(l, 0, split);
         want.extend(rows(l, p, n));
         report.compare(format!("{c}: logits chunked prefill @{split}"), &got, &want, tol.logits);
-        if cache.len() != n {
-            report.fail(format!("{c}: cache length"), f32::INFINITY, exact, format!("{} != {n}", cache.len()));
+        let len = cache.seq_len(SeqId(0))?;
+        if len != n {
+            report.fail(format!("{c}: cache length"), f32::INFINITY, exact, format!("{len} != {n}"));
         }
     }
 
-    check_packed(model, &loaded, vocab, tol, &mut report)?;
+    check_packed(model, &loaded, vocab, tol, &mut report, &mut DenseStore::new(layers), "packed batch")?;
+    // Paged: an odd block size so chunks straddle blocks, and a shuffled
+    // free list so block tables are scattered over the pool.
+    let block_size = 5;
+    let blocks = loaded.iter().map(|l| l.spec.total_len.div_ceil(block_size)).sum::<usize>() + 3;
+    let mut paged = PagedStore::<B>::new(PagedConfig::for_model(model.spec(), block_size, blocks))?;
+    paged.allocator_mut().permute_free(|free| crate::rng::Rng::new(0x9a6e).shuffle(free));
+    check_packed(model, &loaded, vocab, tol, &mut report, &mut paged, "paged batch")?;
+    let free = paged.allocator().num_free();
+    if free == blocks {
+        report.pass("paged blocks released", 0.0, exact);
+    } else {
+        report.fail("paged blocks released", f32::INFINITY, exact, format!("{free} of {blocks} free"));
+    }
     Ok(report)
 }
 
@@ -405,16 +424,18 @@ fn greedy_mismatches(
 }
 
 /// Continuous batching: case `i` joins at step `i` (prefill) while earlier
-/// cases decode, all in one packed forward per step.
+/// cases decode, all in one packed forward per step over `store`, which
+/// holds every case's sequence and frees them at the end.
 fn check_packed<B: Backend>(
     model: &dyn Model<B>,
     loaded: &[Loaded<B>],
     vocab: usize,
     tol: FixtureTol,
     report: &mut Report,
+    store: &mut dyn KvStore<B>,
+    label: &str,
 ) -> Result<()> {
-    let layers = model.spec().num_layers;
-    let mut caches: Vec<DenseKvCache<B>> = loaded.iter().map(|_| DenseKvCache::new(layers)).collect();
+    let seqs: Vec<SeqId> = loaded.iter().map(|_| store.add_seq()).collect();
     let mut pos = vec![0usize; loaded.len()];
     let medias: Vec<Vec<&MediaEmbedding<B>>> = loaded.iter().map(|l| l.media.iter().collect()).collect();
     let mut got: Vec<Vec<f32>> = vec![Vec::new(); loaded.len()];
@@ -444,17 +465,8 @@ fn check_packed<B: Backend>(
                 logits: LogitsRows::Last,
             })
             .collect();
-        let mut cache_refs: Vec<&mut dyn KvCache<B>> = Vec::new();
-        let mut rest: &mut [DenseKvCache<B>] = &mut caches;
-        let mut taken = 0;
-        for &(i, _, _) in &active {
-            let (_, tail) = std::mem::take(&mut rest).split_at_mut(i - taken);
-            let (head, tail) = tail.split_first_mut().unwrap();
-            cache_refs.push(head);
-            rest = tail;
-            taken = i + 1;
-        }
-        let out = model.forward(&chunks, &mut cache_refs)?;
+        let ids: Vec<SeqId> = active.iter().map(|&(i, _, _)| seqs[i]).collect();
+        let out = forward_step(model, store, &ids, &chunks)?;
         for (&(i, _, b), o) in active.iter().zip(out) {
             let o: Option<Tensor<B>> = o;
             got[i].extend(o.map(|t| t.to_vec_f32()).transpose()?.unwrap_or_default());
@@ -463,9 +475,9 @@ fn check_packed<B: Backend>(
         }
     }
     for (i, l) in loaded.iter().enumerate() {
-        report.compare(format!("{}: logits packed batch", l.spec.name), &got[i], &want[i], tol.logits);
+        report.compare(format!("{}: logits {label}", l.spec.name), &got[i], &want[i], tol.logits);
     }
-    Ok(())
+    seqs.into_iter().try_for_each(|s| store.remove_seq(s))
 }
 
 #[cfg(test)]

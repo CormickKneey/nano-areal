@@ -5,7 +5,9 @@
 //! Inputs may be uploaded as permuted (non-contiguous) views to exercise
 //! stride handling.
 
-use archon_core::{AttnMask, Backend, BinaryOp, DType, HostData, QuantSpec, ReduceOp, Result, UnaryOp};
+use archon_core::{
+    AttnMask, Backend, BinaryOp, DType, HostData, PagedMeta, PagedSeq, QuantSpec, ReduceOp, Result, UnaryOp,
+};
 use archon_reference::Reference;
 
 use crate::{Composed, Report, Rng, Tol};
@@ -84,6 +86,16 @@ pub enum Op {
     QuantizedMatmul(QuantSpec),
     /// Inputs `w, scales, biases, ids`.
     QuantizedGather(QuantSpec),
+    /// Inputs `dst, idx (i32), src`.
+    ScatterRows,
+    /// Inputs `q, k_pool, v_pool`; the step's [`PagedMeta`] is built from
+    /// these fields on the backend under test.
+    PagedAttention {
+        scale: f32,
+        block_size: usize,
+        num_blocks: usize,
+        seqs: Vec<PagedSeq>,
+    },
 }
 
 impl Op {
@@ -100,6 +112,8 @@ impl Op {
                 | Op::Dequantize(_)
                 | Op::QuantizedMatmul(_)
                 | Op::QuantizedGather(_)
+                | Op::ScatterRows
+                | Op::PagedAttention { .. }
         )
     }
 }
@@ -221,6 +235,11 @@ pub fn apply<X: Backend>(op: &Op, ins: &[X::Tensor]) -> Result<X::Tensor> {
         Op::Dequantize(spec) => X::dequantize(&ins[0], &ins[1], &ins[2], *spec),
         Op::QuantizedMatmul(spec) => X::quantized_matmul(&ins[0], &ins[1], &ins[2], &ins[3], *spec),
         Op::QuantizedGather(spec) => X::quantized_gather(&ins[0], &ins[1], &ins[2], &ins[3], *spec),
+        Op::ScatterRows => X::scatter_rows(&ins[0], &ins[1], &ins[2]),
+        Op::PagedAttention { scale, block_size, num_blocks, seqs } => {
+            let meta = PagedMeta::<X>::new(*block_size, *num_blocks, seqs.clone())?;
+            X::paged_attention(&ins[0], &ins[1], &ins[2], &meta, *scale)
+        }
     }
 }
 
@@ -601,5 +620,107 @@ pub fn cases(seed: u64) -> Vec<Case> {
             out.push(case(format!("quantized_gather {tag} ids {ids_shape:?}"), Op::QuantizedGather(spec), ins, t));
         }
     }
+
+    // ---- paged KV --------------------------------------------------------------
+    for dt in FLOATS {
+        for row in [vec![r.range(1, 3), [4, 8, 16][r.range(0, 3)]], vec![r.range(1, 20)]] {
+            let n = r.range(2, 12);
+            let mut rows: Vec<usize> = (0..n).collect();
+            r.shuffle(&mut rows);
+            let t = r.range(1, n + 1);
+            let idx = Input::new(&[t], rows[..t].iter().map(|&i| i as f64).collect(), DType::I32);
+            let dst = Input::random(r, &[&[n][..], &row].concat(), dt, -4.0, 4.0);
+            let mut src = Input::random(r, &[&[t][..], &row].concat(), dt, -4.0, 4.0);
+            if row.len() == 2 {
+                src = src.strided(&[2, 0, 1]);
+            }
+            out.push(case(
+                format!("scatter_rows {dt} {n}x{row:?} <- {t}"),
+                Op::ScatterRows,
+                vec![dst, idx, src],
+                EXACT,
+            ));
+        }
+        for (mix, d, rep, hkv, bs) in [
+            (Mix::Decode, 16, 1, 2, 4),
+            (Mix::Mixed, 32, 2, 2, 16),
+            (Mix::Mixed, 64, 4, 1, 8),
+            (Mix::Long, 128, 8, 1, 16),
+            (Mix::Prefill, 8, 2, 1, 3),
+            (Mix::Shared, 32, 3, 2, 5),
+        ] {
+            out.push(paged_case(r, dt, mix, d, rep, hkv, bs));
+        }
+    }
     out
+}
+
+/// Sequence mixes of a paged attention case.
+#[derive(Copy, Clone, Debug)]
+enum Mix {
+    /// One query row per sequence.
+    Decode,
+    /// Decode rows, short chunks and prefills together.
+    Mixed,
+    /// Hundreds of cached keys.
+    Long,
+    /// Prefill chunks after a short cached prefix.
+    Prefill,
+    /// Sequences sharing full prefix blocks (prefix cache).
+    Shared,
+}
+
+/// A paged attention step over a pool whose unused rows hold random values
+/// and whose block tables are shuffled (any misaddressed read shows).
+fn paged_case(r: &mut Rng, dt: DType, mix: Mix, d: usize, rep: usize, hkv: usize, bs: usize) -> Case {
+    let n_seqs = match mix {
+        Mix::Decode | Mix::Mixed => r.range(2, 6),
+        Mix::Long | Mix::Shared => r.range(2, 4),
+        Mix::Prefill => r.range(1, 3),
+    };
+    let shared = if let Mix::Shared = mix { r.range(1, 3) } else { 0 };
+    let lens: Vec<(usize, usize)> = (0..n_seqs)
+        .map(|_| {
+            let q = match mix {
+                Mix::Decode => 1,
+                Mix::Mixed if r.unit() < 0.3 => r.range(9, 24),
+                Mix::Mixed | Mix::Long | Mix::Shared => r.range(1, 9),
+                Mix::Prefill => r.range(9, 30),
+            };
+            let cached = match mix {
+                Mix::Decode | Mix::Mixed => r.range(0, 30),
+                Mix::Long => r.range(100, 260),
+                Mix::Prefill => r.range(0, 10),
+                Mix::Shared => shared * bs + r.range(0, 12),
+            };
+            (q, q + cached)
+        })
+        .collect();
+    let spare = r.range(1, 4);
+    let need: usize = shared + lens.iter().map(|&(_, kv)| kv.div_ceil(bs) - shared + 1).sum::<usize>() + spare;
+    let mut free: Vec<u32> = (0..need as u32).collect();
+    r.shuffle(&mut free);
+    let prefix: Vec<u32> = free.drain(..shared).collect();
+    let seqs: Vec<PagedSeq> = lens
+        .iter()
+        .map(|&(q_len, kv_len)| {
+            // Sometimes one block more than needed: kernels must stop at kv_len.
+            let own = kv_len.div_ceil(bs) - shared + (r.unit() < 0.25) as usize;
+            let blocks = prefix.iter().copied().chain(free.drain(..own)).collect();
+            PagedSeq { q_len, kv_len, blocks }
+        })
+        .collect();
+    let rows: usize = lens.iter().map(|l| l.0).sum();
+    let slots = need * bs;
+    let ins = vec![
+        Input::random(r, &[rows, hkv * rep, d], dt, -2.0, 2.0),
+        Input::random(r, &[slots, hkv, d], dt, -2.0, 2.0),
+        Input::random(r, &[slots, hkv, d], dt, -2.0, 2.0),
+    ];
+    case(
+        format!("paged_attention {dt} {mix:?} hq{} hkv{hkv} D{d} bs{bs} (q, kv) {lens:?}", hkv * rep),
+        Op::PagedAttention { scale: (d as f32).powf(-0.5), block_size: bs, num_blocks: need, seqs },
+        ins,
+        tol_for(dt),
+    )
 }

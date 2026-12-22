@@ -5,15 +5,17 @@
 //!    the prompt (M-RoPE/TMRoPE; plain RoPE models repeat one axis).
 //! 2. [`Model::encode_media`]: modality encoders -> embeddings that replace
 //!    placeholder tokens (cacheable by content hash).
-//! 3. [`Model::forward`]: packed multi-sequence decoder step over KV caches
+//! 3. [`Model::forward`]: packed multi-sequence decoder step whose attention
+//!    goes through an [`AttentionStore`] (dense, paged or training KV)
 //!    (prefill chunks and decode tokens mix freely in one call).
 
 use serde::{Deserialize, Serialize};
 
+use crate::attention::{AttentionStore, KvStore, SeqId};
 use crate::backend::Backend;
 use crate::host::HostTensor;
 use crate::tensor::Tensor;
-use crate::{Error, Result};
+use crate::{DType, Error, Result};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -59,6 +61,8 @@ pub struct ModelSpec {
     pub num_layers: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
+    /// Activation dtype, which is also the dtype of attention keys/values.
+    pub dtype: DType,
     pub modalities: Vec<Modality>,
     pub special: SpecialTokens,
 }
@@ -178,24 +182,6 @@ pub struct SeqChunk<'a, B: Backend> {
     pub logits: LogitsRows,
 }
 
-/// Per-sequence KV storage. During [`Model::forward`] the model stages every
-/// layer with [`KvCache::append`] and commits with [`KvCache::advance`] once all
-/// layers succeeded, so a failed step leaves the cache unchanged.
-pub trait KvCache<B: Backend>: Send {
-    /// Committed tokens.
-    fn len(&self) -> usize;
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-    /// Stage `k, v` of shape `(1, Hkv, n, D)` for `layer`, returning the full
-    /// `(1, Hkv, len + n, D)` keys and values to attend over.
-    fn append(&mut self, layer: usize, k: &Tensor<B>, v: &Tensor<B>) -> Result<(Tensor<B>, Tensor<B>)>;
-    /// Commit `n` staged tokens.
-    fn advance(&mut self, n: usize) -> Result<()>;
-    /// Drop everything after `len` committed tokens (rollback / prefix reuse).
-    fn truncate(&mut self, len: usize) -> Result<()>;
-}
-
 /// A model family instance, generic over the compute backend.
 pub trait Model<B: Backend>: Send + Sync {
     fn spec(&self) -> &ModelSpec;
@@ -210,10 +196,34 @@ pub trait Model<B: Backend>: Send + Sync {
     /// Encode media items (may batch them into one encoder call).
     fn encode_media(&self, inputs: &[MediaInput]) -> Result<Vec<MediaEmbedding<B>>>;
 
-    /// One packed step. `caches[i]` belongs to `chunks[i]`; each chunk's
-    /// tokens are appended after the cache's committed length and the cache is
-    /// advanced on success. Returns `(rows, vocab)` f32 logits per chunk as
-    /// requested by `SeqChunk::logits`.
-    fn forward(&self, chunks: &[SeqChunk<'_, B>], caches: &mut [&mut dyn KvCache<B>])
-    -> Result<Vec<Option<Tensor<B>>>>;
+    /// One packed step. `chunks[i]` is sequence `i` of `attn`'s step
+    /// (requires: `chunks[i].tokens.len() == attn.query_lens()[i]`); every
+    /// layer's attention goes through [`AttentionStore::attend`], so the
+    /// store decides where keys and values live and when they are committed.
+    /// Returns `(rows, vocab)` f32 logits per chunk as requested by
+    /// `SeqChunk::logits`.
+    fn forward(&self, chunks: &[SeqChunk<'_, B>], attn: &mut dyn AttentionStore<B>) -> Result<Vec<Option<Tensor<B>>>>;
+}
+
+/// One serving step: `chunks[i]` extends `seqs[i]` in `store`. Opens the
+/// step, runs the forward and commits it, or aborts it on any error so the
+/// store is unchanged.
+pub fn forward_step<B: Backend>(
+    model: &dyn Model<B>,
+    store: &mut dyn KvStore<B>,
+    seqs: &[SeqId],
+    chunks: &[SeqChunk<'_, B>],
+) -> Result<Vec<Option<Tensor<B>>>> {
+    if seqs.len() != chunks.len() {
+        return Err(Error::invalid(format!("{} sequences but {} chunks", seqs.len(), chunks.len())));
+    }
+    let batch: Vec<(SeqId, usize)> = seqs.iter().zip(chunks).map(|(&s, c)| (s, c.tokens.len())).collect();
+    store.begin(&batch)?;
+    match model.forward(chunks, store).and_then(|out| store.commit().map(|()| out)) {
+        Ok(out) => Ok(out),
+        Err(e) => {
+            store.abort();
+            Err(e)
+        }
+    }
 }

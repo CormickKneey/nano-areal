@@ -9,8 +9,8 @@ mod vision;
 use std::path::Path;
 
 use archon_core::{
-    Backend, Error, KvCache, MediaEmbedding, MediaInput, MediaMeta, Modality, Model, ModelSpec, PrefixNaming, Result,
-    SeqChunk, SequenceLayout, SpecialTokens, Tensor, WeightSource,
+    AttentionStore, Backend, Error, MediaEmbedding, MediaInput, MediaMeta, Modality, Model, ModelSpec, PrefixNaming,
+    Result, SeqChunk, SequenceLayout, SpecialTokens, Tensor, WeightSource,
 };
 use archon_nn::Weights;
 
@@ -61,6 +61,7 @@ impl<B: Backend> Qwen3Vl<B> {
             num_layers: t.num_hidden_layers,
             num_kv_heads: t.num_key_value_heads,
             head_dim: cfg.head_dim,
+            dtype: opts.dtype,
             modalities: vec![Modality::Text, Modality::Image, Modality::Video],
             special: SpecialTokens {
                 bos: t.bos_token_id,
@@ -125,11 +126,7 @@ impl<B: Backend> Model<B> for Qwen3Vl<B> {
         self.vision.forward(inputs)
     }
 
-    fn forward(
-        &self,
-        chunks: &[SeqChunk<'_, B>],
-        caches: &mut [&mut dyn KvCache<B>],
-    ) -> Result<Vec<Option<Tensor<B>>>> {
-        self.text.forward(chunks, caches, self.cfg.vision.deepstack_visual_indexes.len())
+    fn forward(&self, chunks: &[SeqChunk<'_, B>], attn: &mut dyn AttentionStore<B>) -> Result<Vec<Option<Tensor<B>>>> {
+        self.text.forward(chunks, attn, self.cfg.vision.deepstack_visual_indexes.len())
     }
 }

@@ -21,6 +21,24 @@ dtype, rounded once; `quantized_matmul` requires `x` in the scales dtype. The
 defaults dequantize then compose; MLX overrides them with its kernels. Cases
 cover every float dtype × (4,64), (4,32), (8,64), (2,128) with the table below.
 
+**Paged KV operators** (`archon_core::attention`) — `scatter_rows(dst, idx,
+src)`: functional row update, `idx` i32 distinct and in range (the reference
+checks; MLX trusts it — `PagedMeta` validates every write row it builds);
+`paged_attention(q, k_pool, v_pool, &PagedMeta, scale)`: packed varlen causal
+attention over block tables, row `i` of a sequence attending its first
+`kv_len - q_len + i + 1` keys, softmax in f32, and **batch-invariant** (a
+sequence's rows depend only on its own rows, keys and values). Defaults:
+host scatter, and per-sequence gather + `sdpa` (`paged_attention_seq`, the
+executable spec). The reference overrides both natively with `sdpa`'s
+accumulation order, so paged == dense bit for bit there. MLX: `mlx::scatter`,
+and a Metal decode kernel (`archon-mlx/src/paged_attention.metal`) for
+sequences with `q_len <= 8` — one threadgroup per (row, kv head), simdgroups
+over a fixed block partition that depends only on (Hq/Hkv, D), fixed-order
+merge — with longer chunks on gather + `fast_sdpa`; heads outside
+D ∈ 32·{1..8}, Hq/Hkv ≤ 8, Hq/Hkv·D ≤ 1024 use the composition. Cases: two
+scatters and six paged steps (decode / mixed / long / prefill / shared-pool
+mixes, D ∈ {8..128}, shuffled blocks, garbage in unused rows) per float dtype.
+
 Conventions: row-major logical layout; NumPy broadcasting with equal dtypes;
 reductions and softmax accumulate in ≥ f32; invalid shapes/dtypes return
 `Err`, never panic. `sdpa` masks: `None`, `Causal` (bottom-right aligned:
@@ -43,15 +61,22 @@ Checked by `backend::check_all::<B>()`: every case on `B` against
 
 `spec` · `media_tokens(meta)` · `layout(tokens, media)` (host-side positions,
 M-RoPE, placeholder spans) · `encode_media(inputs)` (batched encoder) ·
-`forward(chunks, caches)` (packed multi-sequence step; each cache is staged
-per layer and committed only if the whole step succeeds).
+`forward(chunks, attn: &mut dyn AttentionStore<B>)` (packed multi-sequence
+step). Models never own KV memory: each attention layer calls
+`attn.attend(layer, q, k, v, scale)` with the step's packed rows (rope
+applied) and gets causal attention over cached + new keys back; chunk `s`
+must have `attn.query_lens()[s]` rows. The store decides the layout (§2c).
+`forward_step(model, store, seqs, chunks)` wraps `begin` → `forward` →
+`commit`, aborting on any error.
 
 Checked by `model::check_fixture::<B>(dir)` against HF transformers golden
 fixtures (`fixtures/<family>/`, sha256 manifest): layout == HF
 `position_ids`/`rope_deltas`; media embeddings (+ DeepStack) == HF;
 full-sequence logits == HF; the same logits from prefill + single-token
 decode, from chunked prefill split inside media spans, and from packed steps
-mixing prefill and decode of all cases.
+mixing prefill and decode of all cases — once on a `DenseStore` (`packed
+batch`) and once on a `PagedStore` with block size 5 and a shuffled free list
+(`paged batch`, then `paged blocks released`).
 
 | comparison (f32 compute vs HF eager f32) | atol | rtol |
 |---|---:|---:|
@@ -171,6 +196,42 @@ rounding-tie and max-pixel sizes, EXIF, RGBA, grayscale, JPEG, both backends;
 sampled and unsampled video, odd frame counts, per-frame pixel caps), 9 chats (system/list content, vision ids, tools, tool
 images, multi-turn, special-token text) — 55 checks, all exact.
 
+## 2c. KV stores (`archon_core::{AttentionStore, KvStore}`, `archon_nn::kv`)
+
+`AttentionStore` is what a model sees during one step (`query_lens`,
+`attend`); `KvStore: AttentionStore` is what the engine owns: `add_seq`,
+`remove_seq`, `seq_len`, `truncate`, and the step protocol `begin(&[(seq, rows)])`
+→ one `attend` per layer → `commit` | `abort`. A committed step appends each
+sequence's rows; an aborted one leaves every committed token as before
+`begin`. `begin` fails with `Error::Capacity` (store unchanged) when memory
+is short — the engine's cue to preempt.
+
+- `DenseStore`: per-sequence contiguous K/V, staged per layer, `sdpa` per
+  sequence. The fixture/test store.
+- `PagedStore`: per-layer pools `(num_blocks · block_size, Hkv, D)`
+  preallocated from a `PagedConfig` (`for_model(spec, bs, blocks)`,
+  `with_budget(bytes)`); `BlockAllocator` = LIFO free list + refcounts
+  (prefix sharing in M1.4). `begin` allocates the blocks the step grows into
+  and builds one `PagedMeta` for all layers; `attend` = `scatter_rows` of the
+  new rows into both pools, then `paged_attention`. New rows are written past
+  the committed length, so an aborted step only returns its new blocks.
+
+Checked by `kv::check_all::<B>()` (`archon parity --suite kv`): seeded random
+schedules (28 steps, ≤ 5 live sequences: joins, prefill, chunked prefill and
+decode packed together, 15% truncations, removals, 12% aborted steps) over
+3 dtypes × 4 head layouts / block sizes (D 16–128, GQA 1–8, bs 4/5/16):
+
+- `paged == dense`: every output; bit-exact on the reference (asserted by
+  `tests/reference.rs`), within the §1 table elsewhere.
+- `batch invariant`: a second paged store with another block assignment,
+  stepping each sequence alone, gives bit-identical rows (EXACT on every
+  backend).
+- `capacity`: an oversized step fails with `Capacity` and changes nothing.
+- `blocks released`: no block leaks across aborts and removals.
+
+Measured (M5 Pro): reference 0 everywhere; MLX `paged == dense` ≤ 7.2e-7
+(f32), 2.1e-3 (f16), 1.6e-2 (bf16, one ulp at |v| ≤ 2), batch invariance 0.
+
 ## 3. MLX precision policy
 
 MLX ≥ 0.33 runs float32 matmuls in TF32 on Neural-Accelerator (NAX) GPUs by
@@ -191,7 +252,10 @@ suite detects TF32 on NAX hardware.
 `crates/archon-conformance/tests/flaws.rs` injects known bugs into the
 reference backend (no causal mask, segments ignored, RoPE without rotation,
 bf16 truncation instead of rounding, 4-bit codes unpacked most-significant
-first), the model (collapsed M-RoPE, no DeepStack, cross-frame vision
+first, top-left instead of bottom-right paged causal mask, `scatter_rows`
+off by one row, batch-size-dependent paged numerics — caught by the kv
+suite's `batch invariant` check although `paged == dense` stays in
+tolerance), the model (collapsed M-RoPE, no DeepStack, cross-frame vision
 attention, ...) and the processor through `processor::Subject` (Pillow kernel
 on torchvision cases, resize without antialias, half-up `smart_resize`,
 first-frame video timestamps, compact `tojson`, unexpanded video wrapper);

@@ -6,7 +6,8 @@
 //! `rms_norm`, `layer_norm`, `sdpa`); `rope` keeps the default composition
 //! because M-RoPE tables are not expressible with `mlx::fast::rope`.
 //! Quantized weights use MLX's affine `dequantize` / `quantized_matmul`
-//! kernels directly (the checkpoint layout is MLX's own).
+//! kernels directly (the checkpoint layout is MLX's own). Paged KV uses
+//! `mlx::scatter` and a Metal decode-attention kernel (`paged.rs`).
 //!
 //! Precision: MLX's TF32 float32 GEMMs (on by default upstream for NAX GPUs)
 //! are disabled at initialization; [`set_tf32`] opts back in for fast mode.
@@ -16,11 +17,13 @@
 
 mod device;
 mod ffi;
+mod paged;
 #[cfg(test)]
 mod probe;
 
 use std::ffi::{c_int, c_void};
 
+use archon_core::attention::PagedMeta;
 use archon_core::backend::{AttnMask, Backend, BinaryOp, ReduceOp, UnaryOp};
 use archon_core::host::HostData;
 use archon_core::quant::{QuantMode, QuantSpec};
@@ -522,6 +525,14 @@ impl Backend for Mlx {
                 sdpa_raw(q, k, v, scale, false, Some(&mask))
             }
         }
+    }
+
+    fn scatter_rows(dst: &Array, idx: &Array, src: &Array) -> Result<Array> {
+        paged::scatter_rows(dst, idx, src)
+    }
+
+    fn paged_attention(q: &Array, k_pool: &Array, v_pool: &Array, meta: &PagedMeta<Self>, scale: f32) -> Result<Array> {
+        paged::paged_attention(q, k_pool, v_pool, meta, scale)
     }
 
     fn dequantize(w: &Array, scales: &Array, biases: &Array, spec: QuantSpec) -> Result<Array> {
