@@ -56,6 +56,9 @@ pub struct TokenOutput {
     pub logprob: f32,
     /// Alternatives, most likely first (see [`SamplingParams::logprobs`]).
     pub top: Vec<(u32, f32)>,
+    /// Version of the policy (adapter) that sampled the token
+    /// ([`Engine::set_adapter`](crate::Engine::set_adapter); 0 = base).
+    pub policy_version: u64,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

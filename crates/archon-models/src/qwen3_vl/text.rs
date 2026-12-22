@@ -1,7 +1,10 @@
 //! Qwen3-VL language tower: GQA decoder with q/k RMSNorm, interleaved M-RoPE
 //! and DeepStack injection, run as one packed step over many sequences.
 
-use archon_core::{AttentionStore, Backend, DType, Error, LogitsRows, Result, SeqChunk, Tensor};
+use archon_core::{
+    Adapter, AdapterSite, AttentionStore, Backend, DType, Embedded, Error, LogitsRows, Result, SeqChunk, Tensor,
+    check_adapter,
+};
 use archon_nn::{Activation, Embedding, FusedLinear, Linear, RmsNorm, Weights, rope_tables};
 
 use super::config::Config;
@@ -23,6 +26,18 @@ struct Layer<B: Backend> {
 /// Layers per [`Tensor::async_eval`] chunk of the forward graph.
 const ASYNC_EVAL_LAYERS: usize = 6;
 
+/// Adaptable linears of a layer, in site order.
+pub const SITE_MODULES: [&str; 7] = [
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "mlp.gate_proj",
+    "mlp.up_proj",
+    "mlp.down_proj",
+];
+pub const SITES_PER_LAYER: usize = SITE_MODULES.len();
+
 pub struct TextTower<B: Backend> {
     embed: Embedding<B>,
     layers: Vec<Layer<B>>,
@@ -36,12 +51,7 @@ pub struct TextTower<B: Backend> {
     inv_freq: Vec<f32>,
     mrope_section: [usize; 3],
     dtype: DType,
-}
-
-/// Rows of one chunk inside the packed batch.
-struct Rows {
-    start: usize,
-    len: usize,
+    sites: Vec<AdapterSite>,
 }
 
 impl<B: Backend> TextTower<B> {
@@ -80,7 +90,19 @@ impl<B: Backend> TextTower<B> {
         } else {
             Linear::load(&root.pp("lm_head"), hs, t.vocab_size, false)?
         };
+        let (q, kv, f) = (t.num_attention_heads * d, t.num_key_value_heads * d, t.intermediate_size);
+        let dims = [(hs, q), (hs, kv), (hs, kv), (q, hs), (hs, f), (hs, f), (f, hs)];
+        let sites = (0..t.num_hidden_layers)
+            .flat_map(|i| {
+                SITE_MODULES.iter().zip(dims).map(move |(m, (d_in, d_out))| AdapterSite {
+                    name: format!("model.language_model.layers.{i}.{m}"),
+                    d_in,
+                    d_out,
+                })
+            })
+            .collect();
         Ok(Self {
+            sites,
             embed,
             layers,
             norm: RmsNorm::load(&vb.pp("norm"), hs, eps)?,
@@ -145,20 +167,22 @@ impl<B: Backend> TextTower<B> {
         Ok((x, extra))
     }
 
-    pub fn forward(
-        &self,
-        chunks: &[SeqChunk<'_, B>],
-        attn: &mut dyn AttentionStore<B>,
-        n_deepstack: usize,
-    ) -> Result<Vec<Option<Tensor<B>>>> {
-        let lens: Vec<usize> = chunks.iter().map(|c| c.tokens.len()).collect();
-        if lens != attn.query_lens() {
-            return Err(Error::invalid(format!("chunk lengths {lens:?} but kv step {:?}", attn.query_lens())));
-        }
-        let mut rows = Vec::with_capacity(chunks.len());
+    /// Adaptable linears, [`SITES_PER_LAYER`] per layer in
+    /// [`SITE_MODULES`] order.
+    pub fn sites(&self) -> &[AdapterSite] {
+        &self.sites
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Embeddings of a packed batch: carry `[x]`, consts
+    /// `[cos, sin, deepstack_0, ..]` (DeepStack addends only when a chunk has
+    /// media; zero rows for chunks without).
+    pub fn embed(&self, chunks: &[SeqChunk<'_, B>], n_deepstack: usize) -> Result<Embedded<B>> {
         let (mut xs, mut ds, mut positions) = (Vec::new(), Vec::new(), Vec::new());
         let any_media = chunks.iter().any(|c| !c.layout.spans.is_empty());
-        let mut start = 0;
         for c in chunks {
             let n = c.tokens.len();
             if n == 0 || c.layout.len() != n {
@@ -175,78 +199,120 @@ impl<B: Backend> TextTower<B> {
                 });
             }
             positions.extend_from_slice(&c.layout.positions);
-            rows.push(Rows { start, len: n });
-            start += n;
         }
-        let total = start;
-        let mut x = Tensor::concat(&xs.iter().collect::<Vec<_>>(), 0)?;
-        let deepstack: Vec<Tensor<B>> = if any_media {
-            (0..n_deepstack)
-                .map(|k| Tensor::concat(&ds.iter().map(|d| &d[k]).collect::<Vec<_>>(), 0))
-                .collect::<Result<_>>()?
-        } else {
-            Vec::new()
-        };
-
+        let total = positions.len();
+        let x = Tensor::concat(&xs.iter().collect::<Vec<_>>(), 0)?;
         let half = self.head_dim / 2;
         let angles = mrope_angles(&positions, &self.inv_freq, self.mrope_section);
         let (cos, sin) = rope_tables::<B>(&angles, total, half, self.dtype)?;
-        let (cos, sin) = (cos.reshape(&[total, 1, self.head_dim])?, sin.reshape(&[total, 1, self.head_dim])?);
+        let mut consts = vec![cos.reshape(&[total, 1, self.head_dim])?, sin.reshape(&[total, 1, self.head_dim])?];
+        if any_media {
+            for k in 0..n_deepstack {
+                consts.push(Tensor::concat(&ds.iter().map(|d| &d[k]).collect::<Vec<_>>(), 0)?);
+            }
+        }
+        Ok(Embedded { carry: vec![x], consts })
+    }
 
-        // Residual adds are fused into the following norm: `delta` is the
-        // pending update of `x` at the top of each layer.
-        let mut delta: Option<Tensor<B>> = None;
-        for (li, layer) in self.layers.iter().enumerate() {
-            let h = match delta.take() {
-                Some(r) => {
-                    let (s, h) = layer.input_norm.forward_add(&x, &r)?;
-                    x = s;
-                    h
-                }
-                None => layer.input_norm.forward(&x)?,
-            };
-            let a = self.attention(li, layer, &h, &cos, &sin, attn)?;
-            let (s, h) = layer.post_norm.forward_add(&x, &layer.o.forward(&a)?)?;
-            x = s;
-            let gu = layer.gate_up.forward(&h)?;
-            let mlp = layer.down.forward(&self.act.glu(&gu[0], &gu[1])?)?;
-            delta = Some(match deepstack.get(li) {
-                Some(d) => {
-                    x = x.add(&mlp)?;
-                    d.clone()
-                }
-                None => mlp,
-            });
+    /// Decoder layer `li`. Residual adds are fused into the following norm:
+    /// the carry is `[x]` before layer 0 and `[x, delta]` after, `delta`
+    /// being the pending update of `x`.
+    pub fn layer(
+        &self,
+        li: usize,
+        carry: &[Tensor<B>],
+        consts: &[Tensor<B>],
+        attn: &mut dyn AttentionStore<B>,
+        adapter: Option<&dyn Adapter<B>>,
+    ) -> Result<Vec<Tensor<B>>> {
+        let layer =
+            self.layers.get(li).ok_or_else(|| Error::invalid(format!("layer {li} of {}", self.layers.len())))?;
+        let [cos, sin, deepstack @ ..] = consts else {
+            return Err(Error::invalid(format!("{} layer constants, expected rope tables", consts.len())));
+        };
+        let site = li * SITES_PER_LAYER;
+        let (x, h) = match carry {
+            [x] => (x.clone(), layer.input_norm.forward(x)?),
+            [x, r] => layer.input_norm.forward_add(x, r)?,
+            _ => return Err(Error::invalid(format!("carry of {} tensors", carry.len()))),
+        };
+        let a = self.attention(li, layer, &h, cos, sin, attn, adapter, site)?;
+        let (x, h) = layer.post_norm.forward_add(&x, &layer.o.forward_with(&a, adapter, site + 3)?)?;
+        let gu = layer.gate_up.forward_with(&h, adapter, site + 4)?;
+        let mlp = layer.down.forward_with(&self.act.glu(&gu[0], &gu[1])?, adapter, site + 6)?;
+        Ok(match deepstack.get(li) {
+            Some(d) => vec![x.add(&mlp)?, d.clone()],
+            None => vec![x, mlp],
+        })
+    }
+
+    /// Residual stream after the last layer.
+    fn resolve(carry: &[Tensor<B>]) -> Result<Tensor<B>> {
+        match carry {
+            [x] => Ok(x.clone()),
+            [x, r] => x.add(r),
+            _ => Err(Error::invalid(format!("carry of {} tensors", carry.len()))),
+        }
+    }
+
+    /// Final norm + LM head of residual rows: `(n, vocab)` f32.
+    fn head_rows(&self, x: &Tensor<B>) -> Result<Tensor<B>> {
+        self.lm_head.forward(&self.norm.forward(x)?)?.cast(DType::F32)
+    }
+
+    /// Logits of packed `rows` of the last layer's carry.
+    pub fn head(&self, carry: &[Tensor<B>], rows: &[usize]) -> Result<Tensor<B>> {
+        let ids: Vec<i32> = rows.iter().map(|&r| r as i32).collect();
+        let ids = Tensor::from_i32(&ids, &[ids.len()])?;
+        let picked: Vec<Tensor<B>> = carry.iter().map(|t| t.gather(&ids)).collect::<Result<_>>()?;
+        self.head_rows(&Self::resolve(&picked)?)
+    }
+
+    pub fn forward(
+        &self,
+        chunks: &[SeqChunk<'_, B>],
+        attn: &mut dyn AttentionStore<B>,
+        n_deepstack: usize,
+        adapter: Option<&dyn Adapter<B>>,
+    ) -> Result<Vec<Option<Tensor<B>>>> {
+        let lens: Vec<usize> = chunks.iter().map(|c| c.tokens.len()).collect();
+        if lens != attn.query_lens() {
+            return Err(Error::invalid(format!("chunk lengths {lens:?} but kv step {:?}", attn.query_lens())));
+        }
+        check_adapter(adapter, self.sites.len())?;
+        let Embedded { mut carry, consts } = self.embed(chunks, n_deepstack)?;
+        for li in 0..self.layers.len() {
+            carry = self.layer(li, &carry, &consts, attn, adapter)?;
             // Let the device start on the layers built so far (the pending
             // update depends on everything else of the layer).
             if li % ASYNC_EVAL_LAYERS == ASYNC_EVAL_LAYERS - 1
-                && let Some(d) = &delta
+                && let Some(d) = carry.last()
             {
                 d.async_eval()?;
             }
         }
-        if let Some(r) = delta {
-            x = x.add(&r)?;
-        }
+        let x = Self::resolve(&carry)?;
 
         let mut picks = Vec::new();
         let mut counts = Vec::with_capacity(chunks.len());
-        for (c, r) in chunks.iter().zip(&rows) {
+        let mut start = 0;
+        for c in chunks {
+            let len = c.tokens.len();
             let (a, b) = match c.logits {
-                LogitsRows::All => (r.start, r.start + r.len),
-                LogitsRows::Last => (r.start + r.len - 1, r.start + r.len),
+                LogitsRows::All => (start, start + len),
+                LogitsRows::Last => (start + len - 1, start + len),
                 LogitsRows::None => (0, 0),
             };
             if a < b {
                 picks.push(x.slice(0, a, b)?);
             }
             counts.push(b - a);
+            start += len;
         }
         if picks.is_empty() {
             return Ok(vec![None; chunks.len()]);
         }
-        let sel = Tensor::concat(&picks.iter().collect::<Vec<_>>(), 0)?;
-        let logits = self.lm_head.forward(&self.norm.forward(&sel)?)?.cast(DType::F32)?;
+        let logits = self.head_rows(&Tensor::concat(&picks.iter().collect::<Vec<_>>(), 0)?)?;
         let mut at = 0;
         counts
             .into_iter()
@@ -258,6 +324,7 @@ impl<B: Backend> TextTower<B> {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attention(
         &self,
         li: usize,
@@ -266,9 +333,11 @@ impl<B: Backend> TextTower<B> {
         cos: &Tensor<B>,
         sin: &Tensor<B>,
         attn: &mut dyn AttentionStore<B>,
+        adapter: Option<&dyn Adapter<B>>,
+        site: usize,
     ) -> Result<Tensor<B>> {
         let (n, d) = (h.dim(0)?, self.head_dim);
-        let qkv = layer.qkv.forward(h)?;
+        let qkv = layer.qkv.forward_with(h, adapter, site)?;
         let q = layer.q_norm.forward_rope(&qkv[0].reshape(&[n, self.heads, d])?, cos, sin)?;
         let k = layer.k_norm.forward_rope(&qkv[1].reshape(&[n, self.kv_heads, d])?, cos, sin)?;
         let v = qkv[2].reshape(&[n, self.kv_heads, d])?;

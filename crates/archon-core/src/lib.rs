@@ -15,7 +15,10 @@
 //!   paged, training batch) is the store's business, not the model's.
 //! * [`Media`] / [`MediaProcessor`] — raw request media and the family's
 //!   preprocessing into [`MediaInput`]s.
+//! * [`Adapter`] / [`Layered`] — the training seams: additive updates of a
+//!   model's linear layers (LoRA) and the decoder split at layer boundaries.
 
+pub mod adapter;
 pub mod attention;
 pub mod backend;
 pub mod dtype;
@@ -28,6 +31,7 @@ pub mod shape;
 pub mod tensor;
 pub mod weights;
 
+pub use adapter::{Adapter, AdapterSite, Embedded, Layered, check_adapter};
 pub use attention::{AttentionStore, KvStore, PagedMeta, PagedSeq, SeqId};
 pub use backend::{AttnMask, Backend, BinaryOp, ReduceOp, UnaryOp};
 pub use dtype::DType;

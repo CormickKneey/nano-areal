@@ -1,22 +1,51 @@
 //! [`EngineHandle`]: the engine on its own thread, fed through channels.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use archon_core::{Backend, Error, Model, Result};
+use archon_core::{Adapter, Backend, Error, Model, Result};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 
 use crate::config::EngineConfig;
 use crate::engine::{Engine, EngineInfo, EngineStats};
 use crate::request::{Event, FinishReason, Output, Request, RequestId, TokenOutput, Usage};
 
 enum Command {
-    Submit { id: RequestId, request: Request, events: UnboundedSender<Event> },
+    Submit {
+        id: RequestId,
+        request: Request,
+        events: UnboundedSender<Event>,
+    },
     Abort(RequestId),
+    /// A [`Job<B>`], type-erased so the handle is not generic.
+    Job(Box<dyn Any + Send>),
     Shutdown,
+}
+
+type Job<B> = Box<dyn FnOnce(&mut Engine<B>) + Send>;
+
+/// The result of [`EngineHandle::job`].
+pub struct JobResult<R>(oneshot::Receiver<R>);
+
+impl<R> JobResult<R> {
+    fn lost() -> Error {
+        Error::invalid("the engine stopped, or runs another backend, before the job ran")
+    }
+
+    pub async fn wait(self) -> Result<R> {
+        self.0.await.map_err(|_| Self::lost())
+    }
+
+    /// [`wait`](Self::wait) for synchronous callers (panics inside an async
+    /// runtime).
+    pub fn blocking_wait(self) -> Result<R> {
+        self.0.blocking_recv().map_err(|_| Self::lost())
+    }
 }
 
 /// A running engine. One thread owns the model and every GPU call (MLX
@@ -99,6 +128,30 @@ impl EngineHandle {
         // A stopped engine drops `events`, which ends the stream.
         let _ = self.inner.tx.send(Command::Submit { id, request, events });
         RequestStream { id, rx, tx: self.inner.tx.clone(), done: false }
+    }
+
+    /// Run `f` on the engine thread between two steps (requests make no
+    /// progress meanwhile). `B` must be the engine's backend. Use it for
+    /// work that needs the engine's model or GPU stream: adapter swaps,
+    /// training micro-steps. `f` must not abort or finish requests (their
+    /// events would not be delivered); use [`RequestStream::abort`].
+    pub fn job<B, R, F>(&self, f: F) -> JobResult<R>
+    where
+        B: Backend,
+        R: Send + 'static,
+        F: FnOnce(&mut Engine<B>) -> R + Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel();
+        let job: Job<B> = Box::new(move |engine| {
+            let _ = tx.send(f(engine));
+        });
+        let _ = self.inner.tx.send(Command::Job(Box::new(job)));
+        JobResult(rx)
+    }
+
+    /// Serve `adapter` as policy `version` ([`Engine::set_adapter`]).
+    pub fn set_adapter<B: Backend>(&self, adapter: Option<Arc<dyn Adapter<B>>>, version: u64) -> JobResult<Result<()>> {
+        self.job(move |e: &mut Engine<B>| e.set_adapter(adapter, version))
     }
 }
 
@@ -240,6 +293,12 @@ fn serve<B: Backend>(mut engine: Engine<B>, rx: Receiver<Command>, stats: &Mutex
                 Command::Abort(id) => {
                     if let Some(o) = engine.abort(id) {
                         deliver(&mut engine, &mut streams, o);
+                    }
+                }
+                // Another backend's job is dropped, which fails its JobResult.
+                Command::Job(job) => {
+                    if let Ok(job) = job.downcast::<Job<B>>() {
+                        job(&mut engine);
                     }
                 }
                 Command::Shutdown => {

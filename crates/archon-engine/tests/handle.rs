@@ -130,3 +130,18 @@ fn load_errors_reach_the_caller() {
     let err = EngineHandle::spawn::<Reference, _>(config(), || Err(archon_core::Error::invalid("no weights")));
     assert!(err.is_err());
 }
+
+/// Jobs run on the engine thread between steps; an adapter swap stamps the
+/// new policy version on later tokens.
+#[test]
+fn jobs_and_adapter_swaps() {
+    let handle = EngineHandle::spawn(config(), load).unwrap();
+    let version = handle.job(|e: &mut Engine<Reference>| e.policy_version()).blocking_wait().unwrap();
+    assert_eq!(version, 0);
+    handle.set_adapter::<Reference>(None, 3).blocking_wait().unwrap().unwrap();
+    let done = handle.submit(request(0, 3)).blocking_collect().unwrap();
+    assert!(done.tokens.iter().all(|t| t.policy_version == 3), "{:?}", done.tokens);
+    let stats = handle.job(|e: &mut Engine<Reference>| e.stats()).blocking_wait().unwrap();
+    assert_eq!((stats.policy_version, stats.adapter_swaps), (3, 1));
+    wait_idle(&handle);
+}

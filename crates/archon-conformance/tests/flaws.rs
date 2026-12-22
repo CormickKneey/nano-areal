@@ -28,6 +28,7 @@ const BATCH_VARIANT: u8 = 8;
 const GLU_SWAPPED: u8 = 9;
 const ADD_RMS_STALE: u8 = 10;
 const RMS_ROPE_UNWEIGHTED: u8 = 11;
+const QMM_REV_NO_BIAS: u8 = 12;
 
 /// `Reference` with flaw `K` injected.
 #[derive(Copy, Clone, Default, Debug)]
@@ -141,6 +142,21 @@ impl<const K: u8> Backend for Flawed<K> {
         };
         Reference::sdpa(q, k, v, scale, mask)
     }
+    fn quantized_matmul_rev(
+        g: &CpuTensor,
+        w: &CpuTensor,
+        scales: &CpuTensor,
+        biases: &CpuTensor,
+        spec: QuantSpec,
+    ) -> Result<CpuTensor> {
+        if K == QMM_REV_NO_BIAS {
+            // Drops the affine offset: right for zero-point-free codes only.
+            let zeros = Reference::full(biases.shape(), 0.0, Reference::dtype(biases))?;
+            return Reference::quantized_matmul_rev(g, w, scales, &zeros, spec);
+        }
+        // The default composition, over this backend's (possibly flawed) dequantize.
+        Self::matmul(g, &Self::dequantize(w, scales, biases, spec)?)
+    }
     // `quantized_matmul` / `quantized_gather` keep their defaults over this.
     fn dequantize(w: &CpuTensor, scales: &CpuTensor, biases: &CpuTensor, spec: QuantSpec) -> Result<CpuTensor> {
         if K == NIBBLE_REVERSED {
@@ -209,9 +225,12 @@ fn backend_suite_catches_operator_flaws() {
     assert_caught(&backend::check_all::<Flawed<RMS_ROPE_UNWEIGHTED>>(), "rms_norm_rope");
     assert_caught(&backend::check_all::<Flawed<BF16_TRUNCATE>>(), "cast f32->bf16");
     let reversed = backend::check_all::<Flawed<NIBBLE_REVERSED>>();
-    for op in ["dequantize", "quantized_matmul", "quantized_gather"] {
+    for op in ["dequantize", "quantized_matmul", "quantized_matmul_rev", "quantized_gather"] {
         assert_caught(&reversed, op);
     }
+    let no_bias = backend::check_all::<Flawed<QMM_REV_NO_BIAS>>();
+    assert_caught(&no_bias, "quantized_matmul_rev");
+    assert!(!no_bias.has_failure("quantized_matmul "), "{no_bias}");
     assert_caught(&backend::check_all::<Flawed<PAGED_TOP_LEFT>>(), "paged_attention");
     assert_caught(&backend::check_all::<Flawed<SCATTER_OFF_BY_ONE>>(), "scatter_rows");
 }
@@ -496,4 +515,22 @@ fn processor_suite_catches_kept_video_wrapper() {
     let report = processor_suite(&WrapperFlaw);
     assert_caught(&report, "chat/video/expanded");
     assert!(!report.has_failure("chat/image/expanded"), "{report}");
+}
+
+/// Every deliberately broken backward rule fails the gradient suite.
+#[test]
+fn grad_suite_catches_backward_flaws() {
+    use archon_conformance::grad;
+    use archon_train::grad::{GradFlaw, set_flaw};
+    for (flaw, op) in [
+        (GradFlaw::RmsNoMean, "rms_norm"),
+        (GradFlaw::RopeForwardRotation, "rope"),
+        (GradFlaw::SdpaNoRowsum, "sdpa"),
+        (GradFlaw::MatmulNoTranspose, "matmul square"),
+    ] {
+        set_flaw(flaw);
+        let report = grad::check_ops::<archon_reference::Reference>();
+        set_flaw(GradFlaw::None);
+        assert!(report.has_failure(op), "{flaw:?} not caught by {op} cases:\n{}", report.details());
+    }
 }

@@ -171,6 +171,22 @@ impl<B: Backend> PagedMeta<B> {
         })
     }
 
+    /// The same step with its device tensors converted to backend `C`
+    /// (wrapper backends forward paged attention to the backend they wrap).
+    pub fn map<C: Backend>(&self, f: impl Fn(&B::Tensor) -> C::Tensor) -> PagedMeta<C> {
+        PagedMeta {
+            block_size: self.block_size,
+            num_blocks: self.num_blocks,
+            seqs: self.seqs.clone(),
+            cu_q: self.cu_q.clone(),
+            cu_kv: self.cu_kv.clone(),
+            max_blocks: self.max_blocks,
+            block_tables: f(&self.block_tables),
+            kv_rows: f(&self.kv_rows),
+            write_rows: f(&self.write_rows),
+        }
+    }
+
     pub fn block_size(&self) -> usize {
         self.block_size
     }

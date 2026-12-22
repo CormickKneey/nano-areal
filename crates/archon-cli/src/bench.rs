@@ -14,6 +14,8 @@ pub enum BenchCmd {
     Serve(Box<ServeArgs>),
     /// Run the engine in-process (no HTTP) with a per-phase step breakdown.
     Engine(Box<crate::bench_engine::EngineArgs>),
+    /// One policy-gradient update on a fixed synthetic group (QLoRA).
+    Train(Box<crate::bench_train::TrainArgs>),
     /// Render saved `serve` reports as one markdown table.
     Table {
         /// Report JSON files.
@@ -65,6 +67,7 @@ pub fn run(cmd: BenchCmd) -> Result<()> {
     match cmd {
         BenchCmd::Serve(a) => serve(*a),
         BenchCmd::Engine(a) => crate::bench_engine::run(*a),
+        BenchCmd::Train(a) => crate::bench_train::run(*a),
         BenchCmd::Table { reports } => {
             let reports = reports
                 .iter()

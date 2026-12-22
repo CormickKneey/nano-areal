@@ -274,6 +274,20 @@ impl<B: Backend> Tensor<B> {
         }
         B::quantized_matmul(&self.inner, &w.inner, &scales.inner, &biases.inner, spec).map(Self::from_inner)
     }
+    /// `self (.., N) @ dequantize(w (N, Kp))`; see [`Backend::quantized_matmul_rev`].
+    pub fn quantized_matmul_rev(&self, w: &Self, scales: &Self, biases: &Self, spec: QuantSpec) -> Result<Self> {
+        let k = check_quant(w, scales, biases, spec)?;
+        if w.rank() != 2 || self.shape().last() != Some(&w.shape()[0]) || self.dtype() != scales.dtype() {
+            return Err(Error::shape(format!(
+                "quantized_matmul_rev g {:?}/{} w {:?} (K={k}) scales {}",
+                self.shape(),
+                self.dtype(),
+                w.shape(),
+                scales.dtype()
+            )));
+        }
+        B::quantized_matmul_rev(&self.inner, &w.inner, &scales.inner, &biases.inner, spec).map(Self::from_inner)
+    }
     /// Quantized embedding lookup: `self (V, Kp)`, `ids (..)` -> `(.., K)`.
     pub fn quantized_gather(&self, scales: &Self, biases: &Self, ids: &Self, spec: QuantSpec) -> Result<Self> {
         check_quant(self, scales, biases, spec)?;

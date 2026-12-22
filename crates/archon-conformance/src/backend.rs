@@ -91,6 +91,8 @@ pub enum Op {
     Dequantize(QuantSpec),
     /// Inputs `x, w, scales, biases`.
     QuantizedMatmul(QuantSpec),
+    /// Inputs `g, w, scales, biases`.
+    QuantizedMatmulRev(QuantSpec),
     /// Inputs `w, scales, biases, ids`.
     QuantizedGather(QuantSpec),
     /// Inputs `dst, idx (i32), src`.
@@ -121,6 +123,7 @@ impl Op {
                 | Op::Sdpa { .. }
                 | Op::Dequantize(_)
                 | Op::QuantizedMatmul(_)
+                | Op::QuantizedMatmulRev(_)
                 | Op::QuantizedGather(_)
                 | Op::ScatterRows
                 | Op::PagedAttention { .. }
@@ -189,7 +192,22 @@ impl Input {
         self
     }
 
-    fn upload<X: Backend>(&self) -> Result<X::Tensor> {
+    /// The logical tensor as a contiguous input (a strided view undone).
+    pub fn contiguous(&self) -> Result<Self> {
+        if self.view.is_none() {
+            return Ok(self.clone());
+        }
+        let t = self.upload::<Reference>()?;
+        let values = if self.dtype.is_float() {
+            Reference::to_host_f32(&Reference::cast(&t, DType::F32)?)?.into_iter().map(f64::from).collect()
+        } else {
+            Reference::to_host_i32(&t)?.into_iter().map(f64::from).collect()
+        };
+        Ok(Self::new(&Reference::shape(&t), values, self.dtype))
+    }
+
+    /// The input on backend `X` (in its dtype, as a strided view if set).
+    pub fn upload<X: Backend>(&self) -> Result<X::Tensor> {
         let t = match self.dtype {
             DType::I32 => {
                 X::from_host(HostData::I32(&self.values.iter().map(|&v| v as i32).collect::<Vec<_>>()), &self.shape)?
@@ -251,6 +269,7 @@ pub fn apply<X: Backend>(op: &Op, ins: &[X::Tensor]) -> Result<X::Tensor> {
         Op::Sdpa { scale, mask } => X::sdpa(&ins[0], &ins[1], &ins[2], *scale, mask.as_mask()),
         Op::Dequantize(spec) => X::dequantize(&ins[0], &ins[1], &ins[2], *spec),
         Op::QuantizedMatmul(spec) => X::quantized_matmul(&ins[0], &ins[1], &ins[2], &ins[3], *spec),
+        Op::QuantizedMatmulRev(spec) => X::quantized_matmul_rev(&ins[0], &ins[1], &ins[2], &ins[3], *spec),
         Op::QuantizedGather(spec) => X::quantized_gather(&ins[0], &ins[1], &ins[2], &ins[3], *spec),
         Op::ScatterRows => X::scatter_rows(&ins[0], &ins[1], &ins[2]),
         Op::PagedAttention { scale, block_size, num_blocks, seqs } => {
@@ -670,6 +689,20 @@ pub fn cases(seed: u64) -> Vec<Case> {
                 let mut ins = vec![Input::random(r, &[&xs[..], &[k]].concat(), dt, -1.0, 1.0)];
                 ins.extend(packed(r, &[n], k));
                 out.push(case(format!("quantized_matmul {tag} {xs:?}x{k} -> {n}"), Op::QuantizedMatmul(spec), ins, t));
+            }
+
+            // The last shape crosses backends' many-row strategies (MLX dequantizes).
+            for gs in [vec![r.range(1, 5)], vec![2, r.range(1, 4)], vec![2, 300]] {
+                let n = [r.range(1, 9), 8 * r.range(1, 3)][r.range(0, 2)];
+                let k = group * r.range(1, 3);
+                let mut ins = vec![Input::random(r, &[&gs[..], &[n]].concat(), dt, -1.0, 1.0)];
+                ins.extend(packed(r, &[n], k));
+                out.push(case(
+                    format!("quantized_matmul_rev {tag} {gs:?}x{n} -> {k}"),
+                    Op::QuantizedMatmulRev(spec),
+                    ins,
+                    t,
+                ));
             }
 
             let (v, k) = (r.range(2, 12), group * r.range(1, 3));

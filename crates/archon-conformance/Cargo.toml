@@ -14,10 +14,12 @@ archon-reference.workspace = true
 archon-models.workspace = true
 archon-nn.workspace = true
 archon-tokenizer.workspace = true
+archon-train.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
 archon-engine = { workspace = true, features = ["flaws"] }
+archon-train = { workspace = true, features = ["flaws"] }
 serde_json.workspace = true

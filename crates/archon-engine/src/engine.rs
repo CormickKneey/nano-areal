@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use archon_core::{
-    Backend, Error, KvStore, LogitsRows, MediaEmbedding, MediaInput, Model, Result, SeqChunk, SeqId, SequenceLayout,
-    forward_step,
+    Adapter, Backend, Error, KvStore, LogitsRows, MediaEmbedding, MediaInput, Model, Result, SeqChunk, SeqId,
+    SequenceLayout, forward_step,
 };
 use archon_nn::{BlockHash, PagedConfig, PagedStore, PrefixHit};
 
@@ -57,6 +57,10 @@ pub struct EngineStats {
     pub encode_cache_bytes: usize,
     /// Cumulative wall time per step phase.
     pub time: StepTimes,
+    /// Version of the adapter being served (0 = base model).
+    pub policy_version: u64,
+    /// Adapter swaps ([`Engine::set_adapter`]).
+    pub adapter_swaps: u64,
 }
 
 /// Cumulative engine-thread wall time (microseconds) per step phase.
@@ -101,6 +105,8 @@ pub struct Engine<B: Backend> {
     running: Vec<Seq<B>>,
     arrivals: u64,
     stats: EngineStats,
+    adapter: Option<Arc<dyn Adapter<B>>>,
+    policy_version: u64,
 }
 
 struct Seq<B: Backend> {
@@ -294,6 +300,8 @@ impl<B: Backend> Engine<B> {
             running: Vec::new(),
             arrivals: 0,
             stats: EngineStats::default(),
+            adapter: None,
+            policy_version: 0,
         })
     }
 
@@ -325,6 +333,7 @@ impl<B: Backend> Engine<B> {
             kv_blocks_used: total - self.store.num_available(),
             kv_blocks_cached: self.store.allocator().num_cached(),
             encode_cache_bytes: self.encoder.bytes(),
+            policy_version: self.policy_version,
             ..self.stats.clone()
         }
     }
@@ -421,6 +430,45 @@ impl<B: Backend> Engine<B> {
     pub fn abort_all(&mut self) -> Vec<Output> {
         let ids: Vec<RequestId> = self.running.iter().chain(&self.waiting).map(|s| s.id).collect();
         ids.into_iter().filter_map(|id| self.abort(id)).collect()
+    }
+
+    /// Version of the policy being served (0 = base model).
+    pub fn policy_version(&self) -> u64 {
+        self.policy_version
+    }
+
+    /// Serve `adapter` (`None`: the base model) as policy `version` from the
+    /// next step on. The base weights are untouched. KV computed under the
+    /// previous policy is dropped: the prefix cache is reset and running
+    /// requests are recomputed (their tokens so far are kept), so every
+    /// later token is sampled from — and its logprob is exactly that of —
+    /// the new policy alone. Media encodings are kept (encoders take no
+    /// adapter). Fails (changing nothing) when `adapter` was built for
+    /// another site list.
+    pub fn set_adapter(&mut self, adapter: Option<Arc<dyn Adapter<B>>>, version: u64) -> Result<()> {
+        let sites = self.model.adapter_sites().len();
+        if let Some(a) = &adapter
+            && (a.num_sites() != sites || sites == 0)
+        {
+            return Err(Error::invalid(format!(
+                "adapter built for {} sites, {} has {sites}",
+                a.num_sites(),
+                self.model.spec().model_type
+            )));
+        }
+        for s in std::mem::take(&mut self.running).into_iter().rev() {
+            let mut s = s;
+            if let Some(kv) = s.kv {
+                self.store.remove_seq(kv)?;
+            }
+            s.reset();
+            self.waiting.push_front(s);
+        }
+        self.store.reset_prefix_cache();
+        self.adapter = adapter;
+        self.policy_version = version;
+        self.stats.adapter_swaps += 1;
+        Ok(())
     }
 
     /// Forget cached KV blocks and encoder outputs (e.g. after a weight
@@ -674,7 +722,7 @@ impl<B: Backend> Engine<B> {
             .collect();
         let seqs: Vec<SeqId> =
             sched.plan.iter().map(|&(i, _)| running[i].kv.expect("planned requests hold kv")).collect();
-        let logits = forward_step(&*self.model, &mut self.store, &seqs, &chunks)?;
+        let logits = forward_step(&*self.model, &mut self.store, &seqs, &chunks, self.adapter.as_deref())?;
         let t_eval = Instant::now();
         self.stats.time.build_us += (t_eval - t_build).as_micros() as u64;
 
@@ -721,7 +769,7 @@ impl<B: Backend> Engine<B> {
                 row.as_deref().map(|row| (row, &s.sampling, s.generated(), (s.seed, draw as u64)))
             })
             .collect();
-        let eos = &self.eos;
+        let (eos, version) = (&self.eos, self.policy_version);
         let pick = |&(row, p, generated, rng): &(&[f32], &SamplingParams, usize, (u64, u64))| {
             sample(row, p, eos, generated, rng)
         };
@@ -754,7 +802,12 @@ impl<B: Backend> Engine<B> {
                     self.stats.generated_tokens += 1;
                     out.push(Output {
                         id: s.id,
-                        event: Event::Token(TokenOutput { id: x.token, logprob: x.logprob, top: x.top }),
+                        event: Event::Token(TokenOutput {
+                            id: x.token,
+                            logprob: x.logprob,
+                            top: x.top,
+                            policy_version: version,
+                        }),
                     });
                     match finish_reason(s, &self.eos, self.max_model_len) {
                         Some(reason) => Event::Finished { reason, usage: s.usage() },

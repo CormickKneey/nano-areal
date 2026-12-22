@@ -136,6 +136,7 @@ dependencies = [
  "archon-reference",
  "archon-server",
  "archon-tokenizer",
+ "archon-train",
  "clap",
  "serde_json",
  "tokio",
@@ -152,6 +153,7 @@ dependencies = [
  "archon-nn",
  "archon-reference",
  "archon-tokenizer",
+ "archon-train",
  "serde",
  "serde_json",
  "sha2",
@@ -199,6 +201,7 @@ dependencies = [
  "archon-core",
  "archon-mlx-sys",
  "archon-reference",
+ "archon-train",
 ]
 
 [[package]]
@@ -269,6 +272,19 @@ dependencies = [
  "minijinja-contrib",
  "serde_json",
  "tokenizers",
+]
+
+[[package]]
+name = "archon-train"
+version = "0.3.0-dev"
+dependencies = [
+ "archon-core",
+ "archon-engine",
+ "archon-reference",
+ "rayon",
+ "safetensors",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

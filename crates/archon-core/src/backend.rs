@@ -133,7 +133,7 @@ impl AttnMask<'_> {
 /// The operator contract. All methods are associated functions: a backend is a
 /// zero-sized marker type whose device/stream state (if any) is global.
 pub trait Backend: Copy + Clone + Default + Debug + Send + Sync + 'static {
-    type Tensor: Clone + Debug + Send + Sync;
+    type Tensor: Clone + Debug + Send + Sync + 'static;
     const NAME: &'static str;
 
     // ---- host boundary ---------------------------------------------------
@@ -392,6 +392,19 @@ pub trait Backend: Copy + Clone + Default + Debug + Send + Sync + 'static {
         spec: QuantSpec,
     ) -> Result<Self::Tensor> {
         Self::linear(x, &Self::dequantize(w, scales, biases, spec)?, None)
+    }
+
+    /// `g (.., N) @ dequantize(w (N, Kp)) -> (.., K)`: the input gradient of
+    /// [`Self::quantized_matmul`] (the weight used untransposed). requires: g
+    /// dtype == scales dtype. Same accuracy contract as `quantized_matmul`.
+    fn quantized_matmul_rev(
+        g: &Self::Tensor,
+        w: &Self::Tensor,
+        scales: &Self::Tensor,
+        biases: &Self::Tensor,
+        spec: QuantSpec,
+    ) -> Result<Self::Tensor> {
+        Self::matmul(g, &Self::dequantize(w, scales, biases, spec)?)
     }
 
     /// Row gather from a quantized table `(V, Kp)`: integer `ids (..)` ->

@@ -66,3 +66,37 @@ fn mlx_engine_suite() {
     println!("{}", report.details());
     report.assert_ok();
 }
+
+/// `Grad<Mlx>`: the training backend's forward is MLX's.
+#[test]
+fn grad_mlx_backend_suite() {
+    let report = backend::check_all::<archon_train::Grad<Mlx>>();
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
+/// MLX backward rules against finite differences on the reference.
+#[test]
+fn grad_mlx_backward_rules() {
+    let report = archon_conformance::grad::check_ops::<Mlx>();
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
+#[test]
+fn grad_mlx_lora_gradients() {
+    let report = archon_conformance::grad::check_model::<Mlx>(fixture_dir("tiny-qwen3-vl")).expect("grad run");
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
+/// Trainer logprobs match the engine's within tolerance (MLX picks kernels by
+/// shape, so not bit for bit).
+#[test]
+fn mlx_train_suite() {
+    let settings = archon_conformance::train::Settings::new(false);
+    let report =
+        archon_conformance::train::check_fixture::<Mlx>(fixture_dir("tiny-qwen3-vl"), &settings).expect("train run");
+    println!("{}", report.details());
+    report.assert_ok();
+}

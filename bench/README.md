@@ -165,3 +165,51 @@ HF_HUB_OFFLINE=1 ./target/release/archon serve --model mlx-community/Qwen3-VL-4B
 HF_HUB_OFFLINE=1 ./target/release/archon bench engine --model mlx-community/Qwen3-VL-4B-Instruct-4bit \
   --concurrency 1,4,8 --max-tokens 256 --temperature 0
 ```
+
+## M2 验收：一次训练 update（2026-12-25）
+
+`archon bench train`：在 `Grad<Mlx>` 上对同一份 4bit 基座做 QLoRA（rank 16，q/k/v/o/gate/up/down，
+33.0M 参数，f32 因子 + AdamW），GRPO 损失 + KL 0.01（参考 = 不挂 adapter 的同一基座前向），
+`micro_batch_tokens` 4096，逐层 checkpoint（反向逐层在新 tape 下重算）。合成 S4 形状组：18 条序列、
+1177–1898 token（共 27,667，其中 13,828 计分）、两两一组的奖励对；`--image 1280x720` 时每条序列
+另带一张不同的 1280x720 图（880 个视觉 token，冻结 ViT 编码；真实 GRPO 组内共享 prompt 图，编码会被缓存）。
+原始结果：`bench/results/m2/train-s4-{text,image}.json`。
+
+| 组 | update (s) | encode | forward | head + KL 参考 | backward | AdamW | 峰值 (GiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| S4 文本（step 1 / 2） | **77.6** / 80.6 | 0 | 11.9 | 13.4 | 52.3 | 0.1 | **7.2** |
+| S4 + 1280x720 图（step 1 / 2） | **94.6** / 97.1 | 6.5 | 13.0 | 16.6 | 58.4 | 0.1 | 7.1 |
+
+对照 v0.2 S4（`git show v0.2:docs/s4-training.md`，同一组形状，PyTorch MPS bf16 + 单独的 4bit 推理进程）：
+policy + 冻结参考 preflight **548.8 s** + backward/optimizer **523.3 s**，driver 峰值 **26.2 GB**。
+
+| 口径 | v0.2 | archon M2 | 倍数 |
+|---|---:|---:|---:|
+| 一次完整 update（preflight + 前向/反向/优化器） | 1072 s | 77.6 s | **13.8×** |
+| 只比 backward/optimizer 阶段（archon：forward + backward + AdamW） | 523 s | 64.2 s | 8.1× |
+| policy + 参考 logprob（archon：head + KL 参考前向） | 549 s | 13.4 s | 41× |
+| 峰值内存 | 26.2 GB | 7.2 GiB | 3.6× 更少（目标 ≤ 12 GB ✅） |
+
+plan 的 M2 线（“一次 update ≥ 10×”）按完整 update 达成；只比 v0.2 的 optimizer 阶段是 8.1×，
+差距在注意力反向（见下），转入 M6。
+
+**反向剖析**（`--profile`，6 条序列 9,223 token，backward 17.6 s；按规则的源码行计时，惰性的
+重算前向记在第一个触发它的规则上）：注意力 5.1 s、量化 matmul 的转置（dx = g·Wᵀ）4.1 s、
+LoRA linear 4.3 s（其中约 3.6 s 是逐层重算前向）、GLU 1.5 s、两种 norm 1.8 s、其余 < 1 s。
+单次注意力反向（32/8 头、1537 token、因果）22.3 ms，而 MLX 融合前向只要 1.77 ms：分块重算的
+5 个 f32 matmul 占 12.8 ms（M5 上 f32 GEMM 5.9 TFLOP/s，见 CONTRACTS §3；bf16 只要 5.5 ms），
+其余约 9.5 ms 是分数块上逐元素的访存。M6 的融合 FlashAttention-2 反向内核（`Backend` 新算子，
+默认实现即现在的分块组合）预计把这部分降到约 5 ms/次，S4 再省 ~12 s。
+
+M2 期间的优化：注意力反向按 256 行分块、因果块只乘可见的 key（右下对齐）、FA2 的
+`rowsum(dO∘O)` 代替 `rowsum(P∘dP)`、scale 放在 q 上（98 s → 78 s）；`quantized_matmul_rev`
+在 ≥ 512 行时改为“反量化 + bf16 matmul”（4096×9728×2560：11.6 → 9.2 ms）；媒体编码在 encode
+阶段求值（之前惰性地算进了第一次前向）。
+
+```sh
+HF_HUB_OFFLINE=1 ./target/release/archon bench train --model mlx-community/Qwen3-VL-4B-Instruct-4bit \
+  --steps 2 --out bench/results/m2/train-s4-text.json
+HF_HUB_OFFLINE=1 ./target/release/archon bench train --model mlx-community/Qwen3-VL-4B-Instruct-4bit \
+  --steps 2 --image 1280x720 --out bench/results/m2/train-s4-image.json
+# 分规则剖析：--sequences 6 --steps 1 --profile
+```

@@ -257,7 +257,7 @@ pub fn check_model<B: Backend>(dir: &Path, model: &dyn Model<B>, tol: FixtureTol
         let step = |store: &mut DenseStore<B>, a: usize, b: usize, logits: LogitsRows| -> Result<Option<Vec<f32>>> {
             let layout = l.layout.slice(a, b)?;
             let c = SeqChunk { tokens: &l.tokens[a..b], layout: &layout, media: &media, logits };
-            let out = forward_step(model, store, &[SeqId(0)], &[c])?;
+            let out = forward_step(model, store, &[SeqId(0)], &[c], None)?;
             out.into_iter().next().flatten().map(|t| t.to_vec_f32()).transpose()
         };
         let fresh = || {
@@ -465,7 +465,7 @@ fn check_packed<B: Backend>(
             })
             .collect();
         let ids: Vec<SeqId> = active.iter().map(|&(i, _, _)| seqs[i]).collect();
-        let out = forward_step(model, store, &ids, &chunks)?;
+        let out = forward_step(model, store, &ids, &chunks, None)?;
         for (&(i, _, b), o) in active.iter().zip(out) {
             let o: Option<Tensor<B>> = o;
             got[i].extend(o.map(|t| t.to_vec_f32()).transpose()?.unwrap_or_default());

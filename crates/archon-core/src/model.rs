@@ -8,9 +8,14 @@
 //! 3. [`Model::forward`]: packed multi-sequence decoder step whose attention
 //!    goes through an [`AttentionStore`] (dense, paged or training KV)
 //!    (prefill chunks and decode tokens mix freely in one call).
+//!
+//! Training opts in with [`Model::adapter_sites`] + [`Model::forward_with`]
+//! (forward under an [`Adapter`]) and [`Model::layered`] (the same forward
+//! split at layer boundaries, see [`crate::adapter`]).
 
 use serde::{Deserialize, Serialize};
 
+use crate::adapter::{Adapter, Layered};
 use crate::attention::{AttentionStore, KvStore, SeqId};
 use crate::backend::Backend;
 use crate::host::HostTensor;
@@ -210,23 +215,49 @@ pub trait Model<B: Backend>: Send + Sync {
     /// Returns `(rows, vocab)` f32 logits per chunk as requested by
     /// `SeqChunk::logits`.
     fn forward(&self, chunks: &[SeqChunk<'_, B>], attn: &mut dyn AttentionStore<B>) -> Result<Vec<Option<Tensor<B>>>>;
+
+    /// Linear layers an [`Adapter`] may update (empty: not adaptable).
+    fn adapter_sites(&self) -> Vec<crate::adapter::AdapterSite> {
+        Vec::new()
+    }
+
+    /// [`Model::forward`] with every adapted linear computing
+    /// `base(x) + adapter.delta(site, x)`. `None` is exactly `forward`.
+    /// requires: `adapter` built for [`Model::adapter_sites`].
+    fn forward_with(
+        &self,
+        chunks: &[SeqChunk<'_, B>],
+        attn: &mut dyn AttentionStore<B>,
+        adapter: Option<&dyn Adapter<B>>,
+    ) -> Result<Vec<Option<Tensor<B>>>> {
+        match adapter {
+            None => self.forward(chunks, attn),
+            Some(_) => Err(Error::unsupported(format!("{} does not support adapters", self.spec().model_type))),
+        }
+    }
+
+    /// The decoder split at layer boundaries, for checkpointed training.
+    fn layered(&self) -> Option<&dyn Layered<B>> {
+        None
+    }
 }
 
-/// One serving step: `chunks[i]` extends `seqs[i]` in `store`. Opens the
-/// step, runs the forward and commits it, or aborts it on any error so the
-/// store is unchanged.
+/// One serving step: `chunks[i]` extends `seqs[i]` in `store`, under
+/// `adapter` if any. Opens the step, runs the forward and commits it, or
+/// aborts it on any error so the store is unchanged.
 pub fn forward_step<B: Backend>(
     model: &dyn Model<B>,
     store: &mut dyn KvStore<B>,
     seqs: &[SeqId],
     chunks: &[SeqChunk<'_, B>],
+    adapter: Option<&dyn Adapter<B>>,
 ) -> Result<Vec<Option<Tensor<B>>>> {
     if seqs.len() != chunks.len() {
         return Err(Error::invalid(format!("{} sequences but {} chunks", seqs.len(), chunks.len())));
     }
     let batch: Vec<(SeqId, usize)> = seqs.iter().zip(chunks).map(|(&s, c)| (s, c.tokens.len())).collect();
     store.begin(&batch)?;
-    match model.forward(chunks, store).and_then(|out| store.commit().map(|()| out)) {
+    match model.forward_with(chunks, store, adapter).and_then(|out| store.commit().map(|()| out)) {
         Ok(out) => Ok(out),
         Err(e) => {
             store.abort();

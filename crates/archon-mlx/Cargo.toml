@@ -13,3 +13,4 @@ archon-mlx-sys.workspace = true
 [dev-dependencies]
 archon-conformance.workspace = true
 archon-reference.workspace = true
+archon-train.workspace = true

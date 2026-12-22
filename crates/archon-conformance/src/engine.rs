@@ -130,7 +130,7 @@ fn oracle<B: Backend>(model: &dyn Model<B>, prompt: &[u32], media: &[MediaItem],
     for _ in 0..max_new {
         let l = layout.slice(start, tokens.len())?;
         let chunk = SeqChunk { tokens: &tokens[start..], layout: &l, media: &refs, logits: LogitsRows::Last };
-        let row = forward_step(model, &mut store, &[seq], &[chunk])?.pop().flatten();
+        let row = forward_step(model, &mut store, &[seq], &[chunk], None)?.pop().flatten();
         let row = row.ok_or_else(|| Error::invalid("oracle step returned no logits"))?.to_vec_f32()?;
         let t = argmax(&row);
         start = tokens.len();

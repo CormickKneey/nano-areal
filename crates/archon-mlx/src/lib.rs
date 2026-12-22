@@ -125,6 +125,27 @@ fn dequantize_2d(w: &Array, scales: &Array, biases: &Array, spec: QuantSpec) -> 
     })
 }
 
+/// Rows of `g` from which [`Mlx::quantized_matmul_rev`] dequantizes instead.
+const QMM_REV_DENSE_ROWS: usize = 512;
+
+fn qmm(x: &Array, w: &Array, scales: &Array, biases: &Array, spec: QuantSpec, transpose: bool) -> Result<Array> {
+    // SAFETY: live arrays.
+    Array::op("quantized_matmul", |res, s| unsafe {
+        sys::mlx_quantized_matmul(
+            res,
+            x.raw(),
+            w.raw(),
+            scales.raw(),
+            biases.raw(),
+            transpose,
+            some_int(spec.group_size),
+            some_int(spec.bits as usize),
+            quant_mode(spec).as_ptr(),
+            s,
+        )
+    })
+}
+
 fn sdpa_raw(q: &Array, k: &Array, v: &Array, scale: f32, causal: bool, mask: Option<&Array>) -> Result<Array> {
     let mode = match (causal, mask) {
         (true, _) => c"causal",
@@ -597,21 +618,28 @@ impl Backend for Mlx {
                 scales.dtype()
             )));
         }
-        // SAFETY: live arrays.
-        Array::op("quantized_matmul", |res, s| unsafe {
-            sys::mlx_quantized_matmul(
-                res,
-                x.raw(),
-                w.raw(),
-                scales.raw(),
-                biases.raw(),
-                true,
-                some_int(spec.group_size),
-                some_int(spec.bits as usize),
-                quant_mode(spec).as_ptr(),
-                s,
-            )
-        })
+        qmm(x, w, scales, biases, spec, true)
+    }
+
+    /// `g @ dequantize(w)`. Few rows (decode-like) use MLX's
+    /// `quantized_matmul(transpose = false)`; from [`QMM_REV_DENSE_ROWS`] the
+    /// dense bf16 matmul on a transient dequantized weight is faster (M5:
+    /// 9.2 vs 11.6 ms at 4096 x 9728 x 2560).
+    fn quantized_matmul_rev(g: &Array, w: &Array, scales: &Array, biases: &Array, spec: QuantSpec) -> Result<Array> {
+        let (ws, ss) = (w.shape(), scales.shape());
+        let k = spec.check((&ws, w.dtype()), (&ss, scales.dtype()), (&biases.shape(), biases.dtype()))?;
+        if ws.len() != 2 || g.shape().last() != Some(&ws[0]) || g.dtype() != scales.dtype() {
+            return Err(err(format!(
+                "quantized_matmul_rev g {:?}/{} w {ws:?} (K={k}) scales {}",
+                g.shape(),
+                g.dtype(),
+                scales.dtype()
+            )));
+        }
+        if numel(&g.shape()) / ws[0] >= QMM_REV_DENSE_ROWS {
+            return Self::matmul(g, &dequantize_2d(w, scales, biases, spec)?);
+        }
+        qmm(g, w, scales, biases, spec, false)
     }
 
     fn quantized_gather(w: &Array, scales: &Array, biases: &Array, ids: &Array, spec: QuantSpec) -> Result<Array> {

@@ -9,14 +9,16 @@ mod vision;
 use std::path::Path;
 
 use archon_core::{
-    AttentionStore, Backend, Error, MediaEmbedding, MediaInput, MediaMeta, Modality, Model, ModelSpec, PrefixNaming,
-    Result, SeqChunk, SequenceLayout, SpecialTokens, Tensor, WeightSource,
+    Adapter, AdapterSite, AttentionStore, Backend, Embedded, Error, Layered, MediaEmbedding, MediaInput, MediaMeta,
+    Modality, Model, ModelSpec, PrefixNaming, Result, SeqChunk, SequenceLayout, SpecialTokens, Tensor, WeightSource,
+    check_adapter,
 };
 use archon_nn::Weights;
 
 use crate::{Family, LoadOptions, Processor, ProcessorOptions};
 pub use config::Config;
 use text::TextTower;
+pub use text::{SITE_MODULES, SITES_PER_LAYER};
 use vision::VisionTower;
 
 /// Registry entry: [`Qwen3Vl`] + [`processor::load`].
@@ -127,6 +129,49 @@ impl<B: Backend> Model<B> for Qwen3Vl<B> {
     }
 
     fn forward(&self, chunks: &[SeqChunk<'_, B>], attn: &mut dyn AttentionStore<B>) -> Result<Vec<Option<Tensor<B>>>> {
-        self.text.forward(chunks, attn, self.cfg.vision.deepstack_visual_indexes.len())
+        self.forward_with(chunks, attn, None)
+    }
+
+    fn adapter_sites(&self) -> Vec<AdapterSite> {
+        self.text.sites().to_vec()
+    }
+
+    fn forward_with(
+        &self,
+        chunks: &[SeqChunk<'_, B>],
+        attn: &mut dyn AttentionStore<B>,
+        adapter: Option<&dyn Adapter<B>>,
+    ) -> Result<Vec<Option<Tensor<B>>>> {
+        self.text.forward(chunks, attn, self.cfg.vision.deepstack_visual_indexes.len(), adapter)
+    }
+
+    fn layered(&self) -> Option<&dyn Layered<B>> {
+        Some(self)
+    }
+}
+
+impl<B: Backend> Layered<B> for Qwen3Vl<B> {
+    fn num_layers(&self) -> usize {
+        self.text.num_layers()
+    }
+
+    fn embed(&self, chunks: &[SeqChunk<'_, B>]) -> Result<Embedded<B>> {
+        self.text.embed(chunks, self.cfg.vision.deepstack_visual_indexes.len())
+    }
+
+    fn layer(
+        &self,
+        i: usize,
+        carry: &[Tensor<B>],
+        consts: &[Tensor<B>],
+        attn: &mut dyn AttentionStore<B>,
+        adapter: Option<&dyn Adapter<B>>,
+    ) -> Result<Vec<Tensor<B>>> {
+        check_adapter(adapter, self.text.sites().len())?;
+        self.text.layer(i, carry, consts, attn, adapter)
+    }
+
+    fn head(&self, carry: &[Tensor<B>], rows: &[usize]) -> Result<Tensor<B>> {
+        self.text.head(carry, rows)
     }
 }

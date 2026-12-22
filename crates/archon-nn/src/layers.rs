@@ -1,4 +1,4 @@
-use archon_core::{Backend, DType, Error, QuantSpec, Result, Tensor, UnaryOp};
+use archon_core::{Adapter, Backend, DType, Error, QuantSpec, Result, Tensor, UnaryOp};
 
 use crate::Weights;
 
@@ -109,6 +109,13 @@ impl<B: Backend> Linear<B> {
         self.w.rows()
     }
 
+    pub fn in_dim(&self) -> usize {
+        match &self.w {
+            LinearWeight::Dense(w) => w.shape()[1],
+            LinearWeight::Quantized(q) => q.scales.shape()[1] * q.spec.group_size,
+        }
+    }
+
     pub fn forward(&self, x: &Tensor<B>) -> Result<Tensor<B>> {
         match &self.w {
             LinearWeight::Dense(w) => x.linear(w, self.b.as_ref()),
@@ -116,6 +123,16 @@ impl<B: Backend> Linear<B> {
                 None => q.matmul_t(x),
                 Some(b) => q.matmul_t(x)?.add(b),
             },
+        }
+    }
+
+    /// `forward(x) + adapter.delta(site, x)` (just `forward` without an
+    /// adapter or when the site is not adapted).
+    pub fn forward_with(&self, x: &Tensor<B>, adapter: Option<&dyn Adapter<B>>, site: usize) -> Result<Tensor<B>> {
+        let y = self.forward(x)?;
+        match adapter.map(|a| a.delta(site, x)).transpose()?.flatten() {
+            Some(d) => y.add(&d),
+            None => Ok(y),
         }
     }
 }
@@ -137,6 +154,30 @@ impl<B: Backend> FusedLinear<B> {
         let stacked = Linear::stack(&parts)?;
         let parts = if stacked.is_some() { Vec::new() } else { parts };
         Ok(Self { stacked, parts, sizes })
+    }
+
+    /// Output sizes of the parts.
+    pub fn sizes(&self) -> &[usize] {
+        &self.sizes
+    }
+
+    /// [`forward`](Self::forward) with part `j` adapted at site
+    /// `first_site + j`.
+    pub fn forward_with(
+        &self,
+        x: &Tensor<B>,
+        adapter: Option<&dyn Adapter<B>>,
+        first_site: usize,
+    ) -> Result<Vec<Tensor<B>>> {
+        let ys = self.forward(x)?;
+        let Some(a) = adapter else { return Ok(ys) };
+        ys.into_iter()
+            .enumerate()
+            .map(|(j, y)| match a.delta(first_site + j, x)? {
+                Some(d) => y.add(&d),
+                None => Ok(y),
+            })
+            .collect()
     }
 
     pub fn forward(&self, x: &Tensor<B>) -> Result<Vec<Tensor<B>>> {

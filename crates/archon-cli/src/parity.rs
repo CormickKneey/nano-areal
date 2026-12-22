@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use archon_conformance::{Report, backend, engine, fixture_dir, kv, model, processor};
+use archon_conformance::{Report, backend, engine, fixture_dir, grad, kv, model, processor, train};
 use archon_core::Backend;
 use clap::{Args, ValueEnum};
 
@@ -26,6 +26,13 @@ pub enum Suite {
     /// Request processors (media, chat template, expansion, ids) vs HF
     /// processor fixtures. Backend-independent.
     Processor,
+    /// The autodiff backend: forward vs the reference, every backward rule
+    /// vs finite differences, LoRA gradients through each model fixture.
+    Grad,
+    /// The trainer on each model fixture: on-policy logprobs vs the engine
+    /// (bit-exact on batch-invariant backends), partial rollout across an
+    /// adapter swap, a GRPO step that learns, PEFT save/load.
+    Train,
     All,
 }
 
@@ -104,6 +111,34 @@ impl WithBackend for Run<'_> {
                 if self.args.composed {
                     report.subject = format!("{} ({:?} primitives)", report.subject, self.args.backend);
                 }
+                reports.push(show(report, t, self.args.verbose));
+            }
+        }
+        if matches!(self.args.suite, Suite::Grad | Suite::All) {
+            let t = Instant::now();
+            reports.push(show(
+                backend::check_all_seeded::<archon_train::Grad<B>>(self.args.seed),
+                t,
+                self.args.verbose,
+            ));
+            let t = Instant::now();
+            reports.push(show(grad::check_ops_seeded::<B>(self.args.seed), t, self.args.verbose));
+            for dir in self.fixtures {
+                let t = Instant::now();
+                let report =
+                    grad::check_model::<B>(dir).with_context(|| format!("grad on fixture {}", dir.display()))?;
+                reports.push(show(report, t, self.args.verbose));
+            }
+        }
+        if matches!(self.args.suite, Suite::Train | Suite::All) {
+            let settings = train::Settings {
+                max_new: self.args.max_new,
+                ..train::Settings::new(self.args.backend.batch_invariant())
+            };
+            for dir in self.fixtures {
+                let t = Instant::now();
+                let report = train::check_fixture::<B>(dir, &settings)
+                    .with_context(|| format!("train on fixture {}", dir.display()))?;
                 reports.push(show(report, t, self.args.verbose));
             }
         }

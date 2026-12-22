@@ -14,6 +14,12 @@
 //! * [`processor::check_fixture`] — a family's request processor (media
 //!   preprocessing, chat template, placeholder expansion, token ids) against
 //!   the HF processor, exactly.
+//! * [`grad::check_ops`] / [`grad::check_model`] — the training backend
+//!   `Grad<B>`: every operator's backward rule, and a model's LoRA gradients,
+//!   against finite differences of the reference forward.
+//! * [`train::check_fixture`] — the trainer against the engine: on-policy
+//!   logprobs equal the engine's sampling logprobs (bit for bit on an exact
+//!   backend), partial rollouts across an adapter swap, learning, saving.
 //! * [`Composed`] — runs a backend with only its primitives, so the default
 //!   fused-op compositions are checked too.
 //!
@@ -22,11 +28,13 @@
 
 pub mod backend;
 pub mod engine;
+pub mod grad;
 pub mod kv;
 pub mod model;
 pub mod processor;
 mod report;
 mod rng;
+pub mod train;
 mod wrap;
 
 pub use archon_core;

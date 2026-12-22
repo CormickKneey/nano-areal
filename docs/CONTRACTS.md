@@ -403,6 +403,52 @@ seeded choices reproducible and choice `i` == the single request with
 == the OpenAI form; 15 fail-closed cases; auth; disconnect frees the engine;
 the sink sees exactly the served tokens and logprobs.
 
+## 2f. Training (`archon_train`)
+
+`Grad<B>` is itself a `Backend` (reverse-mode tape over any `B`), so the
+model code that serves also trains; `Trainer<B>` checkpoints at layer
+boundaries, recomputes each layer under a fresh tape in the backward, and
+fuses the LM head with the loss in `head_rows` chunks.
+
+- **Forward**: `Grad<B>` == `B` on the operator suite (`grad + composed(grad)`,
+  589 checks), so wrapping a backend in `Grad` never changes a value.
+- **Backward rules** (`grad::check_ops`, 182 checks): every differentiable
+  operator against a Richardson-extrapolated central difference of the
+  reference in f64, `|analytic - numeric| <= 2e-3 * scale + noise + 1e-6`
+  (`scale` = the gradient's magnitude, `noise` = f32 output rounding / step).
+  Includes multi-block causal SDPA (300 rows, 310 keys).
+- **Refusal**: ops whose inputs cannot carry a gradient (quantized weights,
+  rotary tables, paged attention, `scatter_rows`, `dequantize`,
+  `quantized_gather`, `glu` with an activation without a rule) error at record
+  time when one of those inputs is tracked, never silently return zero.
+- **LoRA gradients** (`grad::check_model`, per fixture): the trainer's
+  gradient of the full RL loss through a model fixture (text, image,
+  two images, video, image+video) against finite differences along random
+  directions, `<= 1e-2 * scale + 1e-5`; packing invariance — one sequence per
+  micro-batch and 3-row head chunks give the same gradients within
+  `1e-6 + 1e-4 * max|g|` and the same loss within `1e-6` relative.
+- **On-policy exactness** (`train::check_fixture`): for the same adapter and
+  policy version, the trainer's temperature-scaled full-vocabulary logprob of
+  each sampled token equals the engine's behavior logprob — **bit for bit** on
+  batch-invariant backends (reference: max err 0 on all five fixture cases),
+  within `2e-3` otherwise (MLX measured 6e-6). Every sampled token carries
+  the policy version that produced it; a step on its own samples has
+  behavior drift 0 and importance ratio exactly 1 (reference).
+- **Partial rollout**: `Engine::set_adapter(adapter, version)` mid-request
+  requeues running sequences for recompute; tokens before the swap carry the
+  old version and match the old adapter's logprobs, tokens after carry the
+  new one and match the new adapter's (both spans non-empty, swap at the cut).
+- **Learning**: three GRPO steps on a group with rewards `[1, 0, 0, 0]` raise
+  the rewarded completion's logprob and lower the others'; loss and gradient
+  norm stay finite.
+- **Adapters**: `Trainer::save` writes PEFT (`adapter_model.safetensors` +
+  `adapter_config.json`) that `Lora::load_peft` reads back exactly with its
+  version; `set_adapter` refuses an adapter whose site list differs from the
+  model's and keeps the current version.
+- **Jobs**: `EngineHandle::job` runs a closure on the engine thread between
+  steps (the trainer's GPU work interleaves with serving); a job typed for
+  another backend fails instead of running.
+
 ## 3. MLX precision policy
 
 MLX ≥ 0.33 runs float32 matmuls in TF32 on Neural-Accelerator (NAX) GPUs by
@@ -433,14 +479,17 @@ on torchvision cases, resize without antialias, half-up `smart_resize`,
 first-frame video timestamps, compact `tojson`, unexpanded video wrapper) and
 the engine through `EngineConfig::flaw` (feature `flaws`: block hashes that
 skip media content, a sampler stream keyed by batch slot, preemption that
-leaks its blocks) plus a batch-variant backend served in exact mode; each must
-make a suite fail on the check that names it.
+leaks its blocks) plus a batch-variant backend served in exact mode, and the
+autodiff rules through `archon_train::grad::GradFlaw` (feature `flaws`:
+RMSNorm backward without the mean term, rotary backward with the forward
+rotation, SDPA backward without the softmax row term, matmul right-operand
+gradient without the transpose); each must make a suite fail on the check
+that names it.
 
 ## 5. Planned (later milestones)
 
-- **On-policy exactness (M2)**: in exact mode, the training forward's
-  logprobs equal the sampler's behavior logprobs bit for bit for the same
-  policy version (batch-invariant kernels, shared reduction order).
+- **Exact mode on MLX (M6)**: batch-invariant matmul / attention kernels so
+  the §2f on-policy equality holds bit for bit on MLX too (today: reference).
 - **RL contract (M3)**: loss / advantage / truncation / version-filter cases
   ported from v0.2.
 - **Reproducibility**: exact mode, same seed → byte-identical trajectories

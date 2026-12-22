@@ -4,6 +4,7 @@
 mod backends;
 mod bench;
 mod bench_engine;
+mod bench_train;
 mod parity;
 mod probe;
 mod serve;
