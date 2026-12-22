@@ -20,6 +20,7 @@ archon-conformance = { path = "crates/archon-conformance" }
 archon-bench = { path = "crates/archon-bench" }
 archon-tokenizer = { path = "crates/archon-tokenizer" }
 archon-media = { path = "crates/archon-media" }
+archon-engine = { path = "crates/archon-engine" }
 
 anyhow = "1"
 thiserror = "2"

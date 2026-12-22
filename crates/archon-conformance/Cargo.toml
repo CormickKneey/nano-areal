@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 archon-core.workspace = true
+archon-engine.workspace = true
 archon-media.workspace = true
 archon-reference.workspace = true
 archon-models.workspace = true
@@ -18,4 +19,5 @@ serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+archon-engine = { workspace = true, features = ["flaws"] }
 serde_json.workspace = true

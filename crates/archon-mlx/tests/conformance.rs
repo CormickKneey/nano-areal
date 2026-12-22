@@ -3,7 +3,7 @@
 //! (model suite).
 
 use archon_conformance::backend::{self, Case, Input, Mask, Op, tol_for};
-use archon_conformance::{Rng, fixture_dir, kv, model};
+use archon_conformance::{Rng, engine, fixture_dir, kv, model};
 use archon_core::DType;
 use archon_mlx::Mlx;
 
@@ -52,6 +52,17 @@ fn mlx_sdpa_segment_strategies() {
 #[test]
 fn mlx_matches_hf_tiny_qwen3_vl() {
     let report = model::check_fixture::<Mlx>(fixture_dir("tiny-qwen3-vl")).expect("fixture run");
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
+/// MLX picks kernels by batch shape, so the engine matches the solo oracle
+/// within the fixture's logits tolerance (near-ties may flip) rather than
+/// bit for bit.
+#[test]
+fn mlx_engine_suite() {
+    let report =
+        engine::check_fixture::<Mlx>(fixture_dir("tiny-qwen3-vl"), &engine::Settings::new(false)).expect("engine run");
     println!("{}", report.details());
     report.assert_ok();
 }

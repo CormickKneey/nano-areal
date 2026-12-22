@@ -138,6 +138,13 @@ impl SequenceLayout {
         self.positions.is_empty()
     }
 
+    /// Append `n` text tokens at `next_position` (generated tokens).
+    pub fn push_text(&mut self, n: usize) {
+        let p = self.next_position;
+        self.positions.extend((0..n as i32).map(|i| [p + i; 3]));
+        self.next_position = p + n as i32;
+    }
+
     /// Tokens `start..end` (chunked prefill). Spans are clipped and re-based;
     /// `next_position` is kept so a later decode continues correctly.
     pub fn slice(&self, start: usize, end: usize) -> Result<Self> {
@@ -194,7 +201,7 @@ pub trait Model<B: Backend>: Send + Sync {
     fn layout(&self, tokens: &[u32], media: &[MediaMeta]) -> Result<SequenceLayout>;
 
     /// Encode media items (may batch them into one encoder call).
-    fn encode_media(&self, inputs: &[MediaInput]) -> Result<Vec<MediaEmbedding<B>>>;
+    fn encode_media(&self, inputs: &[&MediaInput]) -> Result<Vec<MediaEmbedding<B>>>;
 
     /// One packed step. `chunks[i]` is sequence `i` of `attn`'s step
     /// (requires: `chunks[i].tokens.len() == attn.query_lens()[i]`); every

@@ -6,7 +6,7 @@ mod kv;
 mod layers;
 mod weights;
 
-pub use kv::{BlockAllocator, DenseStore, PagedConfig, PagedStore};
+pub use kv::{BlockAllocator, BlockHash, DenseStore, PagedConfig, PagedStore, PrefixHit};
 pub use layers::{Activation, Embedding, LayerNorm, Linear, LinearWeight, QuantizedMatrix, RmsNorm, rope_tables};
 pub use weights::Weights;
 

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use archon_conformance::{Report, backend, fixture_dir, kv, model, processor};
+use archon_conformance::{Report, backend, engine, fixture_dir, kv, model, processor};
 use archon_core::Backend;
 use clap::{Args, ValueEnum};
 
@@ -19,6 +19,10 @@ pub enum Suite {
     Kv,
     /// Model families vs HF golden fixtures.
     Model,
+    /// The serving engine on each model fixture's prompts: batching,
+    /// chunking, preemption, caches and aborts vs a solo dense decode
+    /// (bit-exact on batch-invariant backends).
+    Engine,
     /// Request processors (media, chat template, expansion, ids) vs HF
     /// processor fixtures. Backend-independent.
     Processor,
@@ -36,6 +40,9 @@ pub struct ParityArgs {
     /// `cases.json` are processor fixtures, the others model fixtures.
     #[arg(long)]
     fixture: Vec<String>,
+    /// Tokens generated per request in the engine suite.
+    #[arg(long, default_value_t = 6)]
+    max_new: usize,
     /// Seed for the operator and kv suites' random inputs.
     #[arg(long, default_value_t = 0x00A2_C0DE)]
     seed: u64,
@@ -94,6 +101,21 @@ impl WithBackend for Run<'_> {
                 let t = Instant::now();
                 let mut report =
                     model::check_fixture::<B>(dir).with_context(|| format!("fixture {}", dir.display()))?;
+                if self.args.composed {
+                    report.subject = format!("{} ({:?} primitives)", report.subject, self.args.backend);
+                }
+                reports.push(show(report, t, self.args.verbose));
+            }
+        }
+        if matches!(self.args.suite, Suite::Engine | Suite::All) {
+            let settings = engine::Settings {
+                max_new: self.args.max_new,
+                ..engine::Settings::new(self.args.backend.batch_invariant())
+            };
+            for dir in self.fixtures {
+                let t = Instant::now();
+                let mut report = engine::check_fixture::<B>(dir, &settings)
+                    .with_context(|| format!("engine on fixture {}", dir.display()))?;
                 if self.args.composed {
                     report.subject = format!("{} ({:?} primitives)", report.subject, self.args.backend);
                 }

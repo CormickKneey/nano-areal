@@ -211,10 +211,19 @@ is short — the engine's cue to preempt.
 - `PagedStore`: per-layer pools `(num_blocks · block_size, Hkv, D)`
   preallocated from a `PagedConfig` (`for_model(spec, bs, blocks)`,
   `with_budget(bytes)`); `BlockAllocator` = LIFO free list + refcounts
-  (prefix sharing in M1.4). `begin` allocates the blocks the step grows into
+  + prefix cache. `begin` allocates the blocks the step grows into
   and builds one `PagedMeta` for all layers; `attend` = `scatter_rows` of the
   new rows into both pools, then `paged_attention`. New rows are written past
   the committed length, so an aborted step only returns its new blocks.
+- Prefix cache (vLLM APC style): the engine names each *full* block by a
+  `BlockHash` (§2d) and registers it with `cache_blocks`; `add_seq_cached`
+  starts a sequence on the longest cached run (`prefix_hit` reports it and how
+  many of those blocks are evictable). A cached block whose last reference is
+  released is parked as *evictable* (LRU by release time) and stays hit-able;
+  `alloc` takes free blocks first, then evicts the least recently released.
+  Writing into a shared block (`truncate` into it) copies it first
+  (copy-on-write); a private cached block just leaves the cache.
+  `reset_prefix_cache` forgets every entry (weight updates).
 
 Checked by `kv::check_all::<B>()` (`archon parity --suite kv`): seeded random
 schedules (28 steps, ≤ 5 live sequences: joins, prefill, chunked prefill and
@@ -228,9 +237,92 @@ decode packed together, 15% truncations, removals, 12% aborted steps) over
   backend).
 - `capacity`: an oversized step fails with `Capacity` and changes nothing.
 - `blocks released`: no block leaks across aborts and removals.
+- `prefix sharing` / `prefix cache`: a sequence started on another's cached
+  blocks, truncated into a shared block (copy-on-write) and extended, and the
+  owner extended afterwards, all match dense replays; released cached blocks
+  stay hit-able until filling the pool evicts them.
 
-Measured (M5 Pro): reference 0 everywhere; MLX `paged == dense` ≤ 7.2e-7
-(f32), 2.1e-3 (f16), 1.6e-2 (bf16, one ulp at |v| ≤ 2), batch invariance 0.
+72 checks. Measured (M5 Pro): reference 0 everywhere; MLX `paged == dense`
+≤ 7.2e-7 (f32), 2.1e-3 (f16), 1.6e-2 (bf16, one ulp at |v| ≤ 2; 1.95e-2 max
+over the suite), batch invariance 0.
+
+## 2d. Engine (`archon_engine::{Engine, EngineHandle}`)
+
+`Engine<B>` is synchronous and owns a `PagedStore`, an encoder cache and the
+request queue; `step()` runs one packed forward and returns the `Output`s
+(`Token`, then exactly one `Finished { reason, usage }` or `Error`) of that
+step. `EngineHandle::spawn(cfg, loader)` runs it on a dedicated thread (MLX
+streams are per thread); `submit` returns a `RequestStream` (`recv().await`,
+`blocking_recv`, `collect`, `abort`; dropping it before its last event aborts
+the request). The engine depends only on `archon-core`'s `Model<B>` /
+`KvStore<B>` traits, so a new family or backend needs no engine change.
+
+- **Request**: prompt ids with placeholders already expanded, `MediaItem`s
+  (input + content hash), `SamplingParams`, optional `cache_salt`.
+  `add_request` rejects (with nothing queued) duplicate live ids, empty
+  prompts, ids outside the vocabulary, bad sampling parameters, a layout that
+  does not cover the prompt, and `prompt + max_tokens > max_model_len`
+  (`max_model_len` ≤ the KV pool).
+- **Scheduling** per step, within `max_batched_tokens` and `max_num_seqs`:
+  decodes first, then running prefills, then admissions in arrival order.
+  Prefill chunks may split media spans (`SequenceLayout::slice`); the media a
+  chunk reaches is encoded in the same step, at most `max_encoder_tokens`
+  embedding rows per step (a larger single item runs alone), deduplicated by
+  content hash and served from the encoder cache (byte LRU) when present.
+  Embeddings are dropped once the request's prefill passes its last span.
+- **Preemption**: when a running request needs a block and none is
+  available, the most recently admitted request is preempted (KV released,
+  recomputed later from the front of the queue; its cached blocks usually
+  survive and are hit on re-admission). A waiting request that cannot fit an
+  empty engine fails with `Error::Capacity`.
+- **Prefix cache**: `BlockHash` chain = sha256(parent, `cache_salt`, block
+  token ids, and for every media span overlapping the block: the item's
+  content hash, the span's in-block start, first embedding row and length).
+  Equal placeholder ids with other pixels therefore never share KV past the
+  first media token. Admission hits at most `(prompt − 1) / block_size`
+  blocks (the last prompt token always runs to produce logits), and a request
+  whose next block is being computed by a running request waits for it
+  instead of duplicating it.
+- **Sampling**: per request; greedy = lowest id among the maxima; otherwise
+  logit bias → min_tokens masks → temperature / top-k / top-p / min-p, with
+  the uniform drawn from Philox4x32-10 at `(seed, tokens generated)` — never
+  from the batch slot — so a seeded request's tokens do not depend on which
+  requests share its steps. Requests without a seed get one derived from the
+  engine seed and their arrival index. Reported logprobs are
+  `log_softmax(logits / T)` of the unmodified logits (T = 1 for greedy, or
+  `LogprobMode::Raw`): the distribution a trainer recomputes.
+- **Finish**: stop ids (included), eos unless `ignore_eos`, `max_tokens`, or
+  `max_model_len`; KV is released at once. `abort(id)` (running or waiting)
+  yields `Finished { reason: Abort }` and nothing after it; a failed forward
+  fails every request in that step and releases their KV.
+
+Checked by `engine::check_fixture::<B>(dir, &Settings)` (`archon parity
+--suite engine`) on each model fixture's prompts with their real media.
+The oracle is a solo greedy decode on a `DenseStore` (one prefill, then one
+token per step); with block size 4, the engine must reproduce every request's
+tokens and logprobs in these scenarios:
+
+| scenario | stresses |
+|---|---|
+| `solo` | one request, pool exactly its size |
+| `concurrent` | staggered arrivals, waiting queue, 16-token step budget (chunks split media spans and run beside decodes), 8-row encoder budget (media deferred) |
+| `preempt` | pool = largest request + 1 block, with and without prefix cache; must preempt |
+| `prefix` | repeats hit `(len − 1) / bs` blocks; same ids with other pixels hit nothing past the media start and match their own oracle |
+| `group` | 4 identical media requests: one encode (via prefix cache, or in-step dedup with caches off) and 3 prefix hits |
+| `abort` | abort mid-prefill, mid-decode and while waiting; no events after; survivor unaffected |
+| `sampling` | (exact only) seeded top-k/top-p requests: identical tokens and logprobs solo and concurrent |
+
+plus `kv released` after every scenario (no referenced block, nothing
+running or waiting). On batch-invariant backends (the reference) everything is
+bit-exact; elsewhere a token may differ only where the oracle's top-2 margin
+is within twice the fixture's logits tolerance (the comparison stops there)
+and logprobs are within twice that tolerance.
+
+Measured (M5 Pro): tiny fixture — reference 78 checks, all exact; MLX 72
+checks, max 2.7e-6. Real checkpoints (MLX, 9 cases incl. full-size
+processor requests, 112 checks): `qwen3-vl-4b-l4` 1.6e-5,
+`qwen3-vl-4b-4bit-l4` 1.1e-5, `qwen3-vl-4b-4bit-full` (all 36 layers)
+4.0e-5, no token flips.
 
 ## 3. MLX precision policy
 
@@ -256,10 +348,13 @@ first, top-left instead of bottom-right paged causal mask, `scatter_rows`
 off by one row, batch-size-dependent paged numerics — caught by the kv
 suite's `batch invariant` check although `paged == dense` stays in
 tolerance), the model (collapsed M-RoPE, no DeepStack, cross-frame vision
-attention, ...) and the processor through `processor::Subject` (Pillow kernel
+attention, ...), the processor through `processor::Subject` (Pillow kernel
 on torchvision cases, resize without antialias, half-up `smart_resize`,
-first-frame video timestamps, compact `tojson`, unexpanded video wrapper);
-each must make a suite fail on the check that names it.
+first-frame video timestamps, compact `tojson`, unexpanded video wrapper) and
+the engine through `EngineConfig::flaw` (feature `flaws`: block hashes that
+skip media content, a sampler stream keyed by batch slot, preemption that
+leaks its blocks) plus a batch-variant backend served in exact mode; each must
+make a suite fail on the check that names it.
 
 ## 5. Planned (later milestones)
 
@@ -270,4 +365,6 @@ each must make a suite fail on the check that names it.
   side is §2b), output ids == logprob ids, usage counts aligned, fail closed.
 - **RL contract (M3)**: loss / advantage / truncation / version-filter cases
   ported from v0.2.
-- **Reproducibility**: exact mode, same seed → byte-identical trajectories.
+- **Reproducibility**: exact mode, same seed → byte-identical trajectories
+  (M1.4 already guarantees a seeded request's tokens are independent of batch
+  composition on batch-invariant backends, §2d).

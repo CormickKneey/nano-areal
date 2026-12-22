@@ -18,6 +18,14 @@ pub enum BackendKind {
     Mlx,
 }
 
+impl BackendKind {
+    /// Results do not depend on batch composition (bit for bit), so the
+    /// engine suite runs in exact mode.
+    pub fn batch_invariant(self) -> bool {
+        matches!(self, Self::Reference)
+    }
+}
+
 /// A computation to run once the backend type is known.
 pub trait WithBackend {
     type Output;

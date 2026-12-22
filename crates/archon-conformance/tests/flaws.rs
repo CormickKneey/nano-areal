@@ -2,12 +2,13 @@
 //! If one of these starts passing, a suite has lost its teeth.
 
 use archon_conformance::model::{FixtureTol, check_model};
-use archon_conformance::{Report, backend, fixture_dir, kv, model, processor};
+use archon_conformance::{Report, backend, engine, fixture_dir, kv, model, processor};
 use archon_core::attention::paged_attention_composed;
 use archon_core::{
     AttnMask, Backend, BinaryOp, DType, HostData, Media, MediaInput, MediaMeta, MediaProcessor, Modality, PagedMeta,
     PagedSeq, ProcessedMedia, QuantSpec, ReduceOp, Result, RgbImage, SafetensorsStore, UnaryOp,
 };
+use archon_engine::Flaw;
 use archon_media::qwen_vl::{QwenVlProcessor, patchify};
 use archon_media::{Resampler, resize_bicubic};
 use archon_models::LoadOptions;
@@ -203,6 +204,40 @@ fn fixture_suite_catches_paged_kv_flaws() {
         assert_caught(&report, "logits paged batch");
         assert!(!report.has_failure("logits packed batch"), "{report}");
     }
+}
+
+fn engine_suite<B: Backend>(flaw: Flaw) -> Report {
+    let mut settings = engine::Settings::new(true);
+    settings.base.flaw = flaw;
+    engine::check_fixture::<B>(fixture_dir("tiny-qwen3-vl"), &settings).expect("engine run")
+}
+
+#[test]
+fn engine_suite_catches_prefix_cache_ignoring_media() {
+    let report = engine_suite::<Reference>(Flaw::PrefixIgnoresMedia);
+    assert_caught(&report, "other pixels image hit");
+    assert_caught(&report, "other pixels image ");
+}
+
+#[test]
+fn engine_suite_catches_slot_seeded_sampling() {
+    let report = engine_suite::<Reference>(Flaw::RngBySlot);
+    assert_caught(&report, "sampling: ");
+    assert!(!report.has_failure("concurrent"), "greedy requests draw no randomness:\n{report}");
+}
+
+#[test]
+fn engine_suite_catches_leaked_preemption() {
+    assert_caught(&engine_suite::<Reference>(Flaw::LeakOnPreempt), "preempt");
+}
+
+/// A batch-variant backend passes solo but not concurrent serving in exact
+/// mode.
+#[test]
+fn engine_suite_catches_batch_variant_backend() {
+    let report = engine_suite::<Flawed<BATCH_VARIANT>>(Flaw::None);
+    assert_caught(&report, "concurrent: ");
+    assert!(!report.has_failure("solo: "), "{report}");
 }
 
 #[test]

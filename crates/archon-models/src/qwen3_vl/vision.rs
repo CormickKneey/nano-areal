@@ -113,7 +113,7 @@ impl<B: Backend> VisionTower<B> {
     }
 
     /// Encode a batch of images/videos in one packed pass.
-    pub fn forward(&self, inputs: &[MediaInput]) -> Result<Vec<MediaEmbedding<B>>> {
+    pub fn forward(&self, inputs: &[&MediaInput]) -> Result<Vec<MediaEmbedding<B>>> {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }

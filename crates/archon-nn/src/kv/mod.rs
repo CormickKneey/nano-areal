@@ -12,7 +12,7 @@ mod dense;
 mod paged;
 
 pub use dense::DenseStore;
-pub use paged::{BlockAllocator, PagedConfig, PagedStore};
+pub use paged::{BlockAllocator, BlockHash, PagedConfig, PagedStore, PrefixHit};
 
 use std::collections::HashSet;
 

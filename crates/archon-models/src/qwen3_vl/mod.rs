@@ -122,7 +122,7 @@ impl<B: Backend> Model<B> for Qwen3Vl<B> {
         positions::layout(&self.cfg, tokens, media)
     }
 
-    fn encode_media(&self, inputs: &[MediaInput]) -> Result<Vec<MediaEmbedding<B>>> {
+    fn encode_media(&self, inputs: &[&MediaInput]) -> Result<Vec<MediaEmbedding<B>>> {
         self.vision.forward(inputs)
     }
 

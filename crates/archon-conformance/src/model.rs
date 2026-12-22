@@ -141,6 +141,12 @@ impl FixtureTol {
 /// Load the fixture's checkpoint on `B` in f32 and run [`check_model`].
 pub fn check_fixture<B: Backend>(dir: impl AsRef<Path>) -> Result<Report> {
     let dir = dir.as_ref();
+    let (manifest, model) = load_fixture::<B>(dir)?;
+    check_model(dir, model.as_ref(), FixtureTol::for_manifest(&manifest))
+}
+
+/// The fixture's manifest and its checkpoint loaded on `B` in f32.
+pub fn load_fixture<B: Backend>(dir: &Path) -> Result<(Manifest, Box<dyn Model<B>>)> {
     let manifest = Manifest::read(dir)?;
     let opts = LoadOptions { dtype: DType::F32 };
     let model = match &manifest.checkpoint {
@@ -154,7 +160,7 @@ pub fn check_fixture<B: Backend>(dir: impl AsRef<Path>) -> Result<Report> {
             archon_models::load_source::<B>(&config, &store, &opts)?
         }
     };
-    check_model(dir, model.as_ref(), FixtureTol::for_manifest(&manifest))
+    Ok((manifest, model))
 }
 
 struct Loaded<B: Backend> {
@@ -166,12 +172,12 @@ struct Loaded<B: Backend> {
     logits: Vec<f32>,
 }
 
-fn read_f32(store: &SafetensorsStore, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
+pub(crate) fn read_f32(store: &SafetensorsStore, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
     let v = store.view(name)?;
     Ok((v.shape.to_vec(), v.host().to_f32()?))
 }
 
-fn read_i32(store: &SafetensorsStore, name: &str) -> Result<Vec<i32>> {
+pub(crate) fn read_i32(store: &SafetensorsStore, name: &str) -> Result<Vec<i32>> {
     Ok(read_f32(store, name)?.1.into_iter().map(|v| v as i32).collect())
 }
 
@@ -217,7 +223,7 @@ pub fn check_model<B: Backend>(dir: &Path, model: &dyn Model<B>, tol: FixtureTol
                 Ok(MediaInput { meta: *meta, data: HostTensor::new(shape, data)? })
             })
             .collect::<Result<Vec<_>>>()?;
-        let media = model.encode_media(&inputs)?;
+        let media = model.encode_media(&inputs.iter().collect::<Vec<_>>())?;
         for (i, emb) in media.iter().enumerate() {
             let (_, want) = read_f32(&store, &format!("media.{i}.embeds"))?;
             report.compare(format!("{c}: media {i} embeds"), &emb.embeds.to_vec_f32()?, &want, tol.media);

@@ -140,6 +140,7 @@ name = "archon-conformance"
 version = "0.3.0-dev"
 dependencies = [
  "archon-core",
+ "archon-engine",
  "archon-media",
  "archon-models",
  "archon-nn",
@@ -159,6 +160,18 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "archon-engine"
+version = "0.3.0-dev"
+dependencies = [
+ "archon-core",
+ "archon-models",
+ "archon-nn",
+ "archon-reference",
+ "sha2",
+ "tokio",
 ]
 
 [[package]]

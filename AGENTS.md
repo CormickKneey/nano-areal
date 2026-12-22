@@ -17,7 +17,9 @@ crates/archon-nn           generic layers (Linear, RmsNorm, LayerNorm, Embedding
 crates/archon-media        image decode, HF-exact resize (torchvision / Pillow bicubic), Qwen-VL patchify + video sampling
 crates/archon-tokenizer    tokenizers + minijinja chat templates (Python semantics), PromptExpander, ChatFormat, ToolParser (hermes)
 crates/archon-models       model families (qwen3_vl): `Family` adapter (model + Processor) + `families!` registry by HF model_type
-crates/archon-conformance  backend op suite, kv store suite, HF-fixture model suite, HF processor suite, tests/flaws
+crates/archon-engine       continuous-batching engine: scheduler (chunked prefill incl. media, preemption), prefix cache
+                           (media-aware block hashes), encoder cache, Philox sampler; EngineHandle (engine thread + streams)
+crates/archon-conformance  backend op suite, kv store suite, HF-fixture model suite, engine suite, HF processor suite, tests/flaws
 crates/archon-bench        serving load generator, image corpus, memory sampler
 crates/archon-cli          `archon` binary: probe | parity | bench
 fixtures/                  HF golden fixtures (tiny random configs) + MANIFEST.json sha256
@@ -38,7 +40,8 @@ cargo test --workspace                          # all suites (GPU tests need Met
 cargo clippy --workspace --all-targets          # must be warning-free
 cargo fmt --all                                 # rustfmt.toml: max_width 120
 cargo run --release -p archon-cli -- probe --gemm --bandwidth  # GEMM TFLOP/s + decode roofline GB/s
-cargo run --release -p archon-cli -- parity --backend mlx      # ops + kv + model + processor fixtures
+cargo run --release -p archon-cli -- parity --backend mlx      # ops + kv + model + engine + processor fixtures
+cargo run --release -p archon-cli -- parity --backend reference --suite engine   # engine suite, bit-exact mode
 cargo run --release -p archon-cli -- parity --suite processor -v   # processor checks only, per check
 cargo run --release -p archon-cli -- bench table bench/results/m0/*.json   # baseline report
 uv run tools/fixtures/gen_fixtures.py --out fixtures            # regenerate fixtures
@@ -66,7 +69,9 @@ cargo run --release -p archon-cli -- parity --suite model --fixture fixtures/hf/
   fused ops optional overrides) → add a test calling
   `archon_conformance::backend::check_all::<B>()`,
   `archon_conformance::kv::check_all::<B>()` and
-  `archon_conformance::model::check_fixture::<B>(fixture_dir(..))` → register
+  `archon_conformance::model::check_fixture::<B>(fixture_dir(..))` and
+  `archon_conformance::engine::check_fixture::<B>(fixture_dir(..), &Settings::new(exact))`
+  (`exact` only if the backend is batch-invariant) → register
   one `BackendKind` variant + one `dispatch` arm in `crates/archon-cli/src/backends.rs`.
 - **Adding a model family**: `archon-models/<family>/` with config (serde),
   layers addressed by canonical HF names (+ a `WeightNaming` dialect per
@@ -91,6 +96,12 @@ cargo run --release -p archon-cli -- parity --suite model --fixture fixtures/hf/
   `AttentionStore::attend` with the step's packed rows; memory layouts are
   stores (`KvStore` for the engine, step protocol `begin` → `attend` per layer
   → `commit`/`abort`), checked against `DenseStore` by the kv suite.
+- **The engine is model- and backend-agnostic**: `archon-engine` depends only
+  on `archon-core` traits (`Model<B>`, `KvStore<B>`) plus `archon-nn`'s
+  `PagedStore`; scheduling never inspects a family. Output must not depend on
+  batch composition, chunking, caching or preemption (the engine suite's
+  oracle is a solo dense decode), and samplers draw from `(seed, tokens
+  generated)`, never from batch position.
 - **Metal kernels** (`crates/archon-mlx/src/*.metal`): kernel bodies compiled at
   run time through `mlx_fast_metal_kernel` (no Metal toolchain); keep the
   default composition as fallback for uncovered shapes, a unit test against

@@ -1,0 +1,22 @@
+[package]
+name = "archon-engine"
+description = "Continuous-batching multimodal inference engine: scheduler, paged KV with prefix caching, encoder cache, sampler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Deliberately broken variants for the conformance flaw tests
+# (`EngineConfig::flaw`); never enabled in a served build.
+flaws = []
+
+[dependencies]
+archon-core.workspace = true
+archon-nn.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+archon-models.workspace = true
+archon-reference.workspace = true

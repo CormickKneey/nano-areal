@@ -1,7 +1,7 @@
 //! The reference backend against itself (trivial for primitives, real for the
 //! default fused compositions) and against the HF golden fixtures.
 
-use archon_conformance::{backend, fixture_dir, kv, model};
+use archon_conformance::{backend, engine, fixture_dir, kv, model};
 use archon_core::{DType, HostData, MemoryWeights, SafetensorsStore, WeightSource};
 use archon_models::LoadOptions;
 use archon_reference::Reference;
@@ -21,6 +21,16 @@ fn reference_kv_suite_is_exact() {
     report.assert_ok();
     let inexact: Vec<_> = report.checks.iter().filter(|c| c.max_abs != 0.0).map(|c| &c.name).collect();
     assert!(inexact.is_empty(), "paged != dense exactly: {inexact:?}");
+}
+
+/// On the reference, serving through the engine is bit-identical to a solo
+/// dense decode, whatever the batch, chunking, caching or preemption.
+#[test]
+fn reference_engine_suite_is_exact() {
+    let report = engine::check_fixture::<Reference>(fixture_dir("tiny-qwen3-vl"), &engine::Settings::new(true))
+        .expect("engine run");
+    println!("{}", report.details());
+    report.assert_ok();
 }
 
 #[test]

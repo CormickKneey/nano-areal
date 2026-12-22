@@ -7,6 +7,10 @@
 //!   chunked prefill and packed multi-sequence batches).
 //! * [`kv::check_all`] — the paged KV store against the dense one on random
 //!   step schedules (and batch invariance, block accounting, capacity).
+//! * [`engine::check_fixture`] — the serving engine on a fixture's prompts:
+//!   concurrent batches, chunked prefill, preemption, prefix and encoder
+//!   caches, aborts and seeded sampling must not change a request's output,
+//!   and every KV block comes back.
 //! * [`processor::check_fixture`] — a family's request processor (media
 //!   preprocessing, chat template, placeholder expansion, token ids) against
 //!   the HF processor, exactly.
@@ -17,6 +21,7 @@
 //! `archon_conformance::backend::check_all::<MyBackend>().assert_ok()`.
 
 pub mod backend;
+pub mod engine;
 pub mod kv;
 pub mod model;
 pub mod processor;

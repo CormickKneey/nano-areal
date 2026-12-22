@@ -42,15 +42,17 @@ archon-nn           泛型层：Linear · RmsNorm · LayerNorm · Embedding（�
 archon-media        图像解码 · 与 HF 逐位一致的缩放（torchvision / Pillow bicubic）· Qwen-VL patchify · 视频抽帧
 archon-tokenizer    tokenizers + minijinja chat 模板（Python 语义）· PromptExpander · ChatFormat · ToolParser（hermes）
 archon-models       模型族（qwen3_vl …）：Family 适配接口（模型 + 请求处理器）+ 按 HF model_type 分发的 families! 注册表
+archon-engine       连续批处理引擎：含媒体的分块 prefill · 抢占重算 · 媒体感知前缀缓存 · 编码缓存 · Philox 采样 · EngineHandle（引擎线程 + 事件流）
 backends            archon-reference（CPU oracle）· archon-mlx（Metal，含自写 MSL paged decode 内核）· archon-metal（计划）
-archon-conformance  后端算子 / KV store / HF 模型 fixture / HF 处理器 fixture 四套一致性套件 + flaws
+archon-conformance  后端算子 / KV store / HF 模型 fixture / 引擎 / HF 处理器 fixture 五套一致性套件 + flaws
 archon-bench        OpenAI 兼容流式压测（TTFT / decode / 吞吐 / 内存）
 archon-cli          archon probe | parity | bench（后续 serve | train）
 ```
 
-- **新增后端**：实现 `Backend` 的约 25 个原语（融合算子有默认组合实现，可覆盖为快核）→ 测试里调用 `backend::check_all::<B>()`、`kv::check_all::<B>()` 与 `check_fixture::<B>()` → 在 `archon-cli/src/backends.rs` 注册一行。
+- **新增后端**：实现 `Backend` 的约 25 个原语（融合算子有默认组合实现，可覆盖为快核）→ 测试里调用 `backend::check_all::<B>()`、`kv::check_all::<B>()`、`model::check_fixture::<B>()` 与 `engine::check_fixture::<B>()` → 在 `archon-cli/src/backends.rs` 注册一行。
 - **新增模型**：在 `archon-models/<family>/` 实现 config / 位置计算 / `Model<B>`（按 HF 规范权重名编写；其他转换器的命名与布局差异由一个 `WeightNaming` 方言适配，如 mlx-community）和请求处理器（archon-media 的 `MediaProcessor` + 占位符 `PromptExpander` + `ToolParser` 组成 `ChatFormat`）→ 实现一个 `Family`（`NAME` / `MODEL_TYPES` / `load_model` / `processor`）→ 在 `families!` 注册表加一行 → 用 `gen_fixtures.py`、`gen_processor_fixtures.py` 生成 fixtures，跑同一套 conformance；真实检查点再用 `--checkpoint`（HF）/ `gen_mlx_fixtures.py`（量化）生成对拍。
 - **新增 KV 内存布局**：实现 `KvStore<B>`（`begin` → 每层 `attend` → `commit` / `abort`），按 kv 套件的随机调度与 `DenseStore` 对拍；模型只看到 `AttentionStore`，无需改动。
+- **引擎与模型 / 后端解耦**：archon-engine 只依赖 `Model<B>` / `KvStore<B>` trait，新增模型或后端无需改引擎；引擎套件以单请求 dense decode 为 oracle，验证批组成、分块、缓存、抢占都不改变输出。
 - 模型代码只写一次，对所有后端单态化。契约与容差见 [docs/CONTRACTS.md](docs/CONTRACTS.md)。
 
 ## 快速开始
@@ -63,7 +65,7 @@ xcodebuild -downloadComponent MetalToolchain    # 若尚未安装
 cargo build --release -p archon-cli             # 首次会编译 MLX
 
 ./target/release/archon probe --gemm --bandwidth  # GPU / NAX / 内存预算 / GEMM 吞吐 / decode 带宽 roofline
-./target/release/archon parity --backend mlx    # 算子 + KV store 套件 + HF 模型 / 处理器 fixtures
+./target/release/archon parity --backend mlx    # 算子 + KV store + HF 模型 + 引擎 + 处理器 fixtures
 cargo test --workspace
 ```
 
