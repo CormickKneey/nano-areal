@@ -17,6 +17,7 @@ archon-mlx-sys = { path = "crates/archon-mlx-sys" }
 archon-mlx = { path = "crates/archon-mlx" }
 archon-nn = { path = "crates/archon-nn" }
 archon-conformance = { path = "crates/archon-conformance" }
+archon-bench = { path = "crates/archon-bench" }
 
 anyhow = "1"
 thiserror = "2"
@@ -30,6 +31,12 @@ clap = { version = "4", features = ["derive"] }
 proptest = "1"
 memmap2 = "0.9"
 libm = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+reqwest = { version = "0.13", default-features = false, features = ["stream"] }
+futures-util = "0.3"
+png = "0.18"
+base64 = "0.23"
+libc = "0.2"
 
 [profile.dev]
 opt-level = 1

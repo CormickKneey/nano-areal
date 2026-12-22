@@ -1,0 +1,72 @@
+# AGENTS.md — working in nano-areal v0.3 (archon)
+
+nano-areal v0.3 is a Rust rewrite: **archon**, a single-process train+infer
+runtime for Apple silicon (M4/M5, `aarch64-apple-darwin` only), multimodal
+only (Qwen3-VL, Qwen-Omni). The v0.2 Python stack lives at tag `v0.2`.
+Plan: `docs/v0.3-plan.md`. Contracts and tolerances: `docs/CONTRACTS.md`.
+
+## Layout
+
+```
+crates/archon-core         Backend / Model / KvCache / WeightSource contracts, Tensor<B>
+crates/archon-reference    CPU oracle backend (f64 accumulation) = executable spec
+crates/archon-mlx-sys      builds vendored MLX + mlx-c (cmake) + bindgen; ext/ = our mlx-c extension
+crates/archon-mlx          MLX backend over our own FFI (`Mlx: Backend`), device/memory/TF32
+crates/archon-nn           generic layers (Linear, RmsNorm, LayerNorm, Embedding, DenseKvCache, Weights)
+crates/archon-models       model families (qwen3_vl) + registry by HF model_type
+crates/archon-conformance  backend op suite, HF-fixture model suite, tests/flaws
+crates/archon-bench        serving load generator, image corpus, memory sampler
+crates/archon-cli          `archon` binary: probe | parity | bench
+fixtures/                  HF golden fixtures (tiny random configs) + MANIFEST.json sha256
+tools/fixtures/            gen_fixtures.py (uv script, transformers/torch) — only Python in the repo
+third_party/{mlx,mlx-c}    git submodules (pinned)
+```
+
+## Commands
+
+```sh
+git submodule update --init --recursive        # first checkout
+cargo build --workspace                         # first build compiles MLX (~minutes)
+cargo test --workspace                          # all suites (GPU tests need Metal)
+cargo clippy --workspace --all-targets          # must be warning-free
+cargo fmt --all                                 # rustfmt.toml: max_width 120
+cargo run --release -p archon-cli -- probe --gemm
+cargo run --release -p archon-cli -- parity --backend mlx      # ops + fixtures
+uv run tools/fixtures/gen_fixtures.py --out fixtures            # regenerate fixtures
+```
+
+- Cargo may print `failed to auto-clean cache data ... Permission denied`;
+  that is environment noise, not a build error.
+- If a freshly built binary is killed at launch (`Killed: 9`, AMFI
+  "Unrecoverable CT signature issue"), re-sign it: `codesign -f -s - target/release/archon`.
+
+## Rules
+
+- **Contracts first.** Every operator documents requires/ensures in
+  `archon-core/src/backend.rs`; tolerances live in `docs/CONTRACTS.md` and
+  `archon-conformance`. Never loosen a tolerance to make a test pass without
+  root-causing the error (e.g. the TF32 finding below).
+- **Adding a backend**: implement `archon_core::Backend` (primitives required,
+  fused ops optional overrides) → add a test calling
+  `archon_conformance::backend::check_all::<B>()` and
+  `archon_conformance::model::check_fixture::<B>(fixture_dir(..))` → register
+  one `BackendKind` variant + one `dispatch` arm in `crates/archon-cli/src/backends.rs`.
+- **Adding a model family**: `archon-models/<family>/` with config (serde),
+  weight-name mapping, host-side positions, `Model<B>` impl → one arm in
+  `archon_models::load_source` + `FAMILIES` → generate tiny fixtures with
+  `gen_fixtures.py` → the same conformance suites.
+- **Model code is written once**, generic over `B: Backend`; no backend-specific
+  code in `archon-models`/`archon-nn`.
+- **Flaws**: each new contract gets a deliberately broken variant in
+  `crates/archon-conformance/tests/flaws.rs` that must fail.
+- **MLX precision**: archon-mlx disables MLX's default TF32 f32 GEMMs at init
+  (`MLX_ENABLE_TF32=0` via `archon_mlx_config_update`); only `--mode fast` may
+  call `archon_mlx::set_tf32(true)`.
+- **mlx-c FFI**: install our error handler before any call (`ffi::init`); MLX
+  streams are per thread; callbacks (`extern "C"`) must never panic — return
+  non-zero on error.
+- **Patching MLX/mlx-c**: never edit `third_party/`; add a patch to
+  `MLX_C_PATCHES` or a file under `crates/archon-mlx-sys/ext/`.
+- No Python outside `tools/`. Commits carry
+  `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`
+  when written with Copilot.

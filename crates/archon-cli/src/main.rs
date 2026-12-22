@@ -1,7 +1,8 @@
 //! `archon`: one binary for probing the machine, checking backend/model
-//! conformance and (from M1 on) serving, training and benchmarking.
+//! conformance, benchmarking and (from M1 on) serving and training.
 
 mod backends;
+mod bench;
 mod parity;
 mod probe;
 
@@ -22,6 +23,9 @@ enum Cmd {
     Probe(probe::ProbeArgs),
     /// Run the conformance suites (operators, HF fixtures) on a backend.
     Parity(parity::ParityArgs),
+    /// Benchmarks (serving load generator, report tables).
+    #[command(subcommand)]
+    Bench(bench::BenchCmd),
 }
 
 fn main() -> ExitCode {
@@ -29,6 +33,7 @@ fn main() -> ExitCode {
     let res = match cli.cmd {
         Cmd::Probe(a) => probe::run(a),
         Cmd::Parity(a) => parity::run(a),
+        Cmd::Bench(c) => bench::run(c),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
