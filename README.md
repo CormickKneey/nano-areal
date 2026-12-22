@@ -45,8 +45,9 @@ archon-models       模型族（qwen3_vl …）：Family 适配接口（模型 +
 archon-engine       连续批处理引擎：含媒体的分块 prefill · 抢占重算 · 媒体感知前缀缓存 · 编码缓存 · Philox 采样 · EngineHandle（引擎线程 + 事件流）
 backends            archon-reference（CPU oracle）· archon-mlx（Metal，含自写 MSL paged decode 内核）· archon-metal（计划）
 archon-conformance  后端算子 / KV store / HF 模型 fixture / 引擎 / HF 处理器 fixture 五套一致性套件 + flaws
+archon-server       OpenAI / Anthropic 兼容服务（SSE、tools、token ids、logprobs、fail-closed）+ InteractionSink（RL 录制钩子）
 archon-bench        OpenAI 兼容流式压测（TTFT / decode / 吞吐 / 内存）
-archon-cli          archon probe | parity | bench（后续 serve | train）
+archon-cli          archon probe | parity | bench | serve（后续 train）
 ```
 
 - **新增后端**：实现 `Backend` 的约 25 个原语（融合算子有默认组合实现，可覆盖为快核）→ 测试里调用 `backend::check_all::<B>()`、`kv::check_all::<B>()`、`model::check_fixture::<B>()` 与 `engine::check_fixture::<B>()` → 在 `archon-cli/src/backends.rs` 注册一行。
@@ -67,7 +68,12 @@ cargo build --release -p archon-cli             # 首次会编译 MLX
 ./target/release/archon probe --gemm --bandwidth  # GPU / NAX / 内存预算 / GEMM 吞吐 / decode 带宽 roofline
 ./target/release/archon parity --backend mlx    # 算子 + KV store + HF 模型 + 引擎 + 处理器 fixtures
 cargo test --workspace
+
+# OpenAI / Anthropic 兼容服务（模型目录或 HF 缓存中的 repo id）
+./target/release/archon serve --model mlx-community/Qwen3-VL-4B-Instruct-4bit --port 8000
 ```
+
+`archon serve` 提供 `/v1/chat/completions`、`/v1/messages`（含 SSE 流式、tools、`return_token_ids` / logprobs）、`/tokenize`、`/metrics`。图像用 data URL；本地文件需 `--allowed-local-media-path <dir>`，远程 URL 需 `--allow-remote-media`；视频以帧列表传入 `{"type": "video", "video": [urls], "fps": 2}`。不支持的参数（惩罚项、结构化输出、强制 tool choice、音频）直接 400，不静默忽略。契约见 [docs/CONTRACTS.md §2e](docs/CONTRACTS.md)。
 
 M5 Pro 上的 `archon probe --gemm --bandwidth`：
 
@@ -99,7 +105,7 @@ archon M1 引擎的目标是逐档不差于两者较优值。
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
 | **M0 探针** | workspace、mlx-c FFI（macOS 26.2 SDK / NAX）、autograd·custom VJP·compile 探针、tiny Qwen3-VL 在 reference + MLX 对齐 HF、基线测量 | 完成 |
-| M1 多模态引擎 | ViT + M-RoPE + DeepStack + 4bit 语言塔、paged KV、含媒体的连续批处理、前缀缓存、OpenAI/Anthropic SSE | 进行中：M1.1 量化与真实权重完成；M1.2 完成——处理器（图像/视频/模板/token ids）对 HF 逐位一致，真实媒体请求端到端 logits/greedy 对 HF(bf16) 与 mlx-vlm(4bit) 一致；M1.3 完成——`AttentionStore`/`KvStore` 契约、PagedStore 与 dense 一致（reference 逐位、MLX 容差内、batch-invariant 逐位），MSL paged decode 内核比 gather + sdpa 快 3.2–4.4× |
+| M1 多模态引擎 | ViT + M-RoPE + DeepStack + 4bit 语言塔、paged KV、含媒体的连续批处理、前缀缓存、OpenAI/Anthropic SSE | 进行中：M1.1 量化与真实权重完成；M1.2 完成——处理器（图像/视频/模板/token ids）对 HF 逐位一致，真实媒体请求端到端 logits/greedy 对 HF(bf16) 与 mlx-vlm(4bit) 一致；M1.3 完成——`AttentionStore`/`KvStore` 契约、PagedStore 与 dense 一致（reference 逐位、MLX 容差内、batch-invariant 逐位），MSL paged decode 内核比 gather + sdpa 快 3.2–4.4×；M1.4 完成——连续批处理引擎（含媒体分块 prefill、前缀/编码缓存、抢占、Philox 采样），批组成不改输出；M1.5 完成——`archon serve`（OpenAI + Anthropic），代理契约测试全过，真实 4bit 模型服务 skydive 式 prompt（2.5k token + 1280x720 帧 + tools） |
 | M2 训推一体 | QLoRA 共享基座、backward、4 种 loss、AdamW、adapter 热切换、exact 模式 | |
 | M3 RL 运行时 | 轨迹存储、推理优先时分调度、off-policy、partial rollout | |
 | M4 mini-skydive | Rust 智能体、回放环境、执行器、在线 RL 无重启 | |

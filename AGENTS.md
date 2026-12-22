@@ -20,8 +20,10 @@ crates/archon-models       model families (qwen3_vl): `Family` adapter (model + 
 crates/archon-engine       continuous-batching engine: scheduler (chunked prefill incl. media, preemption), prefix cache
                            (media-aware block hashes), encoder cache, Philox sampler; EngineHandle (engine thread + streams)
 crates/archon-conformance  backend op suite, kv store suite, HF-fixture model suite, engine suite, HF processor suite, tests/flaws
+crates/archon-server       axum OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) serving over EngineHandle:
+                           media policy, text pipeline (detok -> stop -> tool calls), fail-closed accounting, InteractionSink
 crates/archon-bench        serving load generator, image corpus, memory sampler
-crates/archon-cli          `archon` binary: probe | parity | bench
+crates/archon-cli          `archon` binary: probe | parity | bench | serve
 fixtures/                  HF golden fixtures (tiny random configs) + MANIFEST.json sha256
 fixtures/hf/               real-checkpoint fixtures (gitignored; reference a local HF snapshot)
 fixtures/processor/        HF processor fixtures (media PNGs, cases.json; tokenizer from the local HF snapshot)
@@ -44,6 +46,9 @@ cargo run --release -p archon-cli -- parity --backend mlx      # ops + kv + mode
 cargo run --release -p archon-cli -- parity --backend reference --suite engine   # engine suite, bit-exact mode
 cargo run --release -p archon-cli -- parity --suite processor -v   # processor checks only, per check
 cargo run --release -p archon-cli -- bench table bench/results/m0/*.json   # baseline report
+cargo run --release -p archon-cli -- serve --model mlx-community/Qwen3-VL-4B-Instruct-4bit --port 8000
+cargo run --release -p archon-cli -- bench serve --url http://127.0.0.1:8000 --model <id> --pid <server pid> \
+    --extra '{"ignore_eos":true,"logit_bias":{"151645":-100,"151643":-100},"top_p":1.0,"top_k":0}'
 uv run tools/fixtures/gen_fixtures.py --out fixtures            # regenerate fixtures
 uv run tools/fixtures/gen_processor_fixtures.py --checkpoint <hf snapshot> --out fixtures/processor/qwen3-vl
 # real-checkpoint fixtures (see docs/CONTRACTS.md §2; their request cases read

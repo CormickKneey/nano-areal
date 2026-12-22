@@ -21,6 +21,7 @@ archon-bench = { path = "crates/archon-bench" }
 archon-tokenizer = { path = "crates/archon-tokenizer" }
 archon-media = { path = "crates/archon-media" }
 archon-engine = { path = "crates/archon-engine" }
+archon-server = { path = "crates/archon-server" }
 
 anyhow = "1"
 thiserror = "2"
@@ -38,6 +39,7 @@ libm = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 reqwest = { version = "0.13", default-features = false, features = ["stream"] }
 futures-util = "0.3"
+axum = "0.8"
 png = "0.18"
 base64 = "0.23"
 libc = "0.2"

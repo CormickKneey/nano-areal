@@ -16,9 +16,11 @@ use std::path::Path;
 use archon_core::{Backend, DType, Error, Model, QuantMode, Result, SafetensorsStore, WeightSource};
 use serde_json::Value;
 
+pub mod checkpoint;
 pub mod family;
 pub mod qwen3_vl;
 
+pub use checkpoint::GenerationConfig;
 pub use family::{Family, FamilyInfo, Processor, ProcessorOptions};
 
 /// The registry: generates [`FAMILIES`] and the `model_type` dispatch.
@@ -148,5 +150,24 @@ mod tests {
         assert!(err.to_string().contains("tokenizer.json"), "{err}");
         let err = load_processor(Path::new(env!("CARGO_MANIFEST_DIR")), &ProcessorOptions::default()).err().unwrap();
         assert!(err.to_string().contains("config.json"), "{err}");
+    }
+
+    #[test]
+    fn tiny_fixture_is_servable() {
+        // `tools/fixtures/gen_tiny_serving.py`: byte-level tokenizer, the real
+        // Qwen3-VL template and processor configs scaled to the tiny ViT.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tiny-qwen3-vl");
+        let p = load_processor(&dir, &ProcessorOptions::default()).unwrap();
+        let img = archon_core::RgbImage::new(40, 24, vec![128; 40 * 24 * 3]).unwrap();
+        let messages =
+            serde_json::json!([{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "hé?"}]}]);
+        let opts = archon_tokenizer::RenderOptions { add_generation_prompt: true, ..Default::default() };
+        let prompt = p.prepare(&messages, &opts, &[archon_core::Media::Image(img)]).unwrap();
+        let pads = prompt.media[0].input.meta.grid.iter().product::<usize>() / 4;
+        assert_eq!(prompt.ids.iter().filter(|&&t| t == 500).count(), pads);
+        assert!(prompt.text.ends_with("hé?<|im_end|>\n<|im_start|>assistant\n"), "{}", prompt.text);
+        let tok = p.chat().tokenizer();
+        assert_eq!(tok.decode(&prompt.ids, false).unwrap(), prompt.text);
+        assert_eq!(&prompt.ids[..3], &[257, b'u'.into(), b's'.into()]);
     }
 }

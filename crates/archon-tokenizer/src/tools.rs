@@ -25,6 +25,13 @@ pub trait ToolParser: Send + Sync {
     /// Parse a complete generation. Malformed calls must not be dropped
     /// silently: implementations return the whole text as content instead.
     fn parse(&self, text: &str) -> ParsedOutput;
+
+    /// Text that opens the first tool call. Streaming servers emit content
+    /// up to it and buffer the rest for [`parse`](Self::parse); `None`
+    /// buffers the whole generation when tools are enabled.
+    fn start_marker(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Hermes/Qwen format: `<tool_call>\n{"name": ..., "arguments": {...}}\n</tool_call>`
@@ -38,6 +45,10 @@ const CLOSE: &str = "</tool_call>";
 impl ToolParser for HermesToolParser {
     fn name(&self) -> &'static str {
         "hermes"
+    }
+
+    fn start_marker(&self) -> Option<&'static str> {
+        Some(OPEN)
     }
 
     fn parse(&self, text: &str) -> ParsedOutput {

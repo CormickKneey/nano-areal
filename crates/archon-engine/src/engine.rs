@@ -253,8 +253,17 @@ impl<B: Backend> Engine<B> {
         let store = PagedStore::new(pool)?;
         let pool_tokens = pool.num_blocks * pool.block_size;
         let max_model_len = cfg.max_model_len.map_or(pool_tokens, |m| m.min(pool_tokens));
+        let mut eos = spec.special.eos.clone();
+        for &t in &cfg.extra_eos {
+            if t as usize >= spec.vocab_size {
+                return Err(Error::config(format!("extra eos {t} outside vocab {}", spec.vocab_size)));
+            }
+            if !eos.contains(&t) {
+                eos.push(t);
+            }
+        }
         Ok(Self {
-            eos: spec.special.eos.clone(),
+            eos,
             vocab: spec.vocab_size,
             encoder: EncodeCache::new(cfg.encoder_cache_bytes),
             model,

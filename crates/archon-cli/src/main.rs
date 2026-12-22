@@ -5,6 +5,7 @@ mod backends;
 mod bench;
 mod parity;
 mod probe;
+mod serve;
 
 use std::process::ExitCode;
 
@@ -26,6 +27,8 @@ enum Cmd {
     /// Benchmarks (serving load generator, report tables).
     #[command(subcommand)]
     Bench(bench::BenchCmd),
+    /// Serve a model over OpenAI- and Anthropic-compatible HTTP APIs.
+    Serve(Box<serve::ServeArgs>),
 }
 
 fn main() -> ExitCode {
@@ -34,6 +37,7 @@ fn main() -> ExitCode {
         Cmd::Probe(a) => probe::run(a),
         Cmd::Parity(a) => parity::run(a),
         Cmd::Bench(c) => bench::run(c),
+        Cmd::Serve(a) => serve::run(*a),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,

@@ -49,15 +49,8 @@ impl CheckpointRef {
     /// snapshot of `repo` at `revision` (`HF_HUB_CACHE`, `HF_HOME/hub`,
     /// `~/.cache/huggingface/hub`).
     pub fn locate(&self, file: &str) -> Option<PathBuf> {
-        let hub = std::env::var_os("HF_HUB_CACHE").map(PathBuf::from).or_else(|| {
-            let home = std::env::var_os("HF_HOME").map(PathBuf::from);
-            home.or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/huggingface")))
-                .map(|h| h.join("hub"))
-        });
-        let cached = match (hub, &self.repo, &self.revision) {
-            (Some(hub), Some(repo), Some(rev)) => {
-                Some(hub.join(format!("models--{}", repo.replace('/', "--"))).join("snapshots").join(rev))
-            }
+        let cached = match (&self.repo, &self.revision) {
+            (Some(repo), Some(rev)) => archon_models::checkpoint::hub_snapshot(repo, rev),
             _ => None,
         };
         [Some(self.path.clone()), cached].into_iter().flatten().find(|d| d.join(file).is_file())

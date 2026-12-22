@@ -1,0 +1,209 @@
+//! `archon serve`: the OpenAI/Anthropic-compatible server over one engine.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use archon_core::{Backend, DType, Media, RgbImage};
+use archon_engine::{EngineConfig, EngineHandle, MediaItem, Request, SamplingParams};
+use archon_models::{GenerationConfig, LoadOptions, ProcessorOptions};
+use archon_server::{AppState, MediaPolicy, SamplingDefaults, ServerConfig};
+use archon_tokenizer::RenderOptions;
+use clap::{Args, ValueEnum};
+use serde_json::json;
+
+use crate::backends::{BackendKind, WithBackend, dispatch};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Precision {
+    Bf16,
+    F16,
+    F32,
+}
+
+impl From<Precision> for DType {
+    fn from(p: Precision) -> Self {
+        match p {
+            Precision::Bf16 => DType::BF16,
+            Precision::F16 => DType::F16,
+            Precision::F32 => DType::F32,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum GenerationDefaults {
+    /// Sampling defaults and extra eos ids from `generation_config.json`.
+    Auto,
+    /// OpenAI defaults (temperature 1, top_p 1) and the model config's eos.
+    None,
+}
+
+#[derive(Args, Debug)]
+pub struct ServeArgs {
+    /// Checkpoint directory, or an HF repo id already in the hub cache.
+    #[arg(long)]
+    model: String,
+    #[arg(long, value_enum, default_value_t = BackendKind::Mlx)]
+    backend: BackendKind,
+    /// Compute dtype of unquantized weights and activations.
+    #[arg(long, value_enum, default_value_t = Precision::Bf16)]
+    dtype: Precision,
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    #[arg(long, default_value_t = 8000)]
+    port: u16,
+    /// Model id reported by the API (default: --model).
+    #[arg(long)]
+    served_model_name: Option<String>,
+    /// Required as `Authorization: Bearer` or `x-api-key` on API routes.
+    #[arg(long)]
+    api_key: Option<String>,
+    #[arg(long, default_value_t = 16)]
+    max_num_seqs: usize,
+    /// KV pool size.
+    #[arg(long, default_value_t = 2.0)]
+    kv_cache_gib: f64,
+    /// Tokens per engine step (decodes + prefill chunks).
+    #[arg(long, default_value_t = 2048)]
+    max_batched_tokens: usize,
+    /// Longest request, prompt + output (default and cap: the KV pool).
+    #[arg(long)]
+    max_model_len: Option<usize>,
+    #[arg(long, default_value_t = 16)]
+    block_size: usize,
+    /// Media embedding rows encoded per step.
+    #[arg(long, default_value_t = 2048)]
+    max_encoder_tokens: usize,
+    /// Encoder output cache (0 disables it).
+    #[arg(long, default_value_t = 512)]
+    encoder_cache_mib: usize,
+    #[arg(long)]
+    no_prefix_caching: bool,
+    /// Sampling seed of requests without one.
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    #[arg(long, value_enum, default_value_t = GenerationDefaults::Auto)]
+    generation_config: GenerationDefaults,
+    /// Let requests reference http(s) media (off: SSRF).
+    #[arg(long)]
+    allow_remote_media: bool,
+    /// Let requests reference local files under this directory.
+    #[arg(long)]
+    allowed_local_media_path: Option<PathBuf>,
+    /// Skip the startup request that compiles the kernels.
+    #[arg(long)]
+    no_warmup: bool,
+}
+
+pub fn run(a: ServeArgs) -> Result<()> {
+    dispatch(a.backend, false, Serve(a))
+}
+
+struct Serve(ServeArgs);
+
+impl WithBackend for Serve {
+    type Output = Result<()>;
+    fn run<B: Backend>(self) -> Result<()> {
+        serve::<B>(self.0)
+    }
+}
+
+fn serve<B: Backend>(a: ServeArgs) -> Result<()> {
+    let dir = archon_models::checkpoint::resolve(&a.model)?;
+    let generation = match a.generation_config {
+        GenerationDefaults::Auto => GenerationConfig::read(&dir)?,
+        GenerationDefaults::None => GenerationConfig::default(),
+    };
+    if generation.repetition_penalty.is_some_and(|p| p != 1.0) {
+        eprintln!("warning: generation_config repetition_penalty is not implemented and is ignored");
+    }
+    let processor = Arc::new(archon_models::load_processor(&dir, &ProcessorOptions::default())?);
+    let cfg = EngineConfig {
+        block_size: a.block_size,
+        kv_cache_bytes: (a.kv_cache_gib * (1u64 << 30) as f64) as usize,
+        max_num_seqs: a.max_num_seqs,
+        max_batched_tokens: a.max_batched_tokens,
+        max_model_len: a.max_model_len,
+        max_encoder_tokens: a.max_encoder_tokens,
+        encoder_cache_bytes: a.encoder_cache_mib << 20,
+        prefix_caching: !a.no_prefix_caching,
+        seed: a.seed,
+        extra_eos: generation.eos_token_ids.clone(),
+        ..EngineConfig::default()
+    };
+    let t0 = Instant::now();
+    let opts = LoadOptions { dtype: a.dtype.into() };
+    let load_dir = dir.clone();
+    let engine = EngineHandle::spawn::<B, _>(cfg, move || archon_models::load::<B>(&load_dir, &opts).map(Arc::from))?;
+    let info = engine.info();
+    eprintln!(
+        "loaded {} ({}, {:?}) in {:.1}s: max_model_len {}, {} KV blocks x {} tokens, eos {:?}",
+        dir.display(),
+        info.model_type,
+        a.backend,
+        t0.elapsed().as_secs_f64(),
+        info.max_model_len,
+        info.num_blocks,
+        info.block_size,
+        info.eos,
+    );
+    if !a.no_warmup {
+        let t = Instant::now();
+        warmup(&engine, &processor)?;
+        eprintln!("warmed up in {:.1}s", t.elapsed().as_secs_f64());
+    }
+
+    let mut media = MediaPolicy { allow_remote: a.allow_remote_media, ..MediaPolicy::default() };
+    if let Some(root) = &a.allowed_local_media_path {
+        media =
+            media.with_local_root(root).with_context(|| format!("--allowed-local-media-path {}", root.display()))?;
+    }
+    let config = ServerConfig {
+        model_name: a.served_model_name.unwrap_or(a.model),
+        api_key: a.api_key,
+        media,
+        defaults: SamplingDefaults::from_generation_config(&generation),
+        ..ServerConfig::default()
+    };
+    let state = AppState::new(engine, processor, config)?;
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind((a.host.as_str(), a.port))
+            .await
+            .with_context(|| format!("binding {}:{}", a.host, a.port))?;
+        eprintln!("serving {} on http://{}", state.config.model_name, listener.local_addr()?);
+        archon_server::serve(listener, state, shutdown_signal()).await?;
+        eprintln!("stopped");
+        Ok(())
+    })
+}
+
+/// One small image request, so the first client does not pay for kernel
+/// compilation.
+fn warmup(engine: &EngineHandle, processor: &archon_models::Processor) -> Result<()> {
+    let image = RgbImage::new(224, 224, vec![127; 224 * 224 * 3])?;
+    let messages = json!([{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "hi"}]}]);
+    let render = RenderOptions { add_generation_prompt: true, ..Default::default() };
+    let prompt = processor.prepare(&messages, &render, &[Media::Image(image)])?;
+    let media = prompt.media.into_iter().map(|m| MediaItem::new(m.input)).collect();
+    let mut req = Request::new(prompt.ids, media, SamplingParams::greedy(2));
+    req.cache_salt = Some("archon-warmup".into());
+    engine.submit(req).blocking_collect()?;
+    Ok(())
+}
+
+/// Ctrl-C or SIGTERM starts a graceful shutdown; a second one exits at once.
+async fn shutdown_signal() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+    eprintln!("shutting down (again to force)");
+    tokio::spawn(async {
+        let _ = tokio::signal::ctrl_c().await;
+        std::process::exit(130);
+    });
+}

@@ -324,6 +324,53 @@ processor requests, 112 checks): `qwen3-vl-4b-l4` 1.6e-5,
 `qwen3-vl-4b-4bit-l4` 1.1e-5, `qwen3-vl-4b-4bit-full` (all 36 layers)
 4.0e-5, no token flips.
 
+## 2e. Serving (`archon-server`, `archon serve`)
+
+One `EngineHandle` behind axum: `POST /v1/chat/completions` (OpenAI, plus
+vLLM's `top_k`, `min_p`, `min_tokens`, `stop_token_ids`, `ignore_eos`,
+`return_token_ids`, `skip_special_tokens`, `include_stop_str_in_output`,
+`continue_final_message`, `chat_template_kwargs`, `cache_salt`),
+`POST /v1/messages` and `/v1/messages/count_tokens` (Anthropic),
+`/v1/models`, `/tokenize`, `/detokenize`, and the open `/health`, `/version`,
+`/metrics`. Both APIs map onto one template-form conversation and one text
+pipeline (`generate.rs`), so they agree token for token.
+
+- **Prompt**: the processor's ids for the conversation (§2b) — `/tokenize`
+  and `prompt_token_ids` return exactly what the engine runs.
+- **Output** per token: `Detokenizer` → `StopMatcher` → `ToolCallSplitter`
+  (hermes). Stop ids and eos end the text without entering it (unless
+  `include_stop_str_in_output`); a stop string aborts the engine request and
+  tokens produced after the match are not reported. `n` choices use
+  `seed + i`. Streaming and non-streaming fold the same pieces.
+- **Accounting (fail closed, 500 on violation)**: engine `prompt_tokens` ==
+  prompt length; reported `completion_tokens` == tokens reported to the
+  client (`token_ids`, logprob entries); a `Stop(t)` finish ends with `t`;
+  every logprob finite and ≤ 0.
+- **Rejected with 400, never ignored**: presence/frequency/repetition
+  penalties, non-text `response_format`, guided decoding, forced tool choice
+  (`required`, a named function, Anthropic `any`/`tool`), server tools,
+  `best_of`/beam search, `echo`, audio input/output, video files (frames are
+  accepted: `{"type": "video", "video": [urls], "fps"}`), `top_logprobs`
+  without `logprobs`, `max_tokens` beyond the model length.
+- **Media policy**: `data:` URLs always; local paths only under
+  `--allowed-local-media-path` (after resolving symlinks); http(s) only with
+  `--allow-remote-media`; every item size-capped (32 MiB) and decoded off the
+  async runtime.
+- **Lifecycle**: a client that disconnects aborts its requests (their KV is
+  released). Each completed generation is offered to an `InteractionSink`
+  (prompt ids, media hashes, output tokens and logprobs) — the RL runtime's
+  recording hook.
+- **Auth**: with `--api-key`, API routes need `Authorization: Bearer` or
+  `x-api-key` (compared in constant time); errors use the route's dialect.
+
+Checked by `crates/archon-server/tests/server.rs` (real HTTP, reference
+backend, tiny fixture): prompt ids == processor ids and output ids /
+logprobs == a direct engine run; stream == non-stream (`n` = 2, sampled);
+seeded choices reproducible and choice `i` == the single request with
+`seed + i`; stop ids / strings (both modes); Anthropic stream and non-stream
+== the OpenAI form; 15 fail-closed cases; auth; disconnect frees the engine;
+the sink sees exactly the served tokens and logprobs.
+
 ## 3. MLX precision policy
 
 MLX ≥ 0.33 runs float32 matmuls in TF32 on Neural-Accelerator (NAX) GPUs by
@@ -361,8 +408,6 @@ make a suite fail on the check that names it.
 - **On-policy exactness (M2)**: in exact mode, the training forward's
   logprobs equal the sampler's behavior logprobs bit for bit for the same
   policy version (batch-invariant kernels, shared reduction order).
-- **Proxy contract (M1.5)**: prompt ids == chat-template ids (the processor
-  side is §2b), output ids == logprob ids, usage counts aligned, fail closed.
 - **RL contract (M3)**: loss / advantage / truncation / version-filter cases
   ported from v0.2.
 - **Reproducibility**: exact mode, same seed → byte-identical trajectories

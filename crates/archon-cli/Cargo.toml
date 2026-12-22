@@ -1,6 +1,6 @@
 [package]
 name = "archon-cli"
-description = "The archon command line: probe, parity, bench (later serve, train)"
+description = "The archon command line: probe, parity, bench, serve (later train)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,11 @@ archon-bench.workspace = true
 archon-conformance.workspace = true
 archon-reference.workspace = true
 archon-mlx.workspace = true
+archon-engine.workspace = true
+archon-models.workspace = true
+archon-server.workspace = true
+archon-tokenizer.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["net", "signal"] }

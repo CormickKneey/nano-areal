@@ -25,6 +25,9 @@ pub struct EngineConfig {
     /// Sampling seed of requests that bring none: request `k` (in arrival
     /// order) gets a seed derived from `(seed, k)`.
     pub seed: u64,
+    /// Eos tokens beyond the model config's (e.g. `generation_config.json`'s);
+    /// like those they end a request unless it sets `ignore_eos`.
+    pub extra_eos: Vec<u32>,
     /// A deliberate bug for the conformance flaw tests.
     #[cfg(feature = "flaws")]
     #[doc(hidden)]
@@ -44,6 +47,7 @@ impl Default for EngineConfig {
             encoder_cache_bytes: 512 << 20,
             prefix_caching: true,
             seed: 0,
+            extra_eos: Vec::new(),
             #[cfg(feature = "flaws")]
             flaw: Flaw::None,
         }

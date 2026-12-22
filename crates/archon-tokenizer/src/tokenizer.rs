@@ -55,6 +55,19 @@ impl Tokenizer {
         self.inner.id_to_token(id)
     }
 
+    /// The bytes token `id` contributes to decoded text (special tokens
+    /// kept): byte-level vocab entries map back through GPT-2's byte table,
+    /// added tokens are their literal text, other decoders decode the id
+    /// alone. `None` outside the vocabulary.
+    pub fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        let token = self.inner.id_to_token(id)?;
+        if matches!(self.inner.get_decoder(), Some(tokenizers::decoders::Decoder::ByteLevel(_))) {
+            let bytes = token.chars().map(gpt2_byte).collect::<Option<Vec<u8>>>();
+            return Some(bytes.unwrap_or_else(|| token.into_bytes()));
+        }
+        self.decode(&[id], false).ok().map(String::into_bytes)
+    }
+
     /// Vocabulary size including added tokens.
     pub fn vocab_size(&self) -> usize {
         self.inner.get_vocab_size(true)
@@ -62,5 +75,36 @@ impl Tokenizer {
 
     pub fn inner(&self) -> &tokenizers::Tokenizer {
         &self.inner
+    }
+}
+
+fn gpt2_printable(b: u8) -> bool {
+    matches!(b, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF)
+}
+
+/// Inverse of GPT-2's `bytes_to_unicode`: printable bytes map to the same
+/// code point, the other 68 to `256 + n` in byte order.
+fn gpt2_byte(c: char) -> Option<u8> {
+    let c = c as u32;
+    if c < 256 {
+        return gpt2_printable(c as u8).then_some(c as u8);
+    }
+    (0..=255u8).filter(|&b| !gpt2_printable(b)).nth((c - 256) as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_bytes_reassemble_the_decoded_text() {
+        let tok = Tokenizer::from_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/tiny-qwen3-vl")).unwrap();
+        let text = "a é\n世<|im_end|><tool_call>";
+        let ids = tok.encode(text).unwrap();
+        let bytes: Vec<u8> = ids.iter().flat_map(|&i| tok.token_bytes(i).unwrap()).collect();
+        assert_eq!(String::from_utf8(bytes).unwrap(), text);
+        assert_eq!(tok.token_bytes(b'\n'.into()), Some(vec![b'\n']));
+        assert_eq!(tok.token_bytes(100_000), None);
+        assert_eq!((0..=255).filter_map(|b: u32| gpt2_byte(char::from_u32(b + 256).unwrap())).count(), 68);
     }
 }
