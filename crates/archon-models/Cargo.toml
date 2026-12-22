@@ -1,0 +1,16 @@
+[package]
+name = "archon-models"
+description = "Model families implementing archon_core::Model, plus the HF model_type registry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+archon-core.workspace = true
+archon-nn.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+archon-reference.workspace = true

@@ -1,0 +1,118 @@
+{
+  "family": "qwen3_vl",
+  "seed": 20261222,
+  "generator": {
+    "script": "tools/fixtures/gen_fixtures.py",
+    "transformers": "5.27.1",
+    "torch": "2.16.0",
+    "numpy": "2.5.5",
+    "python": "3.13.7",
+    "attn_implementation": "eager",
+    "dtype": "float32"
+  },
+  "tokens": {
+    "vision_start": 498,
+    "vision_end": 499,
+    "image": 500,
+    "video": 501
+  },
+  "cases": [
+    {
+      "name": "text",
+      "file": "case_text.safetensors",
+      "prompt_len": 17,
+      "total_len": 20,
+      "media": []
+    },
+    {
+      "name": "image",
+      "file": "case_image.safetensors",
+      "prompt_len": 38,
+      "total_len": 41,
+      "media": [
+        {
+          "modality": "image",
+          "grid": [
+            1,
+            8,
+            12
+          ]
+        }
+      ]
+    },
+    {
+      "name": "two_images",
+      "file": "case_two_images.safetensors",
+      "prompt_len": 35,
+      "total_len": 38,
+      "media": [
+        {
+          "modality": "image",
+          "grid": [
+            1,
+            4,
+            4
+          ]
+        },
+        {
+          "modality": "image",
+          "grid": [
+            1,
+            6,
+            10
+          ]
+        }
+      ]
+    },
+    {
+      "name": "video",
+      "file": "case_video.safetensors",
+      "prompt_len": 30,
+      "total_len": 33,
+      "media": [
+        {
+          "modality": "video",
+          "grid": [
+            2,
+            4,
+            6
+          ]
+        }
+      ]
+    },
+    {
+      "name": "image_video",
+      "file": "case_image_video.safetensors",
+      "prompt_len": 35,
+      "total_len": 38,
+      "media": [
+        {
+          "modality": "image",
+          "grid": [
+            1,
+            4,
+            8
+          ]
+        },
+        {
+          "modality": "video",
+          "grid": [
+            2,
+            4,
+            4
+          ]
+        }
+      ]
+    }
+  ],
+  "sha256": {
+    "case_image.safetensors": "c312255e8e73db965a1dfd20ee4b38a992409164610035c7c85b7d6135d64328",
+    "case_image_video.safetensors": "c62655162e803dcd1a7a277b81516493b62f7dc92015ad3740394538e04afaac",
+    "case_text.safetensors": "946547b82e3317da1911117d6343aed30f474b045abeaefebabcbcb76e865db1",
+    "case_two_images.safetensors": "70c61227ec05dc610a9618b9168e8dd0d19bc93ecc4971da399b8488d6c435e3",
+    "case_video.safetensors": "c2d1001dc25ff6a50744aedfdb90f7878880a2e13d46070b20e0e07ef7372e59",
+    "config.json": "d4e5af9ef3a1635043611568ab51271c5630173154e7cdd10eb6898ad38b82c9",
+    "generation_config.json": "4f9f2d98ecd5268bdfd3aaa1dd19cb5197e6b8543b71343d515ae759bcaffa3a",
+    "model.safetensors": "88e200e3aba6b95a1124842b792afae7cef99e17f439aecc6ef8100e963613b1"
+  }
+}

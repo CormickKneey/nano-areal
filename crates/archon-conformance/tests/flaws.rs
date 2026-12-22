@@ -1,0 +1,174 @@
+//! Deliberately broken implementations must be caught (rattle's `tests/flaws`).
+//! If one of these starts passing, a suite has lost its teeth.
+
+use archon_conformance::model::{FixtureTol, check_model};
+use archon_conformance::{Report, backend, fixture_dir, model};
+use archon_core::{AttnMask, Backend, BinaryOp, DType, HostData, ReduceOp, Result, SafetensorsStore, UnaryOp};
+use archon_models::LoadOptions;
+use archon_reference::{CpuTensor, Reference};
+
+const NO_CAUSAL: u8 = 1;
+const SEGMENTS_AS_NONE: u8 = 2;
+const ROPE_NO_ROTATE: u8 = 3;
+const BF16_TRUNCATE: u8 = 4;
+
+/// `Reference` with flaw `K` injected.
+#[derive(Copy, Clone, Default, Debug)]
+struct Flawed<const K: u8>;
+
+impl<const K: u8> Backend for Flawed<K> {
+    type Tensor = CpuTensor;
+    const NAME: &'static str = "flawed";
+
+    fn from_host(data: HostData<'_>, shape: &[usize]) -> Result<CpuTensor> {
+        Reference::from_host(data, shape)
+    }
+    fn to_host_f32(t: &CpuTensor) -> Result<Vec<f32>> {
+        Reference::to_host_f32(t)
+    }
+    fn to_host_i32(t: &CpuTensor) -> Result<Vec<i32>> {
+        Reference::to_host_i32(t)
+    }
+    fn shape(t: &CpuTensor) -> Vec<usize> {
+        Reference::shape(t)
+    }
+    fn dtype(t: &CpuTensor) -> DType {
+        Reference::dtype(t)
+    }
+    fn full(shape: &[usize], value: f64, dtype: DType) -> Result<CpuTensor> {
+        Reference::full(shape, value, dtype)
+    }
+    fn cast(t: &CpuTensor, dtype: DType) -> Result<CpuTensor> {
+        if K == BF16_TRUNCATE && dtype == DType::BF16 && t.dtype() == DType::F32 {
+            let v: Vec<f32> =
+                Reference::to_host_f32(t)?.iter().map(|x| f32::from_bits(x.to_bits() & 0xFFFF_0000)).collect();
+            return Reference::cast(&Reference::from_host(HostData::F32(&v), t.shape())?, dtype);
+        }
+        Reference::cast(t, dtype)
+    }
+    fn reshape(t: &CpuTensor, shape: &[usize]) -> Result<CpuTensor> {
+        Reference::reshape(t, shape)
+    }
+    fn permute(t: &CpuTensor, axes: &[usize]) -> Result<CpuTensor> {
+        Reference::permute(t, axes)
+    }
+    fn slice(t: &CpuTensor, axis: usize, start: usize, end: usize) -> Result<CpuTensor> {
+        Reference::slice(t, axis, start, end)
+    }
+    fn concat(ts: &[&CpuTensor], axis: usize) -> Result<CpuTensor> {
+        Reference::concat(ts, axis)
+    }
+    fn broadcast_to(t: &CpuTensor, shape: &[usize]) -> Result<CpuTensor> {
+        Reference::broadcast_to(t, shape)
+    }
+    fn unary(op: UnaryOp, t: &CpuTensor) -> Result<CpuTensor> {
+        Reference::unary(op, t)
+    }
+    fn binary(op: BinaryOp, a: &CpuTensor, b: &CpuTensor) -> Result<CpuTensor> {
+        Reference::binary(op, a, b)
+    }
+    fn reduce(op: ReduceOp, t: &CpuTensor, axis: usize, keepdim: bool) -> Result<CpuTensor> {
+        Reference::reduce(op, t, axis, keepdim)
+    }
+    fn matmul(a: &CpuTensor, b: &CpuTensor) -> Result<CpuTensor> {
+        Reference::matmul(a, b)
+    }
+    fn gather(table: &CpuTensor, ids: &CpuTensor) -> Result<CpuTensor> {
+        Reference::gather(table, ids)
+    }
+    fn softmax(t: &CpuTensor, axis: usize) -> Result<CpuTensor> {
+        Reference::softmax(t, axis)
+    }
+    fn linear(x: &CpuTensor, w: &CpuTensor, b: Option<&CpuTensor>) -> Result<CpuTensor> {
+        Reference::linear(x, w, b)
+    }
+    fn rms_norm(x: &CpuTensor, w: &CpuTensor, eps: f32) -> Result<CpuTensor> {
+        Reference::rms_norm(x, w, eps)
+    }
+    fn layer_norm(x: &CpuTensor, w: Option<&CpuTensor>, b: Option<&CpuTensor>, eps: f32) -> Result<CpuTensor> {
+        Reference::layer_norm(x, w, b, eps)
+    }
+    fn rope(x: &CpuTensor, cos: &CpuTensor, sin: &CpuTensor) -> Result<CpuTensor> {
+        if K == ROPE_NO_ROTATE {
+            let a = Reference::binary(BinaryOp::Mul, x, cos)?;
+            return Reference::binary(BinaryOp::Add, &a, &Reference::binary(BinaryOp::Mul, x, sin)?);
+        }
+        Reference::rope(x, cos, sin)
+    }
+    fn sdpa(q: &CpuTensor, k: &CpuTensor, v: &CpuTensor, scale: f32, mask: AttnMask<'_>) -> Result<CpuTensor> {
+        let mask = match mask {
+            AttnMask::Causal if K == NO_CAUSAL => AttnMask::None,
+            AttnMask::Segments(_) if K == SEGMENTS_AS_NONE => AttnMask::None,
+            m => m,
+        };
+        Reference::sdpa(q, k, v, scale, mask)
+    }
+}
+
+#[track_caller]
+fn assert_caught(report: &Report, check: &str) {
+    assert!(!report.is_ok(), "flaw slipped through:\n{}", report.details());
+    assert!(report.has_failure(check), "expected a failing `{check}` check:\n{report}");
+}
+
+fn fixture<B: Backend>() -> Report {
+    model::check_fixture::<B>(fixture_dir("tiny-qwen3-vl")).expect("fixture run")
+}
+
+#[test]
+fn backend_suite_catches_operator_flaws() {
+    assert_caught(&backend::check_all::<Flawed<NO_CAUSAL>>(), "Causal");
+    assert_caught(&backend::check_all::<Flawed<SEGMENTS_AS_NONE>>(), "Segments");
+    assert_caught(&backend::check_all::<Flawed<ROPE_NO_ROTATE>>(), "rope");
+    assert_caught(&backend::check_all::<Flawed<BF16_TRUNCATE>>(), "cast f32->bf16");
+}
+
+#[test]
+fn fixture_suite_catches_non_causal_text_attention() {
+    assert_caught(&fixture::<Flawed<NO_CAUSAL>>(), "logits full");
+}
+
+#[test]
+fn fixture_suite_catches_cross_frame_vision_attention() {
+    assert_caught(&fixture::<Flawed<SEGMENTS_AS_NONE>>(), "video: media 0 embeds");
+}
+
+#[test]
+fn fixture_suite_catches_missing_rotation() {
+    assert_caught(&fixture::<Flawed<ROPE_NO_ROTATE>>(), "logits");
+}
+
+/// Load the fixture checkpoint with an edited config.
+fn mutated(edit: impl FnOnce(&mut serde_json::Value)) -> Report {
+    let dir = fixture_dir("tiny-qwen3-vl");
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    edit(&mut cfg);
+    let store = SafetensorsStore::open(&dir).unwrap();
+    let model =
+        archon_models::load_source::<Reference>(&cfg.to_string(), &store, &LoadOptions { dtype: DType::F32 }).unwrap();
+    check_model(&dir, model.as_ref(), FixtureTol::F32).unwrap()
+}
+
+#[test]
+fn fixture_suite_catches_collapsed_mrope() {
+    // M-RoPE collapsed to 1-D (every frequency on the temporal axis). Smaller
+    // section edits such as [8, 4, 4] only move frequencies j >= 12, which at
+    // theta = 5e6 rotate < 1e-5 rad per position: below f32 noise at fixture
+    // lengths (measured logit change ~5e-6), so they are not a testable flaw.
+    let report = mutated(|c| c["text_config"]["rope_parameters"]["mrope_section"] = serde_json::json!([16, 0, 0]));
+    assert_caught(&report, "image: logits full");
+}
+
+#[test]
+fn fixture_suite_catches_missing_deepstack() {
+    let report = mutated(|c| c["vision_config"]["deepstack_visual_indexes"] = serde_json::json!([]));
+    assert_caught(&report, "deepstack");
+    assert_caught(&report, "image: logits full");
+}
+
+#[test]
+fn fixture_suite_catches_wrong_rope_theta() {
+    let report = mutated(|c| c["text_config"]["rope_parameters"]["rope_theta"] = serde_json::json!(10000.0));
+    assert_caught(&report, "text: logits full");
+}

@@ -1,0 +1,12 @@
+[package]
+name = "archon-mlx-sys"
+description = "Raw FFI bindings to mlx-c (MLX built from the pinned third_party/ submodules)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+links = "mlxc"
+
+[build-dependencies]
+bindgen = "0.72"
+cmake = "0.1"

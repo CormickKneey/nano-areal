@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.3.0-dev"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+repository = "https://github.com/CormickKneey/nano-areal"
+
+[workspace.dependencies]
+archon-core = { path = "crates/archon-core" }
+archon-models = { path = "crates/archon-models" }
+archon-reference = { path = "crates/archon-reference" }
+archon-mlx-sys = { path = "crates/archon-mlx-sys" }
+archon-mlx = { path = "crates/archon-mlx" }
+archon-nn = { path = "crates/archon-nn" }
+archon-conformance = { path = "crates/archon-conformance" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+safetensors = "0.6"
+half = { version = "2", features = ["bytemuck"] }
+bytemuck = "1"
+sha2 = "0.10"
+clap = { version = "4", features = ["derive"] }
+proptest = "1"
+memmap2 = "0.9"
+libm = "0.2"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+debug = "line-tables-only"

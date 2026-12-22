@@ -1,0 +1,536 @@
+//! Operator conformance: every `Backend` method against `archon-reference`.
+//!
+//! Cases are data ([`Case`] = [`Op`] + host inputs + tolerance), generated from
+//! a seed, so the same list runs on the oracle and on the backend under test.
+//! Inputs may be uploaded as permuted (non-contiguous) views to exercise
+//! stride handling.
+
+use archon_core::{AttnMask, Backend, BinaryOp, DType, HostData, ReduceOp, Result, UnaryOp};
+use archon_reference::Reference;
+
+use crate::{Composed, Report, Rng, Tol};
+
+pub const EXACT: Tol = Tol::new(0.0, 0.0);
+const FLOATS: [DType; 3] = [DType::F32, DType::BF16, DType::F16];
+
+/// Elementwise tolerance for results in `dtype`: about two ulps, plus an
+/// absolute floor for cancellation in composed ops.
+pub fn tol_for(dtype: DType) -> Tol {
+    match dtype {
+        DType::F32 => Tol::new(2e-5, 2e-5),
+        DType::BF16 => Tol::new(3e-2, 1.6e-2),
+        DType::F16 => Tol::new(4e-3, 2e-3),
+        _ => EXACT,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mask {
+    None,
+    Causal,
+    Segments(Vec<usize>),
+}
+
+impl Mask {
+    fn as_mask(&self) -> AttnMask<'_> {
+        match self {
+            Mask::None => AttnMask::None,
+            Mask::Causal => AttnMask::Causal,
+            Mask::Segments(cu) => AttnMask::Segments(cu),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    Full {
+        shape: Vec<usize>,
+        value: f64,
+        dtype: DType,
+    },
+    Cast(DType),
+    Reshape(Vec<usize>),
+    Permute(Vec<usize>),
+    Slice {
+        axis: usize,
+        start: usize,
+        end: usize,
+    },
+    Concat(usize),
+    BroadcastTo(Vec<usize>),
+    Unary(UnaryOp),
+    Binary(BinaryOp),
+    Reduce(ReduceOp, usize, bool),
+    Matmul,
+    Gather,
+    Softmax(usize),
+    /// Inputs `x, w[, b]`.
+    Linear,
+    RmsNorm(f32),
+    /// Inputs `x[, w][, b]`.
+    LayerNorm {
+        eps: f32,
+        weight: bool,
+        bias: bool,
+    },
+    Rope,
+    Sdpa {
+        scale: f32,
+        mask: Mask,
+    },
+}
+
+impl Op {
+    /// Operators with a default composition in `archon_core::Backend`.
+    pub fn is_fused(&self) -> bool {
+        matches!(self, Op::Softmax(_) | Op::Linear | Op::RmsNorm(_) | Op::LayerNorm { .. } | Op::Rope | Op::Sdpa { .. })
+    }
+}
+
+/// A host tensor uploaded as `dtype`; integers are carried exactly in `values`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Input {
+    pub shape: Vec<usize>,
+    pub values: Vec<f32>,
+    pub dtype: DType,
+    /// Permutation applied on device after upload (non-contiguous view).
+    pub view: Option<Vec<usize>>,
+}
+
+impl Input {
+    pub fn new(shape: &[usize], values: Vec<f32>, dtype: DType) -> Self {
+        Self { shape: shape.to_vec(), values, dtype, view: None }
+    }
+
+    /// Random values in `[lo, hi)`, rounded to integers for integer dtypes.
+    pub fn random(rng: &mut Rng, shape: &[usize], dtype: DType, lo: f32, hi: f32) -> Self {
+        let n = shape.iter().product();
+        let mut values = rng.vec(n, lo, hi);
+        if !dtype.is_float() {
+            values.iter_mut().for_each(|v| *v = v.floor());
+        }
+        Self::new(shape, values, dtype)
+    }
+
+    /// Store transposed by `perm` and permute back on device: the logical
+    /// tensor is `shape`, but the backend sees a strided view.
+    pub fn strided(mut self, perm: &[usize]) -> Self {
+        let rank = self.shape.len();
+        let mut inv = vec![0; rank];
+        for (i, &p) in perm.iter().enumerate() {
+            inv[p] = i;
+        }
+        let stored: Vec<usize> = perm.iter().map(|&p| self.shape[p]).collect();
+        let strides = archon_core::shape::strides(&self.shape);
+        let mut data = Vec::with_capacity(self.values.len());
+        let mut idx = vec![0usize; rank];
+        for _ in 0..self.values.len() {
+            let src: usize = (0..rank).map(|d| idx[inv[d]] * strides[d]).sum();
+            data.push(self.values[src]);
+            for d in (0..rank).rev() {
+                idx[d] += 1;
+                if idx[d] < stored[d] {
+                    break;
+                }
+                idx[d] = 0;
+            }
+        }
+        self.values = data;
+        self.shape = stored;
+        self.view = Some(inv);
+        self
+    }
+
+    fn upload<X: Backend>(&self) -> Result<X::Tensor> {
+        let t = match self.dtype {
+            DType::I32 => {
+                X::from_host(HostData::I32(&self.values.iter().map(|&v| v as i32).collect::<Vec<_>>()), &self.shape)?
+            }
+            DType::U32 => {
+                X::from_host(HostData::U32(&self.values.iter().map(|&v| v as u32).collect::<Vec<_>>()), &self.shape)?
+            }
+            DType::F32 => X::from_host(HostData::F32(&self.values), &self.shape)?,
+            dt => X::cast(&X::from_host(HostData::F32(&self.values), &self.shape)?, dt)?,
+        };
+        match &self.view {
+            Some(p) => X::permute(&t, p),
+            None => Ok(t),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Case {
+    pub name: String,
+    pub op: Op,
+    pub inputs: Vec<Input>,
+    pub tol: Tol,
+}
+
+/// Run one operator on backend `X`.
+pub fn apply<X: Backend>(op: &Op, ins: &[X::Tensor]) -> Result<X::Tensor> {
+    match op {
+        Op::Full { shape, value, dtype } => X::full(shape, *value, *dtype),
+        Op::Cast(dt) => X::cast(&ins[0], *dt),
+        Op::Reshape(s) => X::reshape(&ins[0], s),
+        Op::Permute(p) => X::permute(&ins[0], p),
+        Op::Slice { axis, start, end } => X::slice(&ins[0], *axis, *start, *end),
+        Op::Concat(axis) => X::concat(&ins.iter().collect::<Vec<_>>(), *axis),
+        Op::BroadcastTo(s) => X::broadcast_to(&ins[0], s),
+        Op::Unary(u) => X::unary(*u, &ins[0]),
+        Op::Binary(b) => X::binary(*b, &ins[0], &ins[1]),
+        Op::Reduce(r, axis, keep) => X::reduce(*r, &ins[0], *axis, *keep),
+        Op::Matmul => X::matmul(&ins[0], &ins[1]),
+        Op::Gather => X::gather(&ins[0], &ins[1]),
+        Op::Softmax(axis) => X::softmax(&ins[0], *axis),
+        Op::Linear => X::linear(&ins[0], &ins[1], ins.get(2)),
+        Op::RmsNorm(eps) => X::rms_norm(&ins[0], &ins[1], *eps),
+        Op::LayerNorm { eps, weight, bias } => {
+            let w = weight.then(|| &ins[1]);
+            let b = bias.then(|| &ins[1 + *weight as usize]);
+            X::layer_norm(&ins[0], w, b, *eps)
+        }
+        Op::Rope => X::rope(&ins[0], &ins[1], &ins[2]),
+        Op::Sdpa { scale, mask } => X::sdpa(&ins[0], &ins[1], &ins[2], *scale, mask.as_mask()),
+    }
+}
+
+/// Output of a case on backend `X`: shape, dtype and values as f32.
+pub fn run<X: Backend>(case: &Case) -> Result<(Vec<usize>, DType, Vec<f32>)> {
+    let ins = case.inputs.iter().map(Input::upload::<X>).collect::<Result<Vec<_>>>()?;
+    let out = apply::<X>(&case.op, &ins)?;
+    X::eval(&[&out])?;
+    let dt = X::dtype(&out);
+    let values = if dt.is_float() {
+        X::to_host_f32(&out)?
+    } else {
+        X::to_host_i32(&out)?.into_iter().map(|v| v as f32).collect()
+    };
+    Ok((X::shape(&out), dt, values))
+}
+
+/// Compare `X` against the reference on `cases`.
+pub fn check_cases<X: Backend>(subject: &str, cases: &[Case]) -> Report {
+    let mut report = Report::new(subject);
+    for case in cases {
+        let want = match run::<Reference>(case) {
+            Ok(w) => w,
+            Err(e) => {
+                report.fail(&case.name, f32::INFINITY, case.tol, format!("reference failed: {e}"));
+                continue;
+            }
+        };
+        match run::<X>(case) {
+            Err(e) => report.fail(&case.name, f32::INFINITY, case.tol, format!("error: {e}")),
+            Ok((shape, dt, _)) if (&shape, dt) != (&want.0, want.1) => report.fail(
+                &case.name,
+                f32::INFINITY,
+                case.tol,
+                format!("got {shape:?}/{dt}, want {:?}/{}", want.0, want.1),
+            ),
+            Ok((_, _, got)) => report.compare(&case.name, &got, &want.2, case.tol),
+        }
+    }
+    report
+}
+
+/// The full operator suite for backend `B`: every case on `B`, and the fused
+/// cases again on [`Composed<B>`] (the default compositions over `B`'s primitives).
+pub fn check_all<B: Backend>() -> Report {
+    check_all_seeded::<B>(0x00A2_C0DE)
+}
+
+pub fn check_all_seeded<B: Backend>(seed: u64) -> Report {
+    let all = cases(seed);
+    let mut report = check_cases::<B>(B::NAME, &all);
+    let fused: Vec<Case> = all.into_iter().filter(|c| c.op.is_fused()).collect();
+    let composed = check_cases::<Composed<B>>(&format!("composed({})", B::NAME), &fused);
+    report.subject = format!("{} + {}", report.subject, composed.subject);
+    report.checks.extend(composed.checks.into_iter().map(|mut c| {
+        c.name = format!("composed: {}", c.name);
+        c
+    }));
+    report
+}
+
+fn case(name: String, op: Op, inputs: Vec<Input>, tol: Tol) -> Case {
+    Case { name, op, inputs, tol }
+}
+
+fn domain(op: UnaryOp) -> (f32, f32) {
+    match op {
+        UnaryOp::Log | UnaryOp::Sqrt | UnaryOp::Rsqrt => (0.05, 4.0),
+        _ => (-4.0, 4.0),
+    }
+}
+
+fn random_perm(rng: &mut Rng, rank: usize) -> Vec<usize> {
+    let mut p: Vec<usize> = (0..rank).collect();
+    while rank > 1 && p.iter().enumerate().all(|(i, &v)| i == v) {
+        rng.shuffle(&mut p);
+    }
+    p
+}
+
+/// The seeded case list (small shapes; the reference is a naive f64 CPU loop).
+pub fn cases(seed: u64) -> Vec<Case> {
+    let mut rng = Rng::new(seed);
+    let r = &mut rng;
+    let mut out = Vec::new();
+
+    // ---- creation / layout (exact) ------------------------------------------
+    for (shape, value, dt) in [
+        (vec![], 1.5, DType::F32),
+        (vec![2, 3], -0.25, DType::BF16),
+        (vec![3, 1, 2], 3.0, DType::F16),
+        (vec![4], 7.0, DType::I32),
+        (vec![2, 2], 5.0, DType::U32),
+    ] {
+        out.push(case(format!("full {dt} {shape:?}"), Op::Full { shape, value, dtype: dt }, vec![], EXACT));
+    }
+    for (from, to, lo, hi) in [
+        (DType::F32, DType::BF16, -8.0, 8.0),
+        (DType::F32, DType::F16, -8.0, 8.0),
+        (DType::BF16, DType::F32, -8.0, 8.0),
+        (DType::F16, DType::F32, -8.0, 8.0),
+        (DType::BF16, DType::F16, -8.0, 8.0),
+        (DType::F32, DType::I32, -20.0, 20.0),
+        (DType::I32, DType::F32, -1000.0, 1000.0),
+        (DType::U32, DType::I32, 0.0, 1000.0),
+    ] {
+        let shape = r.shape(2, 6);
+        out.push(case(
+            format!("cast {from}->{to} {shape:?}"),
+            Op::Cast(to),
+            vec![Input::random(r, &shape, from, lo, hi)],
+            EXACT,
+        ));
+    }
+    for dt in [DType::F32, DType::BF16, DType::I32] {
+        let shape = r.shape(3, 5);
+        let n: usize = shape.iter().product();
+        out.push(case(
+            format!("reshape {dt} {shape:?}"),
+            Op::Reshape(vec![n]),
+            vec![Input::random(r, &shape, dt, -4.0, 4.0)],
+            EXACT,
+        ));
+        let perm = random_perm(r, 3);
+        let strided = Input::random(r, &shape, dt, -4.0, 4.0).strided(&perm);
+        out.push(case(
+            format!("reshape strided {dt} {shape:?}"),
+            Op::Reshape(vec![shape[0], n / shape[0]]),
+            vec![strided],
+            EXACT,
+        ));
+        for rank in [2, 4] {
+            let shape = r.shape(rank, 4);
+            let perm = random_perm(r, rank);
+            out.push(case(
+                format!("permute {dt} {shape:?} {perm:?}"),
+                Op::Permute(perm),
+                vec![Input::random(r, &shape, dt, -4.0, 4.0)],
+                EXACT,
+            ));
+        }
+        for strided in [false, true] {
+            let shape = vec![r.range(2, 5), r.range(2, 6), r.range(2, 5)];
+            let axis = r.range(0, 3);
+            let start = r.range(0, shape[axis]);
+            let end = r.range(start + 1, shape[axis] + 1);
+            let mut inp = Input::random(r, &shape, dt, -4.0, 4.0);
+            if strided {
+                inp = inp.strided(&[2, 0, 1]);
+            }
+            out.push(case(
+                format!("slice{} {dt} {shape:?} axis {axis} {start}..{end}", if strided { " strided" } else { "" }),
+                Op::Slice { axis, start, end },
+                vec![inp],
+                EXACT,
+            ));
+        }
+        for axis in 0..3 {
+            let base = r.shape(3, 4);
+            let inputs = (0..r.range(2, 4))
+                .map(|_| {
+                    let mut s = base.clone();
+                    s[axis] = r.range(1, 4);
+                    Input::random(r, &s, dt, -4.0, 4.0)
+                })
+                .collect();
+            out.push(case(format!("concat {dt} axis {axis}"), Op::Concat(axis), inputs, EXACT));
+        }
+        for (from, to) in [(vec![], vec![2, 3]), (vec![3, 1, 4], vec![2, 3, 5, 4]), (vec![1, 4], vec![3, 4])] {
+            out.push(case(
+                format!("broadcast {dt} {from:?}->{to:?}"),
+                Op::BroadcastTo(to),
+                vec![Input::random(r, &from, dt, -4.0, 4.0)],
+                EXACT,
+            ));
+        }
+    }
+
+    // ---- elementwise ----------------------------------------------------------
+    for dt in FLOATS {
+        for op in UnaryOp::ALL {
+            let (lo, hi) = domain(op);
+            let rank = r.range(1, 4);
+            let shape = r.shape(rank, 6);
+            let exact = matches!(op, UnaryOp::Neg | UnaryOp::Abs);
+            out.push(case(
+                format!("{op:?} {dt} {shape:?}"),
+                Op::Unary(op),
+                vec![Input::random(r, &shape, dt, lo, hi)],
+                if exact { EXACT } else { tol_for(dt) },
+            ));
+        }
+        for op in BinaryOp::ALL {
+            let (m, n) = (r.range(1, 5), r.range(1, 6));
+            for (sa, sb) in
+                [(vec![m, n], vec![m, n]), (vec![2, m, n], vec![n]), (vec![m, n], vec![]), (vec![m, 1], vec![1, n])]
+            {
+                let a = Input::random(r, &sa, dt, -4.0, 4.0);
+                let mut b = Input::random(r, &sb, dt, 0.5, 2.0);
+                if op != BinaryOp::Div {
+                    b = Input::random(r, &sb, dt, -4.0, 4.0);
+                } else {
+                    b.values.iter_mut().for_each(|v| *v *= if r.unit() < 0.5 { -1.0 } else { 1.0 });
+                }
+                let exact = matches!(op, BinaryOp::Maximum | BinaryOp::Minimum);
+                out.push(case(
+                    format!("{op:?} {dt} {sa:?}x{sb:?}"),
+                    Op::Binary(op),
+                    vec![a, b],
+                    if exact { EXACT } else { tol_for(dt) },
+                ));
+            }
+        }
+        for op in [ReduceOp::Sum, ReduceOp::Mean, ReduceOp::Max] {
+            for strided in [false, true] {
+                let shape = r.shape(3, 6);
+                let axis = r.range(0, 3);
+                let keep = r.unit() < 0.5;
+                let mut inp = Input::random(r, &shape, dt, -4.0, 4.0);
+                if strided {
+                    inp = inp.strided(&[1, 2, 0]);
+                }
+                out.push(case(
+                    format!("{op:?}{} {dt} {shape:?} axis {axis} keep {keep}", if strided { " strided" } else { "" }),
+                    Op::Reduce(op, axis, keep),
+                    vec![inp],
+                    if op == ReduceOp::Max { EXACT } else { tol_for(dt) },
+                ));
+            }
+        }
+    }
+    for op in [BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul, BinaryOp::Maximum] {
+        let shape = r.shape(2, 5);
+        let ins = vec![
+            Input::random(r, &shape, DType::I32, -50.0, 50.0),
+            Input::random(r, &[shape[1]], DType::I32, -50.0, 50.0),
+        ];
+        out.push(case(format!("{op:?} i32 {shape:?}"), Op::Binary(op), ins, EXACT));
+    }
+
+    // ---- linear algebra / lookup ---------------------------------------------------
+    for dt in FLOATS {
+        let t = tol_for(dt);
+        let (m, k, n) = (r.range(1, 7), r.range(1, 33), r.range(1, 9));
+        let mm = |r: &mut Rng, sa: &[usize], sb: &[usize]| {
+            vec![Input::random(r, sa, dt, -1.0, 1.0), Input::random(r, sb, dt, -1.0, 1.0)]
+        };
+        out.push(case(format!("matmul {dt} ({m},{k})@({k},{n})"), Op::Matmul, mm(r, &[m, k], &[k, n]), t));
+        out.push(case(format!("matmul {dt} batch-broadcast"), Op::Matmul, mm(r, &[2, 1, m, k], &[3, k, n]), t));
+        let mut ins = mm(r, &[3, m, k], &[k, n]);
+        ins[1] = ins[1].clone().strided(&[1, 0]);
+        out.push(case(format!("matmul {dt} transposed rhs"), Op::Matmul, ins, t));
+
+        let (v, d) = (r.range(2, 12), r.range(1, 9));
+        for idt in [DType::I32, DType::U32] {
+            let rank = r.range(1, 3);
+            let ids_shape = r.shape(rank, 5);
+            let ins = vec![Input::random(r, &[v, d], dt, -4.0, 4.0), Input::random(r, &ids_shape, idt, 0.0, v as f32)];
+            out.push(case(format!("gather {dt} ids {idt} {ids_shape:?}"), Op::Gather, ins, EXACT));
+        }
+    }
+
+    // ---- fused ----------------------------------------------------------------
+    for dt in FLOATS {
+        let t = tol_for(dt);
+        let shape = r.shape(3, 7);
+        for axis in [2, 1] {
+            out.push(case(
+                format!("softmax {dt} {shape:?} axis {axis}"),
+                Op::Softmax(axis),
+                vec![Input::random(r, &shape, dt, -6.0, 6.0)],
+                t,
+            ));
+        }
+        for bias in [false, true] {
+            let (rows, i, o) = (r.range(1, 6), r.range(1, 33), r.range(1, 9));
+            let mut ins =
+                vec![Input::random(r, &[2, rows, i], dt, -1.0, 1.0), Input::random(r, &[o, i], dt, -1.0, 1.0)];
+            if bias {
+                ins.push(Input::random(r, &[o], dt, -1.0, 1.0));
+            }
+            out.push(case(format!("linear {dt} bias {bias}"), Op::Linear, ins, t));
+        }
+        let d = r.range(2, 17);
+        let rows = r.range(1, 5);
+        let x = Input::random(r, &[3, rows, d], dt, -3.0, 3.0);
+        out.push(case(
+            format!("rms_norm {dt} d {d}"),
+            Op::RmsNorm(1e-6),
+            vec![x.clone(), Input::random(r, &[d], dt, 0.5, 1.5)],
+            t,
+        ));
+        for (weight, bias) in [(true, true), (true, false), (false, false)] {
+            let mut ins = vec![x.clone()];
+            if weight {
+                ins.push(Input::random(r, &[d], dt, 0.5, 1.5));
+            }
+            if bias {
+                ins.push(Input::random(r, &[d], dt, -0.5, 0.5));
+            }
+            out.push(case(
+                format!("layer_norm {dt} w {weight} b {bias}"),
+                Op::LayerNorm { eps: 1e-6, weight, bias },
+                ins,
+                t,
+            ));
+        }
+        let (l, h, hd) = (r.range(1, 7), r.range(1, 4), 2 * r.range(1, 9));
+        let cs = |r: &mut Rng, s: &[usize]| Input::random(r, s, dt, -1.0, 1.0);
+        let ins = vec![Input::random(r, &[2, h, l, hd], dt, -2.0, 2.0), cs(r, &[l, hd]), cs(r, &[l, hd])];
+        out.push(case(format!("rope {dt} (B,H,L,D) x (L,D)"), Op::Rope, ins, t));
+        let ins = vec![Input::random(r, &[l, h, hd], dt, -2.0, 2.0), cs(r, &[l, 1, hd]), cs(r, &[l, 1, hd])];
+        out.push(case(format!("rope {dt} (L,H,D) x (L,1,D)"), Op::Rope, ins, t));
+
+        for (mask_kind, batch, rep) in [(0, 2, 1), (1, 1, 2), (1, 2, 3), (2, 1, 2)] {
+            let (hkv, d) = (r.range(1, 3), r.range(2, 17));
+            let s = r.range(2, 12);
+            let (l, mask) = match mask_kind {
+                0 => (r.range(1, 8), Mask::None),
+                1 => (r.range(1, s + 1), Mask::Causal),
+                _ => {
+                    let mut cu = vec![0];
+                    while *cu.last().unwrap() < s {
+                        let next = (cu.last().unwrap() + r.range(1, 5)).min(s);
+                        cu.push(next);
+                    }
+                    (s, Mask::Segments(cu))
+                }
+            };
+            let s = if mask_kind == 0 { r.range(1, 10) } else { s };
+            let qkv = |r: &mut Rng, h: usize, n: usize| Input::random(r, &[batch, h, n, d], dt, -2.0, 2.0);
+            let ins = vec![qkv(r, hkv * rep, l), qkv(r, hkv, s), qkv(r, hkv, s)];
+            out.push(case(
+                format!("sdpa {dt} b{batch} hq{} hkv{hkv} L{l} S{s} D{d} {mask:?}", hkv * rep),
+                Op::Sdpa { scale: (d as f32).powf(-0.5), mask },
+                ins,
+                t,
+            ));
+        }
+    }
+    out
+}

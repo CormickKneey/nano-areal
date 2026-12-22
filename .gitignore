@@ -25,3 +25,7 @@ codex-*.log
 codex-*-last.txt
 # Keep the authoritative tracked closeout if present
 !.codex-s1-s4-last.txt
+/target
+*.metallib
+/bench/out/
+/fixtures/hf/

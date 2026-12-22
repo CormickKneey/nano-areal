@@ -1,0 +1,14 @@
+[package]
+name = "archon-core"
+description = "Backend/model/weight contracts shared by every archon crate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+half.workspace = true
+memmap2.workspace = true

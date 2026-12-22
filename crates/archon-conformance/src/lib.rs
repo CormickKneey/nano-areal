@@ -1,0 +1,28 @@
+//! `archon-conformance`: the contracts a backend or model family must meet.
+//!
+//! * [`backend::check_all`] — every `Backend` operator, on seeded random
+//!   inputs across dtypes, against `archon-reference`.
+//! * [`model::check_fixture`] — a model family on a backend against HF golden
+//!   fixtures (layout, media encoders, full forward, incremental decode,
+//!   chunked prefill and packed multi-sequence batches).
+//! * [`Composed`] — runs a backend with only its primitives, so the default
+//!   fused-op compositions are checked too.
+//!
+//! A new backend crate adds one test:
+//! `archon_conformance::backend::check_all::<MyBackend>().assert_ok()`.
+
+pub mod backend;
+pub mod model;
+mod report;
+mod rng;
+mod wrap;
+
+pub use archon_core;
+pub use report::{Check, Report, Tol};
+pub use rng::Rng;
+pub use wrap::Composed;
+
+/// `fixtures/<name>` in this repository (golden fixtures are checked in).
+pub fn fixture_dir(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures").join(name)
+}

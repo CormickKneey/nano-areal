@@ -1,0 +1,19 @@
+[package]
+name = "archon-conformance"
+description = "Conformance suites every backend and model family must pass"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+archon-core.workspace = true
+archon-reference.workspace = true
+archon-models.workspace = true
+archon-nn.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

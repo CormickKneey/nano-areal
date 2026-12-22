@@ -1,0 +1,92 @@
+//! Qwen3-VL (dense): `model_type = "qwen3_vl"`.
+
+pub mod config;
+pub mod positions;
+mod text;
+mod vision;
+
+use archon_core::{
+    Backend, Error, KvCache, MediaEmbedding, MediaInput, MediaMeta, Modality, Model, ModelSpec, Result, SeqChunk,
+    SequenceLayout, SpecialTokens, Tensor, WeightSource,
+};
+use archon_nn::Weights;
+
+use crate::LoadOptions;
+pub use config::Config;
+use text::TextTower;
+use vision::VisionTower;
+
+pub struct Qwen3Vl<B: Backend> {
+    cfg: Config,
+    spec: ModelSpec,
+    vision: VisionTower<B>,
+    text: TextTower<B>,
+}
+
+impl<B: Backend> Qwen3Vl<B> {
+    pub fn load(config_json: &str, weights: &dyn WeightSource, opts: &LoadOptions) -> Result<Self> {
+        let cfg = Config::parse(config_json)?;
+        let root = Weights::<B>::new(weights, opts.dtype);
+        let vision = VisionTower::load(&root.pp("model.visual"), &cfg)?;
+        let text = TextTower::load(&root.pp("model.language_model"), &root, &cfg)?;
+        let t = &cfg.text;
+        let spec = ModelSpec {
+            model_type: "qwen3_vl".into(),
+            vocab_size: t.vocab_size,
+            hidden_size: t.hidden_size,
+            num_layers: t.num_hidden_layers,
+            num_kv_heads: t.num_key_value_heads,
+            head_dim: cfg.head_dim,
+            modalities: vec![Modality::Text, Modality::Image, Modality::Video],
+            special: SpecialTokens {
+                bos: t.bos_token_id,
+                eos: cfg.eos(),
+                pad: t.pad_token_id,
+                image: Some(cfg.image_token_id),
+                video: Some(cfg.video_token_id),
+                vision_start: Some(cfg.vision_start_token_id),
+                vision_end: Some(cfg.vision_end_token_id),
+                ..Default::default()
+            },
+        };
+        Ok(Self { cfg, spec, vision, text })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+}
+
+impl<B: Backend> Model<B> for Qwen3Vl<B> {
+    fn spec(&self) -> &ModelSpec {
+        &self.spec
+    }
+
+    fn media_tokens(&self, meta: &MediaMeta) -> Result<usize> {
+        let [t, h, w] = meta.grid;
+        let m = self.cfg.vision.spatial_merge_size;
+        match meta.modality {
+            Modality::Image | Modality::Video if h % m == 0 && w % m == 0 => Ok(t * self.cfg.tokens_per_frame(h, w)),
+            Modality::Image | Modality::Video => {
+                Err(Error::invalid(format!("grid {:?} not divisible by {m}", meta.grid)))
+            }
+            other => Err(Error::unsupported(format!("qwen3_vl has no {other:?} encoder"))),
+        }
+    }
+
+    fn layout(&self, tokens: &[u32], media: &[MediaMeta]) -> Result<SequenceLayout> {
+        positions::layout(&self.cfg, tokens, media)
+    }
+
+    fn encode_media(&self, inputs: &[MediaInput]) -> Result<Vec<MediaEmbedding<B>>> {
+        self.vision.forward(inputs)
+    }
+
+    fn forward(
+        &self,
+        chunks: &[SeqChunk<'_, B>],
+        caches: &mut [&mut dyn KvCache<B>],
+    ) -> Result<Vec<Option<Tensor<B>>>> {
+        self.text.forward(chunks, caches, self.cfg.vision.deepstack_visual_indexes.len())
+    }
+}
