@@ -1,0 +1,20 @@
+[package]
+name = "archon-cli"
+description = "The archon command line: probe, parity (later serve, train, bench)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "archon"
+path = "src/main.rs"
+
+[dependencies]
+archon-core.workspace = true
+archon-conformance.workspace = true
+archon-reference.workspace = true
+archon-mlx.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true

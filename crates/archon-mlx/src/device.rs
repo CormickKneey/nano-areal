@@ -158,3 +158,17 @@ pub fn tf32_enabled() -> Result<bool> {
     init();
     Ok(get_config(TF32, 0)? != 0)
 }
+
+/// The MLX core version this backend was built against.
+pub fn mlx_version() -> Result<String> {
+    init();
+    // SAFETY: the string is created, read (copied) and freed here.
+    unsafe {
+        let mut s = sys::mlx_string_new();
+        let rc = sys::mlx_version(&mut s);
+        let out =
+            check(rc, "mlx_version").map(|_| CStr::from_ptr(sys::mlx_string_data(s)).to_string_lossy().into_owned());
+        sys::mlx_string_free(s);
+        out
+    }
+}

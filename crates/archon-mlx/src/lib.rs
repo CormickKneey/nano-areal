@@ -25,7 +25,7 @@ use archon_core::{DType, Error, Result};
 use archon_mlx_sys as sys;
 
 pub use device::{
-    DeviceInfo, MemoryStats, clear_cache, device_info, memory_stats, metal_available, reset_peak_memory,
+    DeviceInfo, MemoryStats, clear_cache, device_info, memory_stats, metal_available, mlx_version, reset_peak_memory,
     set_cache_limit, set_memory_limit, set_tf32, synchronize, tf32_enabled,
 };
 pub use ffi::Array;
