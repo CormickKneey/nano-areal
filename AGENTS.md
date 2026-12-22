@@ -13,14 +13,18 @@ crates/archon-reference    CPU oracle backend (f64 accumulation) = executable sp
 crates/archon-mlx-sys      builds vendored MLX + mlx-c (cmake) + bindgen; ext/ = our mlx-c extension
 crates/archon-mlx          MLX backend over our own FFI (`Mlx: Backend`), device/memory/TF32
 crates/archon-nn           generic layers (Linear, RmsNorm, LayerNorm, Embedding — dense or quantized; DenseKvCache, Weights)
-crates/archon-models       model families (qwen3_vl) + registry by HF model_type
-crates/archon-conformance  backend op suite, HF-fixture model suite, tests/flaws
+crates/archon-media        image decode, HF-exact resize (torchvision / Pillow bicubic), Qwen-VL patchify + video sampling
+crates/archon-tokenizer    tokenizers + minijinja chat templates (Python semantics), PromptExpander, ChatFormat, ToolParser (hermes)
+crates/archon-models       model families (qwen3_vl): `Family` adapter (model + Processor) + `families!` registry by HF model_type
+crates/archon-conformance  backend op suite, HF-fixture model suite, HF processor suite, tests/flaws
 crates/archon-bench        serving load generator, image corpus, memory sampler
 crates/archon-cli          `archon` binary: probe | parity | bench
 fixtures/                  HF golden fixtures (tiny random configs) + MANIFEST.json sha256
 fixtures/hf/               real-checkpoint fixtures (gitignored; reference a local HF snapshot)
+fixtures/processor/        HF processor fixtures (media PNGs, cases.json; tokenizer from the local HF snapshot)
 tools/fixtures/            gen_fixtures.py (uv script, transformers/torch; tiny or --checkpoint),
-                           gen_mlx_fixtures.py (mlx-vlm oracle, quantized checkpoints) — only Python in the repo
+                           gen_mlx_fixtures.py (mlx-vlm oracle, quantized checkpoints),
+                           gen_processor_fixtures.py (HF processor oracle) — only Python in the repo
 third_party/{mlx,mlx-c}    git submodules (pinned)
 ```
 
@@ -33,9 +37,11 @@ cargo test --workspace                          # all suites (GPU tests need Met
 cargo clippy --workspace --all-targets          # must be warning-free
 cargo fmt --all                                 # rustfmt.toml: max_width 120
 cargo run --release -p archon-cli -- probe --gemm --bandwidth  # GEMM TFLOP/s + decode roofline GB/s
-cargo run --release -p archon-cli -- parity --backend mlx      # ops + fixtures
+cargo run --release -p archon-cli -- parity --backend mlx      # ops + model + processor fixtures
+cargo run --release -p archon-cli -- parity --suite processor -v   # processor checks only, per check
 cargo run --release -p archon-cli -- bench table bench/results/m0/*.json   # baseline report
 uv run tools/fixtures/gen_fixtures.py --out fixtures            # regenerate fixtures
+uv run tools/fixtures/gen_processor_fixtures.py --checkpoint <hf snapshot> --out fixtures/processor/qwen3-vl
 # real-checkpoint fixtures (see docs/CONTRACTS.md §2), then check one:
 uv run tools/fixtures/gen_fixtures.py --checkpoint <hf snapshot> --layers 4 --out fixtures/hf/qwen3-vl-4b-l4
 ~/.cache/nano-areal-bench/venv-mlxvlm/bin/python tools/fixtures/gen_mlx_fixtures.py \
@@ -61,9 +67,18 @@ cargo run --release -p archon-cli -- parity --suite model --fixture fixtures/hf/
   one `BackendKind` variant + one `dispatch` arm in `crates/archon-cli/src/backends.rs`.
 - **Adding a model family**: `archon-models/<family>/` with config (serde),
   layers addressed by canonical HF names (+ a `WeightNaming` dialect per
-  converter, e.g. mlx-community), host-side positions, `Model<B>` impl → one arm in
-  `archon_models::load_source` + `FAMILIES` → generate tiny fixtures with
-  `gen_fixtures.py` → the same conformance suites.
+  converter, e.g. mlx-community), host-side positions, `Model<B>` impl, and a
+  request processor (a `MediaProcessor` from archon-media, a `PromptExpander`
+  for its placeholders, a `ToolParser`, wired into a `ChatFormat`) → one type
+  implementing `archon_models::Family` (`NAME`, `MODEL_TYPES`, `load_model`,
+  `processor`) → one entry in the `families!` registry in `archon-models/src/lib.rs`
+  (generates `FAMILIES` and the `load` / `load_processor` dispatch) → fixtures:
+  tiny model fixtures with `gen_fixtures.py`, processor fixtures with
+  `gen_processor_fixtures.py` → `model::check_fixture` and
+  `processor::check_fixture` must pass, plus flaws for anything new.
+- **Processor fixtures own the processor cases**: each case is asserted once,
+  in `archon-conformance`; crate tests cover only intermediate stages
+  (resize kernels, decode, resized frames, frame indices).
 - **Model code is written once**, generic over `B: Backend`; no backend-specific
   code in `archon-models`/`archon-nn`.
 - **Flaws**: each new contract gets a deliberately broken variant in

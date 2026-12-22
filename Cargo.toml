@@ -18,11 +18,14 @@ archon-mlx = { path = "crates/archon-mlx" }
 archon-nn = { path = "crates/archon-nn" }
 archon-conformance = { path = "crates/archon-conformance" }
 archon-bench = { path = "crates/archon-bench" }
+archon-tokenizer = { path = "crates/archon-tokenizer" }
+archon-media = { path = "crates/archon-media" }
 
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+tokenizers = { version = "1.0.0", default-features = false, features = ["serialize", "bpe", "normalizers", "convert"] }
 safetensors = "0.6"
 half = { version = "2", features = ["bytemuck"] }
 bytemuck = "1"
@@ -37,6 +40,9 @@ futures-util = "0.3"
 png = "0.18"
 base64 = "0.23"
 libc = "0.2"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+minijinja = { version = "3.1", features = ["serde", "preserve_order", "loop_controls"] }
+minijinja-contrib = { version = "3.1", features = ["pycompat"] }
 
 [profile.dev]
 opt-level = 1

@@ -1,6 +1,6 @@
 [package]
 name = "archon-models"
-description = "Model families implementing archon_core::Model, plus the HF model_type registry"
+description = "Model families (model + request processor) behind the Family adapter, plus the HF model_type registry"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,9 @@ license.workspace = true
 
 [dependencies]
 archon-core.workspace = true
+archon-media.workspace = true
 archon-nn.workspace = true
+archon-tokenizer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

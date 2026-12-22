@@ -5,6 +5,9 @@
 //! * [`model::check_fixture`] — a model family on a backend against HF golden
 //!   fixtures (layout, media encoders, full forward, incremental decode,
 //!   chunked prefill and packed multi-sequence batches).
+//! * [`processor::check_fixture`] — a family's request processor (media
+//!   preprocessing, chat template, placeholder expansion, token ids) against
+//!   the HF processor, exactly.
 //! * [`Composed`] — runs a backend with only its primitives, so the default
 //!   fused-op compositions are checked too.
 //!
@@ -13,6 +16,7 @@
 
 pub mod backend;
 pub mod model;
+pub mod processor;
 mod report;
 mod rng;
 mod wrap;

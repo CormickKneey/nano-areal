@@ -1,9 +1,12 @@
-//! `archon-models`: model families written once against `archon-core` and the
-//! registry that maps an HF checkpoint directory to a `Box<dyn Model<B>>`.
+//! `archon-models`: model families written once against `archon-core`, and
+//! the registry that maps an HF checkpoint directory to a `Box<dyn Model<B>>`
+//! and a request [`Processor`].
 //!
-//! Adding a family = a module implementing [`Model`] (config, weight names,
-//! host-side positions, towers) + one arm in [`load_source`] + tiny fixtures
-//! from `tools/fixtures/gen_fixtures.py` checked by `archon-conformance`.
+//! Adding a family = a module with a type implementing [`Family`] (model:
+//! config, weight names, host-side positions, towers; processor: media
+//! preprocessing, prompt expansion, tool-call format) + one entry in the
+//! `families!` list below + fixtures checked by `archon-conformance`
+//! (`tools/fixtures/gen_fixtures.py`, `gen_processor_fixtures.py`).
 //! Models address weights by canonical HF names; a family maps other
 //! checkpoint dialects (e.g. mlx-community) with a [`archon_core::WeightNaming`].
 //! Quantized linears / embeddings are detected per tensor by `archon-nn`.
@@ -13,10 +16,50 @@ use std::path::Path;
 use archon_core::{Backend, DType, Error, Model, QuantMode, Result, SafetensorsStore, WeightSource};
 use serde_json::Value;
 
+pub mod family;
 pub mod qwen3_vl;
 
-/// HF `model_type`s this build can load.
-pub const FAMILIES: &[&str] = &["qwen3_vl"];
+pub use family::{Family, FamilyInfo, Processor, ProcessorOptions};
+
+/// The registry: generates [`FAMILIES`] and the `model_type` dispatch.
+macro_rules! families {
+    ($($family:ty),+ $(,)?) => {
+        /// Every registered family.
+        pub const FAMILIES: &[FamilyInfo] =
+            &[$(FamilyInfo { name: <$family as Family>::NAME, model_types: <$family as Family>::MODEL_TYPES }),+];
+
+        fn dispatch_model<B: Backend>(
+            model_type: &str,
+            config: &str,
+            weights: &dyn WeightSource,
+            opts: &LoadOptions,
+        ) -> Result<Box<dyn Model<B>>> {
+            $(if <$family as Family>::MODEL_TYPES.contains(&model_type) {
+                return <$family as Family>::load_model::<B>(config, weights, opts);
+            })+
+            Err(unknown(model_type))
+        }
+
+        fn dispatch_processor(model_type: &str, dir: &Path, opts: &ProcessorOptions) -> Result<Processor> {
+            $(if <$family as Family>::MODEL_TYPES.contains(&model_type) {
+                return <$family as Family>::processor(dir, opts);
+            })+
+            Err(unknown(model_type))
+        }
+    };
+}
+
+families!(qwen3_vl::Qwen3VlFamily);
+
+/// The family that loads `model_type`.
+pub fn family(model_type: &str) -> Option<FamilyInfo> {
+    FAMILIES.iter().copied().find(|f| f.model_types.contains(&model_type))
+}
+
+fn unknown(model_type: &str) -> Error {
+    let supported: Vec<&str> = FAMILIES.iter().flat_map(|f| f.model_types.iter().copied()).collect();
+    Error::unsupported(format!("model_type {model_type} (supported: {supported:?})"))
+}
 
 #[derive(Clone, Debug)]
 pub struct LoadOptions {
@@ -33,10 +76,25 @@ impl Default for LoadOptions {
 /// Load an HF-format checkpoint directory (`config.json` + `*.safetensors`).
 pub fn load<B: Backend>(dir: impl AsRef<Path>, opts: &LoadOptions) -> Result<Box<dyn Model<B>>> {
     let dir = dir.as_ref();
-    let config = std::fs::read_to_string(dir.join("config.json"))
-        .map_err(|e| Error::config(format!("{}: {e}", dir.join("config.json").display())))?;
+    let config = read_config(dir)?;
     let store = SafetensorsStore::open(dir)?;
     load_source(&config, &store, opts)
+}
+
+/// Load the request processor of an HF checkpoint directory.
+pub fn load_processor(dir: impl AsRef<Path>, opts: &ProcessorOptions) -> Result<Processor> {
+    let dir = dir.as_ref();
+    let config: Value = serde_json::from_str(&read_config(dir)?)?;
+    dispatch_processor(model_type(&config)?, dir, opts)
+}
+
+fn read_config(dir: &Path) -> Result<String> {
+    let path = dir.join("config.json");
+    std::fs::read_to_string(&path).map_err(|e| Error::config(format!("{}: {e}", path.display())))
+}
+
+fn model_type(config: &Value) -> Result<&str> {
+    config["model_type"].as_str().ok_or_else(|| Error::config("config.json has no model_type"))
 }
 
 /// Load from an in-memory `config.json` string and any weight source.
@@ -47,11 +105,7 @@ pub fn load_source<B: Backend>(
 ) -> Result<Box<dyn Model<B>>> {
     let v: Value = serde_json::from_str(config)?;
     check_quantization(&v)?;
-    let model_type = v["model_type"].as_str().ok_or_else(|| Error::config("config.json has no model_type"))?;
-    match model_type {
-        "qwen3_vl" => Ok(Box::new(qwen3_vl::Qwen3Vl::<B>::load(config, weights, opts)?)),
-        other => Err(Error::unsupported(format!("model_type {other} (supported: {FAMILIES:?})"))),
-    }
+    dispatch_model::<B>(model_type(&v)?, config, weights, opts)
 }
 
 /// MLX checkpoints declare `quantization {bits, group_size, mode}`; bits and
@@ -69,4 +123,30 @@ fn check_quantization(config: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_resolves_model_types() {
+        assert_eq!(family("qwen3_vl").map(|f| f.name), Some("qwen3_vl"));
+        assert!(family("llama").is_none());
+        assert!(
+            FAMILIES.iter().all(|f| f.model_types.iter().all(|t| family(t) == Some(*f))),
+            "model_type claimed twice"
+        );
+    }
+
+    #[test]
+    fn processor_without_tokenizer_fails() {
+        // The fixture processor directory has configs and a template but no
+        // tokenizer.json: loading must fail, not degrade.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/processor/qwen3-vl/processor");
+        let err = load_processor(dir, &ProcessorOptions::default()).err().expect("no tokenizer.json");
+        assert!(err.to_string().contains("tokenizer.json"), "{err}");
+        let err = load_processor(Path::new(env!("CARGO_MANIFEST_DIR")), &ProcessorOptions::default()).err().unwrap();
+        assert!(err.to_string().contains("config.json"), "{err}");
+    }
 }

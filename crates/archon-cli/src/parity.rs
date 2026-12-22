@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use archon_conformance::{Report, backend, fixture_dir, model};
+use archon_conformance::{Report, backend, fixture_dir, model, processor};
 use archon_core::Backend;
 use clap::{Args, ValueEnum};
 
@@ -16,6 +16,9 @@ pub enum Suite {
     Ops,
     /// Model families vs HF golden fixtures.
     Model,
+    /// Request processors (media, chat template, expansion, ids) vs HF
+    /// processor fixtures. Backend-independent.
+    Processor,
     All,
 }
 
@@ -26,7 +29,8 @@ pub struct ParityArgs {
     #[arg(long, value_enum, default_value_t = Suite::All)]
     suite: Suite,
     /// Fixture name under `fixtures/` or a directory path (repeatable;
-    /// default: every fixture in the repository).
+    /// default: `fixtures/*` and `fixtures/processor/*`). Directories with a
+    /// `cases.json` are processor fixtures, the others model fixtures.
     #[arg(long)]
     fixture: Vec<String>,
     /// Seed for the operator suite's random inputs.
@@ -41,8 +45,22 @@ pub struct ParityArgs {
 }
 
 pub fn run(args: ParityArgs) -> Result<()> {
-    let fixtures = resolve_fixtures(&args.fixture)?;
-    let reports = dispatch(args.backend, args.composed, Run { args: &args, fixtures: &fixtures })?;
+    let (processors, models): (Vec<_>, Vec<_>) =
+        resolve_fixtures(&args.fixture)?.into_iter().partition(|d| is_processor_fixture(d));
+    let mut reports = Vec::new();
+    if args.suite != Suite::Processor {
+        reports = dispatch(args.backend, args.composed, Run { args: &args, fixtures: &models })?;
+    }
+    if matches!(args.suite, Suite::Processor | Suite::All) {
+        for dir in &processors {
+            let t = Instant::now();
+            let report = processor::check_fixture(dir).with_context(|| format!("fixture {}", dir.display()))?;
+            reports.push(show(report, t, args.verbose));
+        }
+    }
+    if reports.is_empty() {
+        bail!("no fixtures for --suite {}", format!("{:?}", args.suite).to_lowercase());
+    }
     let failed = reports.iter().filter(|r| !r.is_ok()).count();
     if failed > 0 {
         bail!("{failed} of {} suites failed", reports.len());
@@ -93,16 +111,24 @@ fn show(report: Report, start: Instant, verbose: bool) -> Report {
     report
 }
 
-/// Names resolve under the repository's `fixtures/`; existing paths are used as is.
+fn is_processor_fixture(dir: &Path) -> bool {
+    dir.join("cases.json").is_file()
+}
+
+/// Names resolve under the repository's `fixtures/`; existing paths are used
+/// as is. The default skips `fixtures/hf/*`, which need full checkpoints.
 fn resolve_fixtures(names: &[String]) -> Result<Vec<PathBuf>> {
     if names.is_empty() {
-        let root = fixture_dir("");
-        let mut all: Vec<PathBuf> = std::fs::read_dir(&root)
-            .with_context(|| format!("listing {}", root.display()))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.join("MANIFEST.json").is_file())
-            .collect();
-        all.sort();
+        let mut all = Vec::new();
+        for root in [fixture_dir(""), fixture_dir("processor")] {
+            let entries = std::fs::read_dir(&root).with_context(|| format!("listing {}", root.display()))?;
+            let mut found: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.join("MANIFEST.json").is_file())
+                .collect();
+            found.sort();
+            all.extend(found);
+        }
         return Ok(all);
     }
     names
@@ -125,7 +151,9 @@ mod tests {
     #[test]
     fn resolves_fixtures() {
         let all = resolve_fixtures(&[]).unwrap();
-        assert!(all.iter().any(|p| p.ends_with("tiny-qwen3-vl")), "{all:?}");
+        assert!(all.iter().any(|p| p.ends_with("tiny-qwen3-vl") && !is_processor_fixture(p)), "{all:?}");
+        assert!(all.iter().any(|p| p.ends_with("processor/qwen3-vl") && is_processor_fixture(p)), "{all:?}");
+        assert!(!all.iter().any(|p| p.starts_with(fixture_dir("hf"))), "{all:?}");
         let by_name = resolve_fixtures(&["tiny-qwen3-vl".into()]).unwrap();
         let by_path = resolve_fixtures(&[by_name[0].display().to_string()]).unwrap();
         assert_eq!(by_name, by_path);

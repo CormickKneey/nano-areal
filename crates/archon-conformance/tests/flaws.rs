@@ -2,12 +2,18 @@
 //! If one of these starts passing, a suite has lost its teeth.
 
 use archon_conformance::model::{FixtureTol, check_model};
-use archon_conformance::{Report, backend, fixture_dir, model};
+use archon_conformance::{Report, backend, fixture_dir, model, processor};
 use archon_core::{
-    AttnMask, Backend, BinaryOp, DType, HostData, QuantSpec, ReduceOp, Result, SafetensorsStore, UnaryOp,
+    AttnMask, Backend, BinaryOp, DType, HostData, Media, MediaInput, MediaMeta, MediaProcessor, Modality,
+    ProcessedMedia, QuantSpec, ReduceOp, Result, RgbImage, SafetensorsStore, UnaryOp,
 };
+use archon_media::qwen_vl::{QwenVlProcessor, patchify};
+use archon_media::{Resampler, resize_bicubic};
 use archon_models::LoadOptions;
+use archon_models::qwen3_vl::processor::{Expander, VIDEO_PAD, VISION_END, VISION_START};
 use archon_reference::{CpuTensor, Reference};
+use archon_tokenizer::minijinja::{Environment, Value as JValue};
+use archon_tokenizer::{ChatTemplate, PromptExpander};
 
 const NO_CAUSAL: u8 = 1;
 const SEGMENTS_AS_NONE: u8 = 2;
@@ -196,4 +202,185 @@ fn fixture_suite_catches_missing_deepstack() {
 fn fixture_suite_catches_wrong_rope_theta() {
     let report = mutated(|c| c["text_config"]["rope_parameters"]["rope_theta"] = serde_json::json!(10000.0));
     assert_caught(&report, "text: logits full");
+}
+
+// ---- processor flaws: one component replaced per run ----
+
+fn processor_suite(subject: &dyn processor::Subject) -> Report {
+    processor::check(&fixture_dir("processor/qwen3-vl"), subject).expect("fixture run")
+}
+
+/// Images resized by `resize` (target size and all), then archon's normalize + patchify.
+struct ImageResize(fn(&QwenVlProcessor, &RgbImage) -> Result<RgbImage>);
+
+struct ImageResizeProcessor(QwenVlProcessor, fn(&QwenVlProcessor, &RgbImage) -> Result<RgbImage>);
+
+impl MediaProcessor for ImageResizeProcessor {
+    fn modalities(&self) -> &[Modality] {
+        self.0.modalities()
+    }
+
+    fn process(&self, media: &Media) -> Result<ProcessedMedia> {
+        let (p, Media::Image(img)) = (&self.0, media) else { return self.0.process(media) };
+        let resized = (self.1)(p, img)?;
+        let norm = p.backend.normalizer(p.image.mean, p.image.std, p.image.rescale_factor);
+        let (data, grid) = patchify(&[&resized], p.image.patching, &norm)?;
+        Ok(ProcessedMedia {
+            input: MediaInput { meta: MediaMeta { modality: Modality::Image, grid }, data },
+            times: vec![],
+        })
+    }
+}
+
+impl processor::Subject for ImageResize {
+    fn media(&self, p: QwenVlProcessor) -> Box<dyn MediaProcessor> {
+        Box::new(ImageResizeProcessor(p, self.0))
+    }
+}
+
+/// Bicubic with a fixed 4-tap support: downscaling aliases instead of
+/// widening the filter (torchvision `antialias=False`).
+fn resize_no_antialias(img: &RgbImage, oh: usize, ow: usize) -> Result<RgbImage> {
+    fn cubic(x: f64) -> f64 {
+        let (a, x) = (-0.75, x.abs());
+        if x < 1.0 {
+            ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0
+        } else if x < 2.0 {
+            ((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a
+        } else {
+            0.0
+        }
+    }
+    let taps = |n_in: usize, n_out: usize, i: usize| -> Vec<(usize, f64)> {
+        let c = (i as f64 + 0.5) * n_in as f64 / n_out as f64 - 0.5;
+        let base = c.floor() as i64;
+        (base - 1..=base + 2).map(|j| (j.clamp(0, n_in as i64 - 1) as usize, cubic(c - j as f64))).collect()
+    };
+    let mut out = vec![0u8; oh * ow * 3];
+    for y in 0..oh {
+        let ty = taps(img.height, oh, y);
+        for x in 0..ow {
+            let tx = taps(img.width, ow, x);
+            for ch in 0..3 {
+                let mut acc = 0.0;
+                for &(sy, wy) in &ty {
+                    for &(sx, wx) in &tx {
+                        acc += wy * wx * img.data[(sy * img.width + sx) * 3 + ch] as f64;
+                    }
+                }
+                out[(y * ow + x) * 3 + ch] = acc.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    RgbImage::new(ow, oh, out)
+}
+
+#[test]
+fn processor_suite_catches_wrong_cubic_kernel() {
+    // Pillow's a = -0.5 kernel on torchvision (a = -0.75) cases.
+    let report = processor_suite(&ImageResize(|p, img| {
+        let (h, w) = p.image_hw(img.height, img.width)?;
+        resize_bicubic(img, h, w, Resampler::Pillow)
+    }));
+    assert_caught(&report, "image/a/torchvision");
+}
+
+#[test]
+fn processor_suite_catches_missing_antialias() {
+    let report = processor_suite(&ImageResize(|p, img| {
+        let (h, w) = p.image_hw(img.height, img.width)?;
+        resize_no_antialias(img, h, w)
+    }));
+    assert_caught(&report, "image/maxpix/torchvision");
+}
+
+#[test]
+fn processor_suite_catches_half_up_rounding() {
+    // smart_resize rounds with Python's round (ties to even): 336 / 32 = 10.5
+    // -> 10. Nudging exact ties up by a pixel reproduces half-up rounding.
+    let report = processor_suite(&ImageResize(|p, img| {
+        let f = p.image.patching.factor();
+        let nudge = |x: usize| if x % f == f / 2 { x + 1 } else { x };
+        let (h, w) = p.image_hw(nudge(img.height), nudge(img.width))?;
+        resize_bicubic(img, h, w, p.backend.resampler())
+    }));
+    assert_caught(&report, "image/half/torchvision");
+}
+
+/// Video timestamps taken from the first frame of each temporal patch
+/// instead of the mean of its first and last.
+struct FirstFrameTimes(QwenVlProcessor);
+
+impl MediaProcessor for FirstFrameTimes {
+    fn modalities(&self) -> &[Modality] {
+        self.0.modalities()
+    }
+
+    fn process(&self, media: &Media) -> Result<ProcessedMedia> {
+        let mut out = self.0.process(media)?;
+        if let Media::Video(v) = media {
+            let (indices, _) = self.0.resize_video(v)?;
+            let t = self.0.video.as_ref().unwrap().pixels.patching.temporal_patch_size;
+            out.times = indices.chunks(t).map(|g| g[0] as f64 / v.fps).collect();
+        }
+        Ok(out)
+    }
+}
+
+struct TimestampFlaw;
+
+impl processor::Subject for TimestampFlaw {
+    fn media(&self, p: QwenVlProcessor) -> Box<dyn MediaProcessor> {
+        Box::new(FirstFrameTimes(p))
+    }
+}
+
+#[test]
+fn processor_suite_catches_wrong_timestamps() {
+    let report = processor_suite(&TimestampFlaw);
+    assert_caught(&report, "video/v6");
+    assert_caught(&report, "chat/video/expanded");
+}
+
+/// `tojson` as compact serde_json (`{"a":1}`) instead of Python `json.dumps`.
+struct CompactTojson;
+
+impl processor::Subject for CompactTojson {
+    fn template(&self, dir: &std::path::Path) -> Result<ChatTemplate> {
+        let mut env: Environment<'static> = archon_tokenizer::environment();
+        env.add_filter("tojson", |v: JValue| JValue::from_safe_string(serde_json::to_string(&v).unwrap()));
+        ChatTemplate::from_dir_in(env, dir)
+    }
+}
+
+#[test]
+fn processor_suite_catches_compact_tojson() {
+    assert_caught(&processor_suite(&CompactTojson), "chat/tools/rendered");
+}
+
+/// Expands video pads inside the template's `<|vision_start|>...<|vision_end|>`
+/// wrapper instead of replacing it (an extra start/end pair around all frames).
+struct KeepsVideoWrapper(Expander);
+
+impl PromptExpander for KeepsVideoWrapper {
+    fn expand(&self, text: &str, media: &[ProcessedMedia]) -> Result<String> {
+        let wrapper = format!("{VISION_START}{VIDEO_PAD}{VISION_END}");
+        let hidden = text.replace(&wrapper, &format!("{VISION_START}\u{0}{VIDEO_PAD}\u{0}{VISION_END}"));
+        Ok(self.0.expand(&hidden, media)?.replace('\u{0}', ""))
+    }
+}
+
+struct WrapperFlaw;
+
+impl processor::Subject for WrapperFlaw {
+    fn expander(&self, p: &QwenVlProcessor) -> Box<dyn PromptExpander> {
+        Box::new(KeepsVideoWrapper(Expander::new(p)))
+    }
+}
+
+#[test]
+fn processor_suite_catches_kept_video_wrapper() {
+    let report = processor_suite(&WrapperFlaw);
+    assert_caught(&report, "chat/video/expanded");
+    assert!(!report.has_failure("chat/image/expanded"), "{report}");
 }

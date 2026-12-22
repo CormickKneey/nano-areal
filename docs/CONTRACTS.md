@@ -97,6 +97,56 @@ mlx-community dialect (`language_model.model.*`, `vision_tower.*`,
 channels-last patch conv); `tests/reference.rs` loads the tiny fixture
 rewritten into that dialect and must pass §2 unchanged.
 
+## 2b. Request processor contract (`archon_models::Processor`)
+
+`Processor::prepare(messages, opts, media) -> Prompt { text, ids, media }`
+= family `MediaProcessor` (archon-media) + `ChatFormat` (archon-tokenizer:
+`ChatTemplate` → `PromptExpander` → `Tokenizer`, plus a `ToolParser` for
+outputs). Everything the engine consumes is **exact** against the HF
+processor of the same checkpoint revision (`Qwen3VLProcessor`,
+transformers 5.27) — no tolerance:
+
+- **Images**: decode = PIL `convert("RGB")` (EXIF orientation applied, alpha
+  composited over white with PIL's integer rounding, baseline JPEG decoded
+  bit-exactly by `image`); `smart_resize` with Python `round` (ties to even:
+  336x272 → 320x256, not 352x288); bicubic antialias resize matching the HF
+  fast processor (torchvision, a = -0.75, the default) or slow processor
+  (Pillow, a = -0.5; what mlx-vlm runs), selected by `ImageBackend`; then
+  rescale/normalize/patchify in HF's f32 operation order. Pixel values are
+  compared as sha256 of their f32 bytes, grid and shape exactly.
+- **Videos** (Qwen3-VL): always the torchvision path; `fps` is required (HF
+  falls back to 24 with a warning); frame indices = `torch.linspace(...).round()`
+  (sampling) or all frames, padded to a multiple of `temporal_patch_size`;
+  timestamps = mean of the first and last frame of each `temporal_patch_size`
+  group, printed with Python `.1f` (ties to even on the binary value:
+  0.25 → 0.2, 2.25 → 2.2).
+- **Chat template**: minijinja with Python semantics where templates depend
+  on them — `tojson` = HF's `json.dumps` (`", "`/`": "` separators, CPython float
+  repr, non-ASCII kept, key order kept, `indent`/`sort_keys`/`ensure_ascii`
+  kwargs), printing dicts/lists = Python `repr`, `raise_exception`,
+  `strftime_now`, Python string methods. `add_generation_prompt`, `tools`,
+  extra kwargs (`add_vision_id`, `enable_thinking`, ...) as HF.
+- **Expansion**: as HF, `<|vision_start|><|video_pad|><|vision_end|>` collapses to
+  the per-frame layout `<t seconds><|vision_start|>pads<|vision_end|>`; images get
+  `grid.prod() / merge²` `<|image_pad|>`. archon **fails closed** where HF is
+  lenient: a placeholder count, order or modality that does not match the
+  media is an error (HF leaves unmatched placeholders as text).
+- **Ids**: `tokenizers` 1.0 on the expanded text without added specials ==
+  HF `input_ids`. At load, the placeholder/vision token ids in `config.json`
+  must equal the tokenizer's (`load_processor` fails otherwise).
+
+Checked by `processor::check_fixture(dir)` against `fixtures/processor/<name>`
+(`tools/fixtures/gen_processor_fixtures.py`; inputs and expected frames are
+lossless PNG, the tokenizer resolves from the manifest's checkpoint): one
+check per stage so a failure names it — `image/<case>/<backend>`,
+`video/<case>`, `chat/<case>/{rendered,expanded,ids}` (each stage fed HF's
+previous output), and with the checkpoint present `registry/<family>`
+(`load_processor` on the checkpoint) and `chat/<case>/prepared` (the full
+`Processor::prepare`). Qwen3-VL-4B: 13 image + 5 video cases (tiny, wide,
+rounding-tie and max-pixel sizes, EXIF, RGBA, grayscale, JPEG, both backends;
+sampled and unsampled video, odd frame counts, per-frame pixel caps), 9 chats (system/list content, vision ids, tools, tool
+images, multi-turn, special-token text) — 55 checks, all exact.
+
 ## 3. MLX precision policy
 
 MLX ≥ 0.33 runs float32 matmuls in TF32 on Neural-Accelerator (NAX) GPUs by
@@ -117,15 +167,19 @@ suite detects TF32 on NAX hardware.
 `crates/archon-conformance/tests/flaws.rs` injects known bugs into the
 reference backend (no causal mask, segments ignored, RoPE without rotation,
 bf16 truncation instead of rounding, 4-bit codes unpacked most-significant
-first); each must make a suite fail.
+first), the model (collapsed M-RoPE, no DeepStack, cross-frame vision
+attention, ...) and the processor through `processor::Subject` (Pillow kernel
+on torchvision cases, resize without antialias, half-up `smart_resize`,
+first-frame video timestamps, compact `tojson`, unexpanded video wrapper);
+each must make a suite fail on the check that names it.
 
 ## 5. Planned (later milestones)
 
 - **On-policy exactness (M2)**: in exact mode, the training forward's
   logprobs equal the sampler's behavior logprobs bit for bit for the same
   policy version (batch-invariant kernels, shared reduction order).
-- **Proxy contract (M1)**: prompt ids == chat-template ids, output ids ==
-  logprob ids, usage counts aligned, fail closed.
+- **Proxy contract (M1.5)**: prompt ids == chat-template ids (the processor
+  side is §2b), output ids == logprob ids, usage counts aligned, fail closed.
 - **RL contract (M3)**: loss / advantage / truncation / version-filter cases
   ported from v0.2.
 - **Reproducibility**: exact mode, same seed → byte-identical trajectories.

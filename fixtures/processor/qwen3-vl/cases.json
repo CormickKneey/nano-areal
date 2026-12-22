@@ -1,0 +1,2704 @@
+{
+ "resize": [
+  {
+   "name": "down2",
+   "input": [
+    37,
+    53
+   ],
+   "output": [
+    16,
+    24
+   ]
+  },
+  {
+   "name": "down7",
+   "input": [
+    256,
+    192
+   ],
+   "output": [
+    37,
+    27
+   ]
+  },
+  {
+   "name": "width_only",
+   "input": [
+    64,
+    48
+   ],
+   "output": [
+    64,
+    16
+   ]
+  },
+  {
+   "name": "height_only",
+   "input": [
+    48,
+    64
+   ],
+   "output": [
+    11,
+    64
+   ]
+  },
+  {
+   "name": "up3",
+   "input": [
+    13,
+    17
+   ],
+   "output": [
+    40,
+    50
+   ]
+  },
+  {
+   "name": "mixed",
+   "input": [
+    30,
+    40
+   ],
+   "output": [
+    45,
+    20
+   ]
+  },
+  {
+   "name": "extreme",
+   "input": [
+    100,
+    90
+   ],
+   "output": [
+    3,
+    5
+   ]
+  },
+  {
+   "name": "thin",
+   "input": [
+    2,
+    50
+   ],
+   "output": [
+    5,
+    7
+   ]
+  },
+  {
+   "name": "identity",
+   "input": [
+    7,
+    9
+   ],
+   "output": [
+    7,
+    9
+   ]
+  }
+ ],
+ "images": [
+  {
+   "name": "a",
+   "backend": "torchvision",
+   "input": "a.png",
+   "rgb": "a.png",
+   "resized": "a.resized.png",
+   "input_hw": [
+    220,
+    300
+   ],
+   "resized_hw": [
+    224,
+    320
+   ],
+   "grid": [
+    1,
+    14,
+    20
+   ],
+   "kwargs": {},
+   "pixel_values_shape": [
+    280,
+    1536
+   ],
+   "pixel_values_sha256": "cf38536e154504aa9f1a2520957ba6ef5cb800f3bec363211e1ec748c00a3780"
+  },
+  {
+   "name": "a",
+   "backend": "pil",
+   "input": "a.png",
+   "rgb": "a.png",
+   "resized": "a.resized.pil.png",
+   "input_hw": [
+    220,
+    300
+   ],
+   "resized_hw": [
+    224,
+    320
+   ],
+   "grid": [
+    1,
+    14,
+    20
+   ],
+   "kwargs": {},
+   "pixel_values_shape": [
+    280,
+    1536
+   ],
+   "pixel_values_sha256": "da1efbf4776301f0784b4e5ae5a8d7db88360166eb39f163ef783f0e77476bc0"
+  },
+  {
+   "name": "b",
+   "backend": "torchvision",
+   "input": "b.png",
+   "rgb": "b.png",
+   "resized": "b.resized.png",
+   "input_hw": [
+    200,
+    512
+   ],
+   "resized_hw": [
+    192,
+    512
+   ],
+   "grid": [
+    1,
+    12,
+    32
+   ],
+   "kwargs": {},
+   "pixel_values_shape": [
+    384,
+    1536
+   ],
+   "pixel_values_sha256": "ecfee3d0a8f08c6b0e9fb2d7325477fe9682e4841dd856e7bbfec875b10007cf"
+  },
+  {
+   "name": "gray",
+   "backend": "torchvision",
+   "input": "gray.png",
+   "rgb": "gray.rgb.png",
+   "resized": "gray.resized.png",
+   "input_hw": [
+    260,
+    260
+   ],
+   "resized_hw": [
+    256,
+    256
+   ],
+   "grid": [
+    1,
+    16,
+    16
+   ],
+   "kwargs": {},
+   "pixel_values_shape": [
+    256,
+    1536
+   ],
+   "pixel_values_sha256": "444afaae4246a219ac8dabb44cf99db6a1aab5e1b36be5ee01cbf4746b7712d0"
+  },
+  {
+   "name": "rgba",
+   "backend": "torchvision",
+   "input": "rgba.png",
+   "rgb": "rgba.rgb.png",
+   "resized": "rgba.resized.png",
+   "input_hw": [
+    240,
+    280
+   ],
+   "resized_hw": [
+    256,
+    288
+   ],
+   "grid": [
+    1,
+    16,
+    18
+   ],
+   "kwargs": {},
+   "pixel_values_shape": [
+    288,
+    1536
+   ],
+   "pixel_values_sha256": "ffadd8f8cf79bf6a5e35e693e30db0be237b17a5d9bbabf6f1cdd05b416086a3"
+  },
+  {
+   "name": "jpeg",
+   "backend": "torchvision",
+   "input": "jpeg.jpg",
+   "rgb": "jpeg.rgb.png",
+   "resized": "jpeg.resized.png",
+   "input_hw": [
+    240,
+    320
+   ],
+   "resized_hw": [
+    256,
+    320
+   ],
+   "grid": [
+    1,
+    16,
+    20
+   ],
+   "kwargs": {},
+   "pixel_values_shape": [
+    320,
+    1536
+   ],
+   "pixel_values_sha256": "763f689bf3793a3d2164f9511d1f1466fcfd70026b7c1fd0c39eaa32cc4a2c17"
+  },
+  {
+   "name": "exif",
+   "backend": "torchvision",
+   "input": "exif.png",
+   "rgb": "exif.rgb.png",
+   "resized": "exif.resized.png",
+   "input_hw": [
+    150,
+    200
+   ],
+   "resized_hw": [
+    320,
+    224
+   ],
+   "grid": [
+    1,
+    20,
+    14
+   ],
+   "kwargs": {},
+   "pixel_values_shape": [
+    280,
+    1536
+   ],
+   "pixel_values_sha256": "9587ecf66d45185e4f3f6073202cd5bee7ebaaf218c2766fb612a0554b6c27d8"
+  },
+  {
+   "name": "tiny",
+   "backend": "torchvision",
+   "input": "tiny.png",
+   "rgb": "tiny.png",
+   "resized": "tiny.resized.png",
+   "input_hw": [
+    10,
+    20
+   ],
+   "resized_hw": [
+    192,
+    384
+   ],
+   "grid": [
+    1,
+    12,
+    24
+   ],
+   "kwargs": {},
+   "pixel_values_shape": [
+    288,
+    1536
+   ],
+   "pixel_values_sha256": "93dd3b489e43a69803cfd2494e1fe50cd9d6d0fc11f20035ca7c0f7b4a8819bf"
+  },
+  {
+   "name": "tiny",
+   "backend": "pil",
+   "input": "tiny.png",
+   "rgb": "tiny.png",
+   "resized": "tiny.resized.pil.png",
+   "input_hw": [
+    10,
+    20
+   ],
+   "resized_hw": [
+    192,
+    384
+   ],
+   "grid": [
+    1,
+    12,
+    24
+   ],
+   "kwargs": {},
+   "pixel_values_shape": [
+    288,
+    1536
+   ],
+   "pixel_values_sha256": "ca756b10c6e26d033bf25047a8c24a91d66622b6c7d60157539092cef233ab60"
+  },
+  {
+   "name": "wide",
+   "backend": "torchvision",
+   "input": "wide.png",
+   "rgb": "wide.png",
+   "resized": "wide.resized.png",
+   "input_hw": [
+    40,
+    1200
+   ],
+   "resized_hw": [
+    64,
+    1408
+   ],
+   "grid": [
+    1,
+    4,
+    88
+   ],
+   "kwargs": {},
+   "pixel_values_shape": [
+    352,
+    1536
+   ],
+   "pixel_values_sha256": "8950fa21915652989f902df64ec77ed232866cce15d0b692f9609fdd5f449645"
+  },
+  {
+   "name": "half",
+   "backend": "torchvision",
+   "input": "half.png",
+   "rgb": "half.png",
+   "resized": "half.resized.png",
+   "input_hw": [
+    336,
+    272
+   ],
+   "resized_hw": [
+    320,
+    256
+   ],
+   "grid": [
+    1,
+    20,
+    16
+   ],
+   "kwargs": {},
+   "pixel_values_shape": [
+    320,
+    1536
+   ],
+   "pixel_values_sha256": "386983cfe2933224a1b4fb91dd1f072e0017062794220197ae693aba637f84e6"
+  },
+  {
+   "name": "maxpix",
+   "backend": "torchvision",
+   "input": "maxpix.png",
+   "rgb": "maxpix.png",
+   "resized": "maxpix.resized.png",
+   "input_hw": [
+    400,
+    600
+   ],
+   "resized_hw": [
+    288,
+    416
+   ],
+   "grid": [
+    1,
+    18,
+    26
+   ],
+   "kwargs": {
+    "size": {
+     "shortest_edge": 65536,
+     "longest_edge": 131072
+    }
+   },
+   "pixel_values_shape": [
+    468,
+    1536
+   ],
+   "pixel_values_sha256": "23dc2171551593722c0c4fb25f14919dd3e2bd8fcca90ce139dbb2bf87696307"
+  },
+  {
+   "name": "maxpix",
+   "backend": "pil",
+   "input": "maxpix.png",
+   "rgb": "maxpix.png",
+   "resized": "maxpix.resized.pil.png",
+   "input_hw": [
+    400,
+    600
+   ],
+   "resized_hw": [
+    288,
+    416
+   ],
+   "grid": [
+    1,
+    18,
+    26
+   ],
+   "kwargs": {
+    "size": {
+     "shortest_edge": 65536,
+     "longest_edge": 131072
+    }
+   },
+   "pixel_values_shape": [
+    468,
+    1536
+   ],
+   "pixel_values_sha256": "a34967bfecb405688cdf8b222b96399e76f714fcf85107115fcbb2d5119563fa"
+  }
+ ],
+ "videos": [
+  {
+   "name": "v6",
+   "frames": "v6.frames.png",
+   "resized": "v6.resized.png",
+   "num_frames": 6,
+   "frame_hw": [
+    120,
+    160
+   ],
+   "fps": 2.0,
+   "sample": false,
+   "indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+   ],
+   "resized_hw": [
+    128,
+    160
+   ],
+   "grid": [
+    3,
+    8,
+    10
+   ],
+   "timestamps": [
+    0.25,
+    1.25,
+    2.25
+   ],
+   "kwargs": {},
+   "pixel_values_shape": [
+    240,
+    1536
+   ],
+   "pixel_values_sha256": "23d867ff78d24e37e16f9973e57b1fb19064a9da370ab7e6176184310d324753"
+  },
+  {
+   "name": "v5",
+   "frames": "v5.frames.png",
+   "resized": "v5.resized.png",
+   "num_frames": 5,
+   "frame_hw": [
+    64,
+    96
+   ],
+   "fps": 1.0,
+   "sample": false,
+   "indices": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "resized_hw": [
+    64,
+    96
+   ],
+   "grid": [
+    3,
+    4,
+    6
+   ],
+   "timestamps": [
+    0.5,
+    2.5,
+    4.0
+   ],
+   "kwargs": {},
+   "pixel_values_shape": [
+    72,
+    1536
+   ],
+   "pixel_values_sha256": "f135249869efbc85c820a368ed4d388dae39d52220e9e793ddee77b6f96848db"
+  },
+  {
+   "name": "v30",
+   "frames": "v30.frames.png",
+   "resized": "v30.resized.png",
+   "num_frames": 30,
+   "frame_hw": [
+    48,
+    64
+   ],
+   "fps": 10.0,
+   "sample": true,
+   "indices": [
+    0,
+    6,
+    12,
+    17,
+    23,
+    29
+   ],
+   "resized_hw": [
+    64,
+    64
+   ],
+   "grid": [
+    3,
+    4,
+    4
+   ],
+   "timestamps": [
+    0.3,
+    1.45,
+    2.5999999999999996
+   ],
+   "kwargs": {},
+   "pixel_values_shape": [
+    48,
+    1536
+   ],
+   "pixel_values_sha256": "48bfd09bd19a9b6da05309fea9617c7b162505d8b807a691731fdaff1c503d7a"
+  },
+  {
+   "name": "vcap",
+   "frames": "v6.frames.png",
+   "resized": "vcap.resized.png",
+   "num_frames": 6,
+   "frame_hw": [
+    120,
+    160
+   ],
+   "fps": 2.0,
+   "sample": false,
+   "indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+   ],
+   "resized_hw": [
+    96,
+    128
+   ],
+   "grid": [
+    3,
+    6,
+    8
+   ],
+   "timestamps": [
+    0.25,
+    1.25,
+    2.25
+   ],
+   "kwargs": {
+    "cap_pixels_per_frame": true,
+    "max_video_tokens": 16
+   },
+   "pixel_values_shape": [
+    144,
+    1536
+   ],
+   "pixel_values_sha256": "6cd609ee52781c1b7327da5575c254dd11950e64d0fefdae6d38fecc6b2e09c7"
+  },
+  {
+   "name": "vsmall",
+   "frames": "vsmall.frames.png",
+   "resized": "vsmall.resized.png",
+   "num_frames": 4,
+   "frame_hw": [
+    20,
+    40
+   ],
+   "fps": 2.0,
+   "sample": false,
+   "indices": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "resized_hw": [
+    32,
+    64
+   ],
+   "grid": [
+    2,
+    2,
+    4
+   ],
+   "timestamps": [
+    0.25,
+    1.25
+   ],
+   "kwargs": {},
+   "pixel_values_shape": [
+    16,
+    1536
+   ],
+   "pixel_values_sha256": "f07e9045f1ab73e6cffb7c33bfed1a49ba469310e1b5b5a42992dac9c4e9f197"
+  }
+ ],
+ "chats": [
+  {
+   "name": "text_system",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "user",
+     "content": "Hello! 你好 🌞\n  indented line\n"
+    }
+   ],
+   "tools": null,
+   "kwargs": {
+    "add_generation_prompt": true
+   },
+   "media": [],
+   "rendered": "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello! 你好 🌞\n  indented line\n<|im_end|>\n<|im_start|>assistant\n",
+   "expanded": "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello! 你好 🌞\n  indented line\n<|im_end|>\n<|im_start|>assistant\n",
+   "input_ids": [
+    151644,
+    8948,
+    198,
+    2610,
+    525,
+    264,
+    10950,
+    17847,
+    13,
+    151645,
+    198,
+    151644,
+    872,
+    198,
+    9707,
+    0,
+    220,
+    108386,
+    11162,
+    234,
+    252,
+    198,
+    220,
+    1257,
+    15864,
+    1555,
+    198,
+    151645,
+    198,
+    151644,
+    77091,
+    198
+   ]
+  },
+  {
+   "name": "image",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image"
+      },
+      {
+       "type": "text",
+       "text": "Describe this image."
+      }
+     ]
+    }
+   ],
+   "tools": null,
+   "kwargs": {
+    "add_generation_prompt": true
+   },
+   "media": [
+    "image:a"
+   ],
+   "rendered": "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Describe this image.<|im_end|>\n<|im_start|>assistant\n",
+   "expanded": "<|im_start|>user\n<|vision_start|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|vision_end|>Describe this image.<|im_end|>\n<|im_start|>assistant\n",
+   "input_ids": [
+    151644,
+    872,
+    198,
+    151652,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151653,
+    74785,
+    419,
+    2168,
+    13,
+    151645,
+    198,
+    151644,
+    77091,
+    198
+   ]
+  },
+  {
+   "name": "two_images_vision_id",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Compare "
+      },
+      {
+       "type": "image",
+       "image": "b.png"
+      },
+      {
+       "type": "text",
+       "text": " with "
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "gray.png"
+       }
+      },
+      {
+       "type": "text",
+       "text": "."
+      }
+     ]
+    }
+   ],
+   "tools": null,
+   "kwargs": {
+    "add_generation_prompt": true,
+    "add_vision_id": true
+   },
+   "media": [
+    "image:b",
+    "image:gray"
+   ],
+   "rendered": "<|im_start|>user\nCompare Picture 1: <|vision_start|><|image_pad|><|vision_end|> with Picture 2: <|vision_start|><|image_pad|><|vision_end|>.<|im_end|>\n<|im_start|>assistant\n",
+   "expanded": "<|im_start|>user\nCompare Picture 1: <|vision_start|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|vision_end|> with Picture 2: <|vision_start|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|vision_end|>.<|im_end|>\n<|im_start|>assistant\n",
+   "input_ids": [
+    151644,
+    872,
+    198,
+    27374,
+    24568,
+    220,
+    16,
+    25,
+    220,
+    151652,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151653,
+    448,
+    24568,
+    220,
+    17,
+    25,
+    220,
+    151652,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151653,
+    13,
+    151645,
+    198,
+    151644,
+    77091,
+    198
+   ]
+  },
+  {
+   "name": "video",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "video"
+      },
+      {
+       "type": "text",
+       "text": "What happens?"
+      }
+     ]
+    }
+   ],
+   "tools": null,
+   "kwargs": {
+    "add_generation_prompt": true
+   },
+   "media": [
+    "video:v6"
+   ],
+   "rendered": "<|im_start|>user\n<|vision_start|><|video_pad|><|vision_end|>What happens?<|im_end|>\n<|im_start|>assistant\n",
+   "expanded": "<|im_start|>user\n<0.2 seconds><|vision_start|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|vision_end|><1.2 seconds><|vision_start|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|vision_end|><2.2 seconds><|vision_start|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|vision_end|>What happens?<|im_end|>\n<|im_start|>assistant\n",
+   "input_ids": [
+    151644,
+    872,
+    198,
+    27,
+    15,
+    13,
+    17,
+    6486,
+    29,
+    151652,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151653,
+    27,
+    16,
+    13,
+    17,
+    6486,
+    29,
+    151652,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151653,
+    27,
+    17,
+    13,
+    17,
+    6486,
+    29,
+    151652,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151656,
+    151653,
+    3838,
+    8573,
+    30,
+    151645,
+    198,
+    151644,
+    77091,
+    198
+   ]
+  },
+  {
+   "name": "system_list_image_sampled_video",
+   "messages": [
+    {
+     "role": "system",
+     "content": [
+      {
+       "type": "text",
+       "text": "Be terse."
+      },
+      {
+       "type": "text",
+       "text": " Use English."
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image"
+      },
+      {
+       "video": "clip.mp4"
+      },
+      {
+       "type": "text",
+       "text": "Image vs video?"
+      }
+     ]
+    }
+   ],
+   "tools": null,
+   "kwargs": {
+    "add_generation_prompt": true,
+    "add_vision_id": true
+   },
+   "media": [
+    "image:tiny",
+    "video:v30"
+   ],
+   "rendered": "<|im_start|>system\nBe terse. Use English.<|im_end|>\n<|im_start|>user\nPicture 1: <|vision_start|><|image_pad|><|vision_end|>Video 1: <|vision_start|><|video_pad|><|vision_end|>Image vs video?<|im_end|>\n<|im_start|>assistant\n",
+   "expanded": "<|im_start|>system\nBe terse. Use English.<|im_end|>\n<|im_start|>user\nPicture 1: <|vision_start|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|vision_end|>Video 1: <0.3 seconds><|vision_start|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|vision_end|><1.4 seconds><|vision_start|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|vision_end|><2.6 seconds><|vision_start|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|vision_end|>Image vs video?<|im_end|>\n<|im_start|>assistant\n",
+   "input_ids": [
+    151644,
+    8948,
+    198,
+    3430,
+    50537,
+    13,
+    5443,
+    6364,
+    13,
+    151645,
+    198,
+    151644,
+    872,
+    198,
+    24669,
+    220,
+    16,
+    25,
+    220,
+    151652,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151653,
+    10724,
+    220,
+    16,
+    25,
+    366,
+    15,
+    13,
+    18,
+    6486,
+    29,
+    151652,
+    151656,
+    151656,
+    151656,
+    151656,
+    151653,
+    27,
+    16,
+    13,
+    19,
+    6486,
+    29,
+    151652,
+    151656,
+    151656,
+    151656,
+    151656,
+    151653,
+    27,
+    17,
+    13,
+    21,
+    6486,
+    29,
+    151652,
+    151656,
+    151656,
+    151656,
+    151656,
+    151653,
+    1906,
+    6165,
+    2766,
+    30,
+    151645,
+    198,
+    151644,
+    77091,
+    198
+   ]
+  },
+  {
+   "name": "tools",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You can call tools."
+    },
+    {
+     "role": "user",
+     "content": "北京和上海的天气？"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "北京",
+         "days": 2,
+         "threshold": 0.1,
+         "opts": {
+          "raw": [
+           1,
+           2.5,
+           null,
+           true
+          ],
+          "note": "a\"b\\c\nd</tool_call>"
+         }
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"上海\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "{\"temp\": 3}"
+    },
+    {
+     "role": "tool",
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"temp\": 9}"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": "Let me also click.",
+     "tool_calls": [
+      {
+       "name": "click",
+       "arguments": {
+        "x": 10,
+        "y": -20
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "ok"
+    },
+    {
+     "role": "assistant",
+     "content": "北京 3°C，上海 9°C。"
+    },
+    {
+     "role": "user",
+     "content": "Thanks"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "查询城市天气 (weather lookup) — supports \"quotes\", back\\slash, <html> & 'apostrophes'",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "城市名, e.g. 北京"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "default": "celsius"
+        },
+        "days": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 14,
+         "default": 3
+        },
+        "threshold": {
+         "type": "number",
+         "default": 0.5,
+         "examples": [
+          1e-05,
+          1e+16,
+          100.0,
+          -0.0,
+          1.5e-07,
+          123456789.125
+         ]
+        },
+        "detail": {
+         "type": "boolean",
+         "default": false,
+         "nullable": null
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "click",
+      "description": "Click at a screen position.\nNewlines\tand tabs\u0001control.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "x": {
+         "type": "integer"
+        },
+        "y": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "x",
+        "y"
+       ]
+      }
+     }
+    }
+   ],
+   "kwargs": {
+    "add_generation_prompt": true
+   },
+   "media": [],
+   "rendered": "<|im_start|>system\nYou can call tools.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"查询城市天气 (weather lookup) — supports \\\"quotes\\\", back\\\\slash, <html> & 'apostrophes'\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"城市名, e.g. 北京\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"], \"default\": \"celsius\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14, \"default\": 3}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"examples\": [1e-05, 1e+16, 100.0, -0.0, 1.5e-07, 123456789.125]}, \"detail\": {\"type\": \"boolean\", \"default\": false, \"nullable\": null}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"click\", \"description\": \"Click at a screen position.\\nNewlines\\tand tabs\\u0001control.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"x\": {\"type\": \"integer\"}, \"y\": {\"type\": \"integer\"}}, \"required\": [\"x\", \"y\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n北京和上海的天气？<|im_end|>\n<|im_start|>assistant\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"北京\", \"days\": 2, \"threshold\": 0.1, \"opts\": {\"raw\": [1, 2.5, null, true], \"note\": \"a\\\"b\\\\c\\nd</tool_call>\"}}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"上海\"}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"temp\": 3}\n</tool_response>\n<tool_response>\n{\"temp\": 9}\n</tool_response><|im_end|>\n<|im_start|>assistant\nLet me also click.\n<tool_call>\n{\"name\": \"click\", \"arguments\": {\"x\": 10, \"y\": -20}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n<|im_start|>assistant\n北京 3°C，上海 9°C。<|im_end|>\n<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n",
+   "expanded": "<|im_start|>system\nYou can call tools.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"查询城市天气 (weather lookup) — supports \\\"quotes\\\", back\\\\slash, <html> & 'apostrophes'\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"城市名, e.g. 北京\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"], \"default\": \"celsius\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 14, \"default\": 3}, \"threshold\": {\"type\": \"number\", \"default\": 0.5, \"examples\": [1e-05, 1e+16, 100.0, -0.0, 1.5e-07, 123456789.125]}, \"detail\": {\"type\": \"boolean\", \"default\": false, \"nullable\": null}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"click\", \"description\": \"Click at a screen position.\\nNewlines\\tand tabs\\u0001control.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"x\": {\"type\": \"integer\"}, \"y\": {\"type\": \"integer\"}}, \"required\": [\"x\", \"y\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n北京和上海的天气？<|im_end|>\n<|im_start|>assistant\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"北京\", \"days\": 2, \"threshold\": 0.1, \"opts\": {\"raw\": [1, 2.5, null, true], \"note\": \"a\\\"b\\\\c\\nd</tool_call>\"}}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"上海\"}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"temp\": 3}\n</tool_response>\n<tool_response>\n{\"temp\": 9}\n</tool_response><|im_end|>\n<|im_start|>assistant\nLet me also click.\n<tool_call>\n{\"name\": \"click\", \"arguments\": {\"x\": 10, \"y\": -20}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n<|im_start|>assistant\n北京 3°C，上海 9°C。<|im_end|>\n<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n",
+   "input_ids": [
+    151644,
+    8948,
+    198,
+    2610,
+    646,
+    1618,
+    7375,
+    382,
+    2,
+    13852,
+    271,
+    2610,
+    1231,
+    1618,
+    825,
+    476,
+    803,
+    5746,
+    311,
+    7789,
+    448,
+    279,
+    1196,
+    3239,
+    382,
+    2610,
+    525,
+    3897,
+    448,
+    729,
+    32628,
+    2878,
+    366,
+    15918,
+    1472,
+    15918,
+    29,
+    11874,
+    9492,
+    510,
+    27,
+    15918,
+    397,
+    4913,
+    1313,
+    788,
+    330,
+    1688,
+    497,
+    330,
+    1688,
+    788,
+    5212,
+    606,
+    788,
+    330,
+    455,
+    69364,
+    497,
+    330,
+    4684,
+    788,
+    330,
+    51154,
+    99490,
+    104307,
+    320,
+    15206,
+    18615,
+    8,
+    1959,
+    11554,
+    7245,
+    53282,
+    16215,
+    1182,
+    3422,
+    50256,
+    11,
+    366,
+    1551,
+    29,
+    609,
+    364,
+    391,
+    535,
+    21990,
+    288,
+    22772,
+    330,
+    13786,
+    788,
+    5212,
+    1313,
+    788,
+    330,
+    1700,
+    497,
+    330,
+    13193,
+    788,
+    5212,
+    8926,
+    788,
+    5212,
+    1313,
+    788,
+    330,
+    917,
+    497,
+    330,
+    4684,
+    788,
+    330,
+    99490,
+    13072,
+    11,
+    384,
+    1302,
+    13,
+    94305,
+    245,
+    46553,
+    14345,
+    330,
+    3843,
+    788,
+    5212,
+    1313,
+    788,
+    330,
+    917,
+    497,
+    330,
+    9018,
+    788,
+    4383,
+    66,
+    40247,
+    497,
+    330,
+    69,
+    47910,
+    7914,
+    330,
+    2258,
+    788,
+    330,
+    66,
+    40247,
+    14345,
+    330,
+    13778,
+    788,
+    5212,
+    1313,
+    788,
+    330,
+    11662,
+    497,
+    330,
+    37988,
+    788,
+    220,
+    16,
+    11,
+    330,
+    39187,
+    788,
+    220,
+    16,
+    19,
+    11,
+    330,
+    2258,
+    788,
+    220,
+    18,
+    2137,
+    330,
+    28902,
+    788,
+    5212,
+    1313,
+    788,
+    330,
+    4082,
+    497,
+    330,
+    2258,
+    788,
+    220,
+    15,
+    13,
+    20,
+    11,
+    330,
+    51668,
+    788,
+    508,
+    16,
+    68,
+    12,
+    15,
+    20,
+    11,
+    220,
+    16,
+    68,
+    10,
+    16,
+    21,
+    11,
+    220,
+    16,
+    15,
+    15,
+    13,
+    15,
+    11,
+    481,
+    15,
+    13,
+    15,
+    11,
+    220,
+    16,
+    13,
+    20,
+    68,
+    12,
+    15,
+    22,
+    11,
+    220,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    13,
+    16,
+    17,
+    20,
+    66125,
+    330,
+    14585,
+    788,
+    5212,
+    1313,
+    788,
+    330,
+    6117,
+    497,
+    330,
+    2258,
+    788,
+    895,
+    11,
+    330,
+    12902,
+    788,
+    845,
+    38154,
+    330,
+    6279,
+    788,
+    4383,
+    8926,
+    1341,
+    3417,
+    532,
+    4913,
+    1313,
+    788,
+    330,
+    1688,
+    497,
+    330,
+    1688,
+    788,
+    5212,
+    606,
+    788,
+    330,
+    3678,
+    497,
+    330,
+    4684,
+    788,
+    330,
+    2612,
+    518,
+    264,
+    4171,
+    2309,
+    7110,
+    77,
+    3564,
+    7969,
+    4955,
+    437,
+    22398,
+    3770,
+    15,
+    15,
+    15,
+    16,
+    2865,
+    10465,
+    330,
+    13786,
+    788,
+    5212,
+    1313,
+    788,
+    330,
+    1700,
+    497,
+    330,
+    13193,
+    788,
+    5212,
+    87,
+    788,
+    5212,
+    1313,
+    788,
+    330,
+    11662,
+    14345,
+    330,
+    88,
+    788,
+    5212,
+    1313,
+    788,
+    330,
+    11662,
+    9207,
+    2137,
+    330,
+    6279,
+    788,
+    4383,
+    87,
+    497,
+    330,
+    88,
+    1341,
+    3417,
+    532,
+    522,
+    15918,
+    1339,
+    2461,
+    1817,
+    729,
+    1618,
+    11,
+    470,
+    264,
+    2951,
+    1633,
+    448,
+    729,
+    829,
+    323,
+    5977,
+    2878,
+    220,
+    151657,
+    151658,
+    11874,
+    9492,
+    510,
+    151657,
+    198,
+    4913,
+    606,
+    788,
+    366,
+    1688,
+    11494,
+    8066,
+    330,
+    16370,
+    788,
+    366,
+    2116,
+    56080,
+    40432,
+    31296,
+    151658,
+    151645,
+    198,
+    151644,
+    872,
+    198,
+    68990,
+    33108,
+    100633,
+    9370,
+    104307,
+    11319,
+    151645,
+    198,
+    151644,
+    77091,
+    198,
+    151657,
+    198,
+    4913,
+    606,
+    788,
+    330,
+    455,
+    69364,
+    497,
+    330,
+    16370,
+    788,
+    5212,
+    8926,
+    788,
+    330,
+    68990,
+    497,
+    330,
+    13778,
+    788,
+    220,
+    17,
+    11,
+    330,
+    28902,
+    788,
+    220,
+    15,
+    13,
+    16,
+    11,
+    330,
+    10518,
+    788,
+    5212,
+    1041,
+    788,
+    508,
+    16,
+    11,
+    220,
+    17,
+    13,
+    20,
+    11,
+    845,
+    11,
+    830,
+    1125,
+    330,
+    9974,
+    788,
+    330,
+    64,
+    2105,
+    65,
+    3422,
+    66,
+    59,
+    303,
+    151658,
+    30975,
+    532,
+    151658,
+    198,
+    151657,
+    198,
+    4913,
+    606,
+    788,
+    330,
+    455,
+    69364,
+    497,
+    330,
+    16370,
+    788,
+    5212,
+    8926,
+    788,
+    330,
+    100633,
+    95642,
+    151658,
+    151645,
+    198,
+    151644,
+    872,
+    198,
+    151665,
+    198,
+    4913,
+    3888,
+    788,
+    220,
+    18,
+    532,
+    151666,
+    198,
+    151665,
+    198,
+    4913,
+    3888,
+    788,
+    220,
+    24,
+    532,
+    151666,
+    151645,
+    198,
+    151644,
+    77091,
+    198,
+    10061,
+    752,
+    1083,
+    4205,
+    624,
+    151657,
+    198,
+    4913,
+    606,
+    788,
+    330,
+    3678,
+    497,
+    330,
+    16370,
+    788,
+    5212,
+    87,
+    788,
+    220,
+    16,
+    15,
+    11,
+    330,
+    88,
+    788,
+    481,
+    17,
+    15,
+    11248,
+    151658,
+    151645,
+    198,
+    151644,
+    872,
+    198,
+    151665,
+    198,
+    562,
+    198,
+    151666,
+    151645,
+    198,
+    151644,
+    77091,
+    198,
+    68990,
+    220,
+    18,
+    30937,
+    3837,
+    100633,
+    220,
+    24,
+    30937,
+    1773,
+    151645,
+    198,
+    151644,
+    872,
+    198,
+    12658,
+    151645,
+    198,
+    151644,
+    77091,
+    198
+   ]
+  },
+  {
+   "name": "tool_image",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Take a screenshot."
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "function": {
+        "name": "click",
+        "arguments": {
+         "x": 1,
+         "y": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": [
+      {
+       "type": "image"
+      },
+      {
+       "type": "text",
+       "text": "screenshot"
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "click",
+      "description": "Click at a screen position.\nNewlines\tand tabs\u0001control.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "x": {
+         "type": "integer"
+        },
+        "y": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "x",
+        "y"
+       ]
+      }
+     }
+    }
+   ],
+   "kwargs": {
+    "add_generation_prompt": true,
+    "add_vision_id": true
+   },
+   "media": [
+    "image:rgba"
+   ],
+   "rendered": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"click\", \"description\": \"Click at a screen position.\\nNewlines\\tand tabs\\u0001control.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"x\": {\"type\": \"integer\"}, \"y\": {\"type\": \"integer\"}}, \"required\": [\"x\", \"y\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nTake a screenshot.<|im_end|>\n<|im_start|>assistant\n<tool_call>\n{\"name\": \"click\", \"arguments\": {\"x\": 1, \"y\": 2}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nPicture 1: <|vision_start|><|image_pad|><|vision_end|>screenshot\n</tool_response><|im_end|>\n<|im_start|>assistant\n",
+   "expanded": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"click\", \"description\": \"Click at a screen position.\\nNewlines\\tand tabs\\u0001control.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"x\": {\"type\": \"integer\"}, \"y\": {\"type\": \"integer\"}}, \"required\": [\"x\", \"y\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nTake a screenshot.<|im_end|>\n<|im_start|>assistant\n<tool_call>\n{\"name\": \"click\", \"arguments\": {\"x\": 1, \"y\": 2}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nPicture 1: <|vision_start|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|vision_end|>screenshot\n</tool_response><|im_end|>\n<|im_start|>assistant\n",
+   "input_ids": [
+    151644,
+    8948,
+    198,
+    2,
+    13852,
+    271,
+    2610,
+    1231,
+    1618,
+    825,
+    476,
+    803,
+    5746,
+    311,
+    7789,
+    448,
+    279,
+    1196,
+    3239,
+    382,
+    2610,
+    525,
+    3897,
+    448,
+    729,
+    32628,
+    2878,
+    366,
+    15918,
+    1472,
+    15918,
+    29,
+    11874,
+    9492,
+    510,
+    27,
+    15918,
+    397,
+    4913,
+    1313,
+    788,
+    330,
+    1688,
+    497,
+    330,
+    1688,
+    788,
+    5212,
+    606,
+    788,
+    330,
+    3678,
+    497,
+    330,
+    4684,
+    788,
+    330,
+    2612,
+    518,
+    264,
+    4171,
+    2309,
+    7110,
+    77,
+    3564,
+    7969,
+    4955,
+    437,
+    22398,
+    3770,
+    15,
+    15,
+    15,
+    16,
+    2865,
+    10465,
+    330,
+    13786,
+    788,
+    5212,
+    1313,
+    788,
+    330,
+    1700,
+    497,
+    330,
+    13193,
+    788,
+    5212,
+    87,
+    788,
+    5212,
+    1313,
+    788,
+    330,
+    11662,
+    14345,
+    330,
+    88,
+    788,
+    5212,
+    1313,
+    788,
+    330,
+    11662,
+    9207,
+    2137,
+    330,
+    6279,
+    788,
+    4383,
+    87,
+    497,
+    330,
+    88,
+    1341,
+    3417,
+    532,
+    522,
+    15918,
+    1339,
+    2461,
+    1817,
+    729,
+    1618,
+    11,
+    470,
+    264,
+    2951,
+    1633,
+    448,
+    729,
+    829,
+    323,
+    5977,
+    2878,
+    220,
+    151657,
+    151658,
+    11874,
+    9492,
+    510,
+    151657,
+    198,
+    4913,
+    606,
+    788,
+    366,
+    1688,
+    11494,
+    8066,
+    330,
+    16370,
+    788,
+    366,
+    2116,
+    56080,
+    40432,
+    31296,
+    151658,
+    151645,
+    198,
+    151644,
+    872,
+    198,
+    17814,
+    264,
+    36190,
+    13,
+    151645,
+    198,
+    151644,
+    77091,
+    198,
+    151657,
+    198,
+    4913,
+    606,
+    788,
+    330,
+    3678,
+    497,
+    330,
+    16370,
+    788,
+    5212,
+    87,
+    788,
+    220,
+    16,
+    11,
+    330,
+    88,
+    788,
+    220,
+    17,
+    11248,
+    151658,
+    151645,
+    198,
+    151644,
+    872,
+    198,
+    151665,
+    198,
+    24669,
+    220,
+    16,
+    25,
+    220,
+    151652,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151653,
+    82,
+    31109,
+    198,
+    151666,
+    151645,
+    198,
+    151644,
+    77091,
+    198
+   ]
+  },
+  {
+   "name": "multi_turn_no_gen",
+   "messages": [
+    {
+     "role": "user",
+     "content": "1+1?"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "2"
+      },
+      {
+       "type": "text",
+       "text": "."
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image"
+      },
+      {
+       "type": "text",
+       "text": "And this?"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": "A picture."
+    }
+   ],
+   "tools": null,
+   "kwargs": {
+    "add_generation_prompt": false
+   },
+   "media": [
+    "image:half"
+   ],
+   "rendered": "<|im_start|>user\n1+1?<|im_end|>\n<|im_start|>assistant\n2.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>And this?<|im_end|>\n<|im_start|>assistant\nA picture.<|im_end|>\n",
+   "expanded": "<|im_start|>user\n1+1?<|im_end|>\n<|im_start|>assistant\n2.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|vision_end|>And this?<|im_end|>\n<|im_start|>assistant\nA picture.<|im_end|>\n",
+   "input_ids": [
+    151644,
+    872,
+    198,
+    16,
+    10,
+    16,
+    30,
+    151645,
+    198,
+    151644,
+    77091,
+    198,
+    17,
+    13,
+    151645,
+    198,
+    151644,
+    872,
+    198,
+    151652,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151655,
+    151653,
+    3036,
+    419,
+    30,
+    151645,
+    198,
+    151644,
+    77091,
+    198,
+    32,
+    6802,
+    13,
+    151645,
+    198
+   ]
+  },
+  {
+   "name": "special_text",
+   "messages": [
+    {
+     "role": "user",
+     "content": "{{ not a template }} {% raw %} <tool_call>x</tool_call> \\n \t tab\r\nCRLF  <|vision_end|>"
+    }
+   ],
+   "tools": null,
+   "kwargs": {
+    "add_generation_prompt": true
+   },
+   "media": [],
+   "rendered": "<|im_start|>user\n{{ not a template }} {% raw %} <tool_call>x</tool_call> \\n \t tab\r\nCRLF  <|vision_end|><|im_end|>\n<|im_start|>assistant\n",
+   "expanded": "<|im_start|>user\n{{ not a template }} {% raw %} <tool_call>x</tool_call> \\n \t tab\r\nCRLF  <|vision_end|><|im_end|>\n<|im_start|>assistant\n",
+   "input_ids": [
+    151644,
+    872,
+    198,
+    2979,
+    537,
+    264,
+    3811,
+    3869,
+    52261,
+    7112,
+    1018,
+    92,
+    220,
+    151657,
+    87,
+    151658,
+    1124,
+    77,
+    7018,
+    5651,
+    319,
+    34,
+    80658,
+    256,
+    151653,
+    151645,
+    198,
+    151644,
+    77091,
+    198
+   ]
+  }
+ ]
+}

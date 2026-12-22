@@ -1,0 +1,15 @@
+[package]
+name = "archon-media"
+description = "Media decoding and HF-exact vision preprocessing for archon model families"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+archon-core.workspace = true
+image.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+safetensors.workspace = true

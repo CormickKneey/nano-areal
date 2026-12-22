@@ -11,11 +11,14 @@
 //! * [`Model`] / [`KvCache`] — what the engine needs from a model family:
 //!   media encoding, host-side sequence layout, and a packed multi-sequence
 //!   forward over KV caches.
+//! * [`Media`] / [`MediaProcessor`] — raw request media and the family's
+//!   preprocessing into [`MediaInput`]s.
 
 pub mod backend;
 pub mod dtype;
 pub mod error;
 pub mod host;
+pub mod media;
 pub mod model;
 pub mod quant;
 pub mod shape;
@@ -26,6 +29,7 @@ pub use backend::{AttnMask, Backend, BinaryOp, ReduceOp, UnaryOp};
 pub use dtype::DType;
 pub use error::{Error, Result};
 pub use host::{HostData, HostTensor};
+pub use media::{Media, MediaProcessor, ProcessedMedia, RgbImage, Video};
 pub use model::{
     KvCache, LogitsRows, MediaEmbedding, MediaInput, MediaMeta, MediaSpan, Modality, Model, ModelSpec, SeqChunk,
     SequenceLayout, SpecialTokens,

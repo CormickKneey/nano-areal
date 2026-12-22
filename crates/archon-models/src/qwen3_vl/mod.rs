@@ -2,8 +2,11 @@
 
 pub mod config;
 pub mod positions;
+pub mod processor;
 mod text;
 mod vision;
+
+use std::path::Path;
 
 use archon_core::{
     Backend, Error, KvCache, MediaEmbedding, MediaInput, MediaMeta, Modality, Model, ModelSpec, PrefixNaming, Result,
@@ -11,10 +14,30 @@ use archon_core::{
 };
 use archon_nn::Weights;
 
-use crate::LoadOptions;
+use crate::{Family, LoadOptions, Processor, ProcessorOptions};
 pub use config::Config;
 use text::TextTower;
 use vision::VisionTower;
+
+/// Registry entry: [`Qwen3Vl`] + [`processor::load`].
+pub struct Qwen3VlFamily;
+
+impl Family for Qwen3VlFamily {
+    const NAME: &'static str = "qwen3_vl";
+    const MODEL_TYPES: &'static [&'static str] = &["qwen3_vl"];
+
+    fn load_model<B: Backend>(
+        config: &str,
+        weights: &dyn WeightSource,
+        opts: &LoadOptions,
+    ) -> Result<Box<dyn Model<B>>> {
+        Ok(Box::new(Qwen3Vl::<B>::load(config, weights, opts)?))
+    }
+
+    fn processor(dir: &Path, opts: &ProcessorOptions) -> Result<Processor> {
+        processor::load(dir, opts)
+    }
+}
 
 pub struct Qwen3Vl<B: Backend> {
     cfg: Config,
