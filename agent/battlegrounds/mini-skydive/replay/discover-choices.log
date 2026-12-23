@@ -1,0 +1,4 @@
+D 18:00:01.0000001 GameState.DebugPrintEntityChoices() - id=5 Player=TestHero TaskList=20 ChoiceType=GENERAL CountMin=1 CountMax=1
+D 18:00:01.0000001 GameState.DebugPrintEntityChoices() -   Entities[0]=[entityName=Alleycat id=71 zone=SETASIDE zonePos=0 cardId=CFM_315 player=1]
+D 18:00:01.0000001 GameState.DebugPrintEntityChoices() -   Entities[1]=[entityName=Sellemental id=72 zone=SETASIDE zonePos=0 cardId=BGS_115 player=1]
+D 18:01:05.000 GameState.SendChoices() - id=5 ChoiceType=GENERAL

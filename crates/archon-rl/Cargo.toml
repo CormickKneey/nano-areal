@@ -1,0 +1,29 @@
+[package]
+name = "archon-rl"
+description = "RL runtime: trajectories, the off-policy buffer, environments and rewards, the inference-first train-serve runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+archon-core.workspace = true
+archon-engine.workspace = true
+archon-server.workspace = true
+archon-train.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+
+[dev-dependencies]
+archon-models.workspace = true
+archon-reference.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+tokio = { workspace = true, features = ["net"] }
+
+[features]
+# Deliberately broken RL contracts (the rl suite must catch them).
+flaws = []

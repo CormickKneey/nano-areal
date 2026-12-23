@@ -1,0 +1,72 @@
+{
+  "label": "archon M6 b4096",
+  "model": "mlx-community/Qwen3-VL-4B-Instruct-4bit",
+  "url": "http://127.0.0.1:8012",
+  "device": "Apple M5 Pro (applegpu_g17s)",
+  "image": "1280x720 png",
+  "corpus_sha256": "1f04db977efd10d9807f9f3bf4435cf5cd1a14907bc7dcff014811ae81b53e2d",
+  "prompt": "Describe this image in detail.",
+  "max_tokens": 256,
+  "extra": {
+    "ignore_eos": true,
+    "logit_bias": {
+      "151645": -100,
+      "151643": -100
+    },
+    "top_p": 1.0,
+    "top_k": 0
+  },
+  "idle_footprint_bytes": 6791778144,
+  "peak_footprint_bytes": 8702497064,
+  "sample_head": "This is a vibrant, abstract digital artwork composed of a dynamic collage of geo",
+  "levels": [
+    {
+      "concurrency": 1,
+      "requests": 4,
+      "errors": 0,
+      "wall_s": 12.920096916,
+      "ttft_p50_s": 0.497709292,
+      "ttft_p95_s": 0.49855425,
+      "ttft_mean_s": 0.49796242725000006,
+      "e2e_p50_s": 3.228804458,
+      "decode_tps_p50": 93.2887878468963,
+      "output_tps": 79.25637142333646,
+      "prompt_tokens_mean": 896.0,
+      "output_tokens_mean": 256.0,
+      "peak_footprint_bytes": 7408799584,
+      "first_error": null
+    },
+    {
+      "concurrency": 4,
+      "requests": 8,
+      "errors": 0,
+      "wall_s": 11.010522,
+      "ttft_p50_s": 1.91594975,
+      "ttft_p95_s": 1.957750834,
+      "ttft_mean_s": 1.58073354675,
+      "e2e_p50_s": 5.480712583,
+      "decode_tps_p50": 71.38736206399875,
+      "output_tps": 186.00389699961545,
+      "prompt_tokens_mean": 896.0,
+      "output_tokens_mean": 256.0,
+      "peak_footprint_bytes": 7996231544,
+      "first_error": null
+    },
+    {
+      "concurrency": 8,
+      "requests": 16,
+      "errors": 0,
+      "wall_s": 16.830357208,
+      "ttft_p50_s": 2.639888667,
+      "ttft_p95_s": 4.199814333,
+      "ttft_mean_s": 2.9205274063125,
+      "e2e_p50_s": 8.353487958,
+      "decode_tps_p50": 44.082868558459,
+      "output_tps": 243.36976033123304,
+      "prompt_tokens_mean": 896.0,
+      "output_tokens_mean": 256.0,
+      "peak_footprint_bytes": 8702497064,
+      "first_error": null
+    }
+  ]
+}

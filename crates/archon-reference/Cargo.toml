@@ -1,0 +1,12 @@
+[package]
+name = "archon-reference"
+description = "Slow, readable CPU backend: the executable specification of the Backend contract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+archon-core.workspace = true
+half.workspace = true
+libm.workspace = true

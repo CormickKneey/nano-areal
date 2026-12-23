@@ -1,0 +1,599 @@
+{
+  "model": "Qwen/Qwen2.5-Omni-3B",
+  "adapter": null,
+  "temperature": 0.0,
+  "eval": {
+    "version": 0,
+    "n": 96,
+    "reward": 0.28124999999999994,
+    "info": {
+      "correct": 0.28124999999999994,
+      "count/correct": 0.46875,
+      "count/formatted": 1.0,
+      "formatted": 0.8125,
+      "pitch/correct": 0.3125,
+      "pitch/formatted": 1.0,
+      "sync/correct": 0.0625,
+      "sync/formatted": 0.4375
+    },
+    "seconds": 38.098739667,
+    "examples": [
+      {
+        "task": "count-1000000",
+        "answer": "C",
+        "text": "I hear a series of beeps, each lasting for a short duration. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000001",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000002",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000003",
+        "answer": "D",
+        "text": "I hear a series of beeps, each lasting for a short duration. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000004",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000005",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000006",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000007",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000008",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000009",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000010",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000011",
+        "answer": "A",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000012",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000013",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000014",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000015",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000016",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000017",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000018",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000019",
+        "answer": "D",
+        "text": "I hear a series of beeps, each lasting for a short duration. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000020",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000021",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000022",
+        "answer": "A",
+        "text": "I hear a series of beeps, each followed by a brief pause. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000023",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000024",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000025",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000026",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. The first beep is followed by a pause, then another beep, and finally a third beep. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000027",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000028",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000029",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000030",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000031",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000000",
+        "answer": "B",
+        "text": "I hear three tones, one after another. The first tone is lower in pitch, the second tone is higher, and the third tone is the highest. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000001",
+        "answer": "D",
+        "text": "I hear three tones, one after another. The first tone is lower in pitch, the second tone is higher, and the third tone is lower again. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000002",
+        "answer": "C",
+        "text": "I hear three tones, one after another. The first tone is lower in pitch, the second tone is higher, and the third tone is the highest. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000003",
+        "answer": "A",
+        "text": "I hear three beeps, each with a different pitch. The first one is lower, the second one is higher, and the third one is the highest. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000004",
+        "answer": "B",
+        "text": "I hear three beeps, each with a different pitch. The first one is lower, the second one is higher, and the third one is the highest. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000005",
+        "answer": "B",
+        "text": "I hear three tones, one after another. The first tone is a high-pitched beep, the second is a lower-pitched beep, and the third is a very low-pitched beep. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000006",
+        "answer": "B",
+        "text": "I hear three beeps, each with a different pitch. The first one is lower, the second one is higher, and the third one is the highest. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000007",
+        "answer": "A",
+        "text": "I hear three tones, one after another. The first tone is lower in pitch, the second tone is higher, and the third tone is the highest. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000008",
+        "answer": "C",
+        "text": "I hear three beeps, each with a different pitch. The first one is lower, the second one is higher, and the third one is the highest. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000009",
+        "answer": "A",
+        "text": "I hear three tones, one after another. The first tone is higher pitched than the second, and the second is higher pitched than the third. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000010",
+        "answer": "B",
+        "text": "I hear three tones, one after another. The first tone is higher pitched than the second, and the second is higher pitched than the third. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000011",
+        "answer": "A",
+        "text": "I hear three tones, one after another. The first tone is lower in pitch, the second tone is higher, and the third tone is lower again. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000012",
+        "answer": "D",
+        "text": "I hear three tones, one after another. The first tone is lower in pitch, the second tone is higher, and the third tone is the highest. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000013",
+        "answer": "A",
+        "text": "I hear three beeps, each with a different pitch. The first beep is the lowest, the second is higher, and the third is the highest. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000014",
+        "answer": "B",
+        "text": "I hear three beeps, each with a different pitch. The first one is lower, the second one is higher, and the third one is the highest. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000015",
+        "answer": "A",
+        "text": "I hear three beeps, each with a different pitch. The first beep is the lowest, the second is higher, and the third is the highest. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000016",
+        "answer": "A",
+        "text": "I hear three tones, one after another. The first tone is lower in pitch, the second tone is higher, and the third tone is lower again. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000017",
+        "answer": "A",
+        "text": "I hear three tones, one after another. The first tone is lower in pitch, the second tone is higher, and the third tone is the highest. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000018",
+        "answer": "D",
+        "text": "I hear three tones, one after another. The first tone is higher pitched than the second, and the second is higher pitched than the third. <answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000019",
+        "answer": "A",
+        "text": "I hear three beeps, each with a different pitch. The first one is lower, the second one is higher, and the third one is the highest. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000020",
+        "answer": "C",
+        "text": "I hear three tones, one after another. The first tone is lower in pitch, the second tone is higher, and the third tone is the highest. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000021",
+        "answer": "B",
+        "text": "I hear three beeps, each with a different pitch. The first beep is lower in pitch, the second is higher, and the third is the highest. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000022",
+        "answer": "B",
+        "text": "I hear three tones, one after another. The first tone is lower in pitch, the second tone is higher, and the third tone is the highest. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000023",
+        "answer": "D",
+        "text": "I hear three beeps, each with a different pitch. The first beep is the lowest, the second is higher, and the third is the highest. <answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000024",
+        "answer": "C",
+        "text": "I hear three tones, one after another. The first tone is lower in pitch, the second tone is higher, and the third tone is the highest. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000025",
+        "answer": "C",
+        "text": "I hear three tones, one after another. The first tone is higher pitched than the second, and the second is higher pitched than the third. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000026",
+        "answer": "A",
+        "text": "I hear three beeps, each with a different pitch. The first one is the lowest, the second is higher, and the third is the highest. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000027",
+        "answer": "A",
+        "text": "I hear three tones, one after another. The first tone is lower in pitch, the second tone is higher, and the third tone is the highest. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000028",
+        "answer": "D",
+        "text": "I hear three tones, one after another. The first tone is higher pitched than the second, and the second is higher pitched than the third. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000029",
+        "answer": "B",
+        "text": "I hear three tones, one after another. The first tone is lower in pitch, the second tone is higher, and the third tone is the highest. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000030",
+        "answer": "D",
+        "text": "I hear three beeps, each with a different pitch. The first beep is the lowest, the second is higher, and the third is the highest. <answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000031",
+        "answer": "B",
+        "text": "I hear three tones, one after another. The first tone is lower in pitch, the second tone is higher, and the third tone is the highest. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000000",
+        "answer": "B",
+        "text": "I hear a beep sound and then see the screen change to a solid color. The beep sounds when the screen is orange. Therefore, the answer is C.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000001",
+        "answer": "A",
+        "text": "The screen shows a solid color, and the color changes from one to another. The first color is green, then blue, and finally red. The beep sounds when the screen is red. Therefore, the answer is C.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000002",
+        "answer": "D",
+        "text": "I hear a beep sound and see the screen showing three colors in turn. The colors are green, blue, and purple. The beep sounds when the screen is showing the third color, which is purple. Therefore, the answer is <answer>C</answer>.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000003",
+        "answer": "A",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks about the color that fills the screen when a beep sounds, and the correct answer is not provided in the options. Therefore, there is no correct answer based on the information given.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000004",
+        "answer": "A",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks about the color that fills the screen when a beep sounds, and the correct answer is not provided in the options. Therefore, there is no correct answer based on the information given.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000005",
+        "answer": "C",
+        "text": "The screen shows three colors in turn, and the sequence is yellow, red, and purple. When the beep sounds, the screen is filled with red. Therefore, the correct answer is B.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000006",
+        "answer": "B",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks about the color that fills the screen when a beep sounds, and the correct answer is not provided in the options. Therefore, there is no correct answer based on the information given.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000007",
+        "answer": "B",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks about the color that fills the screen when a single beep sounds. Since the beep is the only sound mentioned, and the screen shows three colors, the color that fills the screen when the beep sounds is the one that is not shown in the sequence. The sequence is not provided, but the question implies that the color that is not shown is the one that fills the screen when the beep sounds. Given the options, the color that is not shown in the sequence is likely the one that is not listed. Therefore, the color that fills the screen when the beep sounds is the one that is not shown in the sequence, which is not listed in the options. However, since the question asks for the color that fills the screen when the beep sounds, and the beep is the only sound mentioned, the color that fills the screen when the beep sounds",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000008",
+        "answer": "C",
+        "text": "The screen shows three colors in turn, and the sequence is yellow, blue, green. When the beep sounds, the screen is filled with blue. Therefore, the correct answer is B.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000009",
+        "answer": "C",
+        "text": "The screen shows three colors in turn, and the sequence is yellow, purple, and orange. When the beep sounds, the screen is filled with the color orange. Therefore, the correct answer is C.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000010",
+        "answer": "C",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks about the color that fills the screen when a beep sounds, and the correct answer is D. yellow. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000011",
+        "answer": "A",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks about the color that fills the screen when a beep sounds, and the correct answer is D. yellow. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000012",
+        "answer": "A",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks about the color that fills the screen when a beep sounds, and the correct answer is D. green. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000013",
+        "answer": "B",
+        "text": "I hear a beep sound and then see the screen change to a solid color. The beep sounds after the screen has turned orange. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000014",
+        "answer": "A",
+        "text": "The screen shows three colors in turn, and the sequence is green, orange, and red. When the beep sounds, the screen is filled with the color red. Therefore, the correct answer is <answer>C</answer>.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000015",
+        "answer": "A",
+        "text": "The screen shows three colors in turn, and the sequence is red, purple, yellow. When the beep sounds, the screen is filled with yellow. Therefore, the correct answer is <answer>C</answer>.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000016",
+        "answer": "D",
+        "text": "The screen shows three colors in turn, and the sequence is blue, orange, and purple. The beep sounds after the orange color fills the screen. Therefore, the correct answer is B.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000017",
+        "answer": "D",
+        "text": "The screen shows three colors in turn, and the sequence is red, yellow, and purple. When the beep sounds, the screen is filled with purple. Therefore, the correct answer is <answer>C</answer>.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000018",
+        "answer": "D",
+        "text": "The screen shows three colors in turn, and the sequence is yellow, purple, and red. When the beep sounds, the screen is filled with red. Therefore, the correct answer is <answer>C</answer>.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000019",
+        "answer": "B",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks about the color that fills the screen when a beep sounds, and the correct answer is D. blue. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000020",
+        "answer": "A",
+        "text": "The screen shows a solid color, and the color changes from green to red to blue. When the beep sounds, the screen is filled with red. Therefore, the answer is B.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000021",
+        "answer": "A",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks about the color that fills the screen when a beep sounds, and the correct answer is not provided in the options. Therefore, there is no correct answer based on the information given.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000022",
+        "answer": "D",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks about the color that fills the screen when a beep sounds, and the correct answer is D. yellow. <answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000023",
+        "answer": "B",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks specifically about the color that fills the screen when the beep sounds. Since the beep is the only sound mentioned, and the colors are not described in relation to the beep, we cannot determine the color that fills the screen when the beep sounds. Therefore, there is not enough information to answer the question accurately. However, if we assume the question is asking about the color that fills the screen when the beep sounds, and since the beep is the only sound mentioned, we cannot determine the color that fills the screen when the beep sounds. Therefore, there is not enough information to answer the question accurately.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000024",
+        "answer": "A",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks about the color that fills the screen when a beep sounds, and the correct answer is not provided in the options. Therefore, there is no correct answer based on the information given.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000025",
+        "answer": "D",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks about the color that fills the screen when a beep sounds, and the correct answer is not provided in the options. Therefore, there is no correct answer based on the information given.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000026",
+        "answer": "B",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks about the color that fills the screen when a beep sounds, and the correct answer is D. yellow. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000027",
+        "answer": "A",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks about the color that fills the screen when a beep sounds, and the correct answer is not provided in the options. Therefore, there is no correct answer based on the information given.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000028",
+        "answer": "A",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks about the color that fills the screen when a beep sounds, and the correct answer is D. green.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000029",
+        "answer": "A",
+        "text": "The screen shows three colors in turn, and the sequence is not specified in the audio. However, the question asks about the color that fills the screen when a beep sounds, and the correct answer is not provided in the options. Therefore, there is no correct answer based on the information given.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000030",
+        "answer": "C",
+        "text": "The screen shows three colors in turn, and the sequence is yellow, red, and orange. The beep sounds after the red color fills the screen. Therefore, the correct answer is <answer>B</answer>.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000031",
+        "answer": "C",
+        "text": "The screen shows three colors in turn, and the sequence is yellow, blue, and red. When the beep sounds, the screen is filled with red. Therefore, the correct answer is <answer>C</answer>.",
+        "reward": 1.0
+      }
+    ]
+  }
+}

@@ -1,0 +1,599 @@
+{
+  "model": "Qwen/Qwen2.5-Omni-3B",
+  "adapter": null,
+  "temperature": 0.0,
+  "eval": {
+    "version": 0,
+    "n": 96,
+    "reward": 0.03125,
+    "info": {
+      "correct": 0.03125,
+      "count/correct": 0.03125,
+      "count/formatted": 0.125,
+      "formatted": 0.0625,
+      "pitch/correct": 0.0625,
+      "pitch/formatted": 0.0625,
+      "sync/correct": 0.0,
+      "sync/formatted": 0.0
+    },
+    "seconds": 49.943902292,
+    "examples": [
+      {
+        "task": "count-1000000",
+        "answer": "C",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000001",
+        "answer": "A",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000002",
+        "answer": "C",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000003",
+        "answer": "D",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000004",
+        "answer": "C",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000005",
+        "answer": "D",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000006",
+        "answer": "C",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000007",
+        "answer": "B",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000008",
+        "answer": "A",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000009",
+        "answer": "C",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000010",
+        "answer": "B",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000011",
+        "answer": "A",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000012",
+        "answer": "C",
+        "text": "<answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000013",
+        "answer": "D",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000014",
+        "answer": "B",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000015",
+        "answer": "B",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000016",
+        "answer": "C",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000017",
+        "answer": "C",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000018",
+        "answer": "B",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000019",
+        "answer": "D",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000020",
+        "answer": "D",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000021",
+        "answer": "C",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000022",
+        "answer": "A",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000023",
+        "answer": "B",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000024",
+        "answer": "D",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000025",
+        "answer": "A",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000026",
+        "answer": "B",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000027",
+        "answer": "A",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000028",
+        "answer": "B",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000029",
+        "answer": "D",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000030",
+        "answer": "B",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000031",
+        "answer": "B",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000000",
+        "answer": "B",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000001",
+        "answer": "D",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000002",
+        "answer": "C",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000003",
+        "answer": "A",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000004",
+        "answer": "B",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000005",
+        "answer": "B",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000006",
+        "answer": "B",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000007",
+        "answer": "A",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000008",
+        "answer": "C",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000009",
+        "answer": "A",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000010",
+        "answer": "B",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000011",
+        "answer": "A",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000012",
+        "answer": "D",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000013",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000014",
+        "answer": "B",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000015",
+        "answer": "A",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000016",
+        "answer": "A",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000017",
+        "answer": "A",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000018",
+        "answer": "D",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000019",
+        "answer": "A",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000020",
+        "answer": "C",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000021",
+        "answer": "B",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000022",
+        "answer": "B",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000023",
+        "answer": "D",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000024",
+        "answer": "C",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000025",
+        "answer": "C",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000026",
+        "answer": "A",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000027",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000028",
+        "answer": "D",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000029",
+        "answer": "B",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000030",
+        "answer": "D",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000031",
+        "answer": "B",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000000",
+        "answer": "B",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000001",
+        "answer": "A",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000002",
+        "answer": "D",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000003",
+        "answer": "A",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000004",
+        "answer": "A",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000005",
+        "answer": "C",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000006",
+        "answer": "B",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000007",
+        "answer": "B",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000008",
+        "answer": "C",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000009",
+        "answer": "C",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000010",
+        "answer": "C",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000011",
+        "answer": "A",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000012",
+        "answer": "A",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000013",
+        "answer": "B",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000014",
+        "answer": "A",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000015",
+        "answer": "A",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000016",
+        "answer": "D",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000017",
+        "answer": "D",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000018",
+        "answer": "D",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000019",
+        "answer": "B",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000020",
+        "answer": "A",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000021",
+        "answer": "A",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000022",
+        "answer": "D",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000023",
+        "answer": "B",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000024",
+        "answer": "A",
+        "text": "A.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000025",
+        "answer": "D",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000026",
+        "answer": "B",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000027",
+        "answer": "A",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000028",
+        "answer": "A",
+        "text": "D.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000029",
+        "answer": "A",
+        "text": "B.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000030",
+        "answer": "C",
+        "text": "C.",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000031",
+        "answer": "C",
+        "text": "D.",
+        "reward": 0.0
+      }
+    ]
+  }
+}

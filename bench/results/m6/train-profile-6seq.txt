@@ -1,0 +1,20 @@
+loaded in 5.3s (2.88 GiB); 6 sequences, 9223 tokens (4609 scored); LoRA rank 16 = 33.0M params
+| step | total s | encode | forward | head (+ref) | backward | optim | micro-batches | loss | grad norm | peak GiB |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 24.38 | 0.00 | 4.25 | 4.34 | 15.70 | 0.09 | 3 | 0.0471 | 2.900e-1 | 7.14 |
+profiled step: backward 17.42s, of which rules 16.87s (rest: recompute forward, head)
+      4.42s     439 crates/archon-train/src/grad.rs:1085
+      4.23s    1512 crates/archon-train/src/grad.rs:887
+      2.65s     216 crates/archon-train/src/grad.rs:1041
+      1.61s     108 crates/archon-train/src/grad.rs:1012
+      1.17s     216 crates/archon-train/src/grad.rs:961
+      0.86s     213 crates/archon-train/src/grad.rs:946
+      0.70s    1179 crates/archon-train/src/grad.rs:678
+      0.53s    1522 crates/archon-train/src/grad.rs:762
+      0.40s    1522 crates/archon-train/src/grad.rs:660
+      0.19s    1306 crates/archon-train/src/grad.rs:665
+      0.08s      30 crates/archon-train/src/grad.rs:841
+      0.02s     864 crates/archon-train/src/grad.rs:673
+      0.02s      10 crates/archon-train/src/grad.rs:909
+      0.00s      72 crates/archon-train/src/grad.rs:703
+scoring pass (logprobs only): 7.94s, finite: true

@@ -1,0 +1,17 @@
+{
+  "model": "mlx-community/Qwen3-VL-4B-Instruct-4bit",
+  "backend": "Mlx",
+  "device": "Apple M5 Pro (applegpu_g17s)",
+  "train": "/Users/ryanpu/.cache/archon/datasets/clevr_count_70k/train-00000-of-00021.parquet",
+  "train_rows": 1024,
+  "test": "/Users/ryanpu/.cache/archon/datasets/clevr_count_70k/test-00000-of-00001.parquet",
+  "test_rows": 100,
+  "group_size": 8,
+  "max_tokens": 256,
+  "temperature": 1.0,
+  "loss": "Grpo",
+  "lr": 0.00004,
+  "kl_coef": 0.0,
+  "rank": 16,
+  "instruction": " Output the thinking process in <think> </think> and final answer (number) in <answer> </answer> tags."
+}

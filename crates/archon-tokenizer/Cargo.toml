@@ -1,0 +1,15 @@
+[package]
+name = "archon-tokenizer"
+description = "Tokenizer, HF-compatible chat templates, prompt expansion and tool parsing for archon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+archon-core.workspace = true
+tokenizers.workspace = true
+serde_json.workspace = true
+minijinja.workspace = true
+minijinja-contrib.workspace = true
+libc.workspace = true

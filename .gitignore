@@ -25,3 +25,14 @@ codex-*.log
 codex-*-last.txt
 # Keep the authoritative tracked closeout if present
 !.codex-s1-s4-last.txt
+/target
+*.metallib
+/bench/out/
+/fixtures/hf/
+# RL run artifacts: keep config / metrics / evals, not trajectories, media or adapters
+/bench/results/**/trajectories.jsonl
+/bench/results/**/media/
+/bench/results/**/adapter/
+
+# Recorded game logs are test fixtures (a global *.log ignore would drop them)
+!/agent/battlegrounds/mini-skydive/replay/*.log

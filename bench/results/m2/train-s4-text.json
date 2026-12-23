@@ -1,0 +1,50 @@
+{
+  "model": "mlx-community/Qwen3-VL-4B-Instruct-4bit",
+  "backend": "Mlx",
+  "device": "Apple M5 Pro (applegpu_g17s)",
+  "sequences": 18,
+  "tokens": 27667,
+  "scored": 13828,
+  "lengths": [
+    1177,
+    1898
+  ],
+  "image": "none",
+  "rank": 16,
+  "lora_params": 33030144,
+  "kl_coef": 0.01,
+  "micro_batch_tokens": 4096,
+  "weights_gib": 2.881707191467285,
+  "load_s": 2.883917458,
+  "logprobs_s": 18.160189875,
+  "steps": [
+    {
+      "timing": {
+        "encode_s": 5.707999999999999e-6,
+        "forward_s": 11.845767583,
+        "head_s": 13.419881417,
+        "backward_s": 52.261872792000005,
+        "optim_s": 0.10545725,
+        "total_s": 77.644354042
+      },
+      "micro_batches": 8,
+      "loss": 0.013884870997974905,
+      "grad_norm": 0.1555088244289309,
+      "peak_gib": 6.949980765581131
+    },
+    {
+      "timing": {
+        "encode_s": 2.5829999999999997e-6,
+        "forward_s": 12.806783668,
+        "head_s": 14.889599707,
+        "backward_s": 52.174037583,
+        "optim_s": 0.745706167,
+        "total_s": 80.623741917
+      },
+      "micro_batches": 8,
+      "loss": 0.013887563613567425,
+      "grad_norm": 0.15572589426686215,
+      "peak_gib": 7.195097953081131
+    }
+  ]
+}

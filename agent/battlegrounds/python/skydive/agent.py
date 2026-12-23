@@ -1,0 +1,2189 @@
+"""BattlegroundsAgent(AgentBase): plays Battlegrounds against an archon endpoint."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import random
+import time
+import uuid
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from openai import AsyncOpenAI
+
+from skydive.archon import sampling_extra_body
+from skydive.base import AgentBase
+from skydive.dataset import BattlegroundsSFTDatasetRecorder
+from skydive.duplex import (
+    GAME_OVER_CONTINUE_COORDS,
+    DuplexStreamController,
+    FrameDiffGate,
+    ParsedUIAction,
+    RollingFrameBuffer,
+    build_duplex_telemetry,
+    build_hybrid_multimodal_prompt,
+    build_stream_telemetry,
+    extract_placement_from_text,
+    validate_bilibili_room_id,
+)
+from skydive.executor import (
+    BaseExecutor,
+    DryRunExecutor,
+    action_to_commands,
+    normalize_overlay,
+    normalized_to_pixel,
+    project_reference_coords,
+)
+from skydive.playbook import PlaybookStore
+from skydive.power_log import (
+    DEFAULT_UPGRADE_COSTS,
+    BattlegroundsState,
+    HandCardState,
+    HeroState,
+    MinionState,
+    PowerLogParser,
+    PowerLogTailer,
+)
+from skydive.reward import (
+    StepOutcome,
+    compute_step_rewards,
+    placement_reward,
+)
+from skydive.state_prompt import (
+    LegalAction,
+    build_prompt,
+    generate_legal_actions,
+    parse_decision,
+)
+from skydive.telemetry import (
+    SupabaseTelemetryClient,
+    read_live_stream_url,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _is_placeholder_hero(card_id: str | None, name: str | None) -> bool:
+    cid = (card_id or "").strip()
+    nm = (name or "").strip()
+    if not cid and not nm:
+        return True
+    if "HERO_PH" in cid.upper():
+        return True
+    low = nm.lower()
+    return (
+        "bartender bob" in low
+        or "unknown" in low
+        or "placeholder" in low
+        or "鲍勃" in nm
+    )
+
+
+def _recruiting_state_key(state: BattlegroundsState) -> tuple[Any, ...]:
+    """Compact fingerprint to detect when an active recruiting turn had zero change."""
+    return (
+        state.game_id,
+        state.turn,
+        state.phase,
+        state.gold,
+        state.tavern_tier,
+        state.shop_frozen,
+        bool(state.hero.hero_power_exhausted) if state.hero else False,
+        state.is_timewarped_shop,
+        state.chronum_left,
+        tuple(c.entity_id for c in state.timewarped_cards),
+        tuple(m.entity_id for m in state.board),
+        tuple(c.entity_id for c in state.hand),
+        tuple(s.entity_id for s in state.shop),
+        tuple(d.entity_id for d in state.discover_options),
+    )
+
+
+def _action_signature(action: LegalAction) -> tuple[Any, ...]:
+    """Stable `(action_type, target_key)` signature for per-turn no-op detection."""
+    p = action.params
+    atype = action.action_type
+    if atype in ("BUY", "BUY_TIMEWARPED"):
+        return (atype, p.get("entity_id"), p.get("shop_index"))
+    if atype == "PLAY":
+        return (
+            atype,
+            p.get("entity_id"),
+            p.get("board_pos"),
+            p.get("target_entity_id"),
+        )
+    if atype == "SELL":
+        return (atype, p.get("entity_id"), p.get("board_index"))
+    if atype == "REORDER":
+        return (atype, p.get("from_index"), p.get("to_index"))
+    if atype == "DISCOVER":
+        return (atype, p.get("entity_id"), p.get("choice_index"))
+    if atype == "UPGRADE":
+        return (atype, p.get("target_tier"))
+    if atype == "FREEZE":
+        return (atype, p.get("currently_frozen"))
+    if atype == "HERO_POWER":
+        return (atype, p.get("entity_id"))
+    return (atype,)
+
+
+def _is_match_ready_to_register(state: BattlegroundsState) -> bool:
+    """Return True only once a match has actually started (turn>=1 or real hero)."""
+    if state.turn >= 1:
+        return True
+    if state.phase == "hero_select" and bool(state.discover_options):
+        return True
+    if state.hero is not None and not _is_placeholder_hero(
+        state.hero.card_id, state.hero.name
+    ):
+        return True
+    return False
+
+
+def _filter_suppressed_actions(
+    legal_actions: list[LegalAction],
+    suppressed_sigs: set[tuple[Any, ...]],
+) -> list[LegalAction]:
+    """Exclude repeatedly failing no-op actions while keeping >=1 legal option."""
+    if not suppressed_sigs or len(legal_actions) <= 1:
+        return legal_actions
+    kept = [
+        a
+        for a in legal_actions
+        if a.action_type in ("END_TURN", "DISCOVER")
+        or _action_signature(a) not in suppressed_sigs
+    ]
+    if not kept:
+        return legal_actions
+    return [
+        LegalAction(
+            action_id=idx,
+            action_type=a.action_type,
+            label=a.label,
+            params=dict(a.params),
+        )
+        for idx, a in enumerate(kept)
+    ]
+
+
+def infer_archetype_tag(state: BattlegroundsState) -> str:
+    """Derive a concise board archetype tag from the final board tribes."""
+    tribes = [
+        m.minion_type for m in state.board if m.minion_type and m.minion_type != "All"
+    ]
+    if not tribes:
+        return "Menagerie" if len(state.board) >= 3 else "Tempo"
+    counts = Counter(tribes)
+    top_tribe, top_count = counts.most_common(1)[0]
+    if top_count >= 3 or (len(tribes) >= 2 and top_count / len(tribes) >= 0.5):
+        return top_tribe
+    if len(counts) >= 3:
+        return "Menagerie"
+    return top_tribe
+
+
+@dataclass
+class MatchSummary:
+    """Metadata captured from the most recent Battlegrounds episode."""
+
+    match_id: str
+    started_at: str
+    ended_at: str
+    hero_name: str
+    hero_card_id: str
+    placement: int | None
+    turns_played: int
+    total_reward: float
+    policy_version: str
+    archetype_tag: str
+    response_ids: list[str] = field(default_factory=list)
+    step_turns: list[int] = field(default_factory=list)
+    step_rewards: dict[str, float] = field(default_factory=dict)
+
+
+class DryRunMatchSimulator:
+    """Deterministic lightweight BG simulator for offline dry-run RL episodes."""
+
+    _SHOP_POOL: tuple[tuple[str, str, int, int, str, int], ...] = (
+        ("CFM_315", "Alleycat", 1, 1, "Beast", 1),
+        ("BGS_115", "Sellemental", 2, 2, "Elemental", 1),
+        ("BGS_028", "Deck Swabbie", 2, 2, "Pirate", 1),
+        ("BG20_100", "Sun-Bacon Relaxer", 1, 2, "Quilboar", 1),
+        ("BG21_000", "Swampstriker", 1, 4, "Murloc", 1),
+        ("BGS_019", "Red Whelp", 1, 2, "Dragon", 1),
+        ("BGS_071", "Deflect-o-Bot", 3, 2, "Mech", 3),
+        ("BG24_001", "Risen Rider", 2, 1, "Undead", 1),
+    )
+
+    def __init__(self, seed: int = 42, max_turns: int = 3):
+        self.rng = random.Random(seed)
+        self.max_turns = max(1, max_turns)
+        self._next_eid = 100
+        self.state = BattlegroundsState(
+            game_id=f"bg-dry-{uuid.uuid4().hex[:10]}",
+            turn=1,
+            phase="recruiting",
+            hero=HeroState(
+                entity_id=64,
+                card_id="TB_BaconShop_HERO_22",
+                name="The Lich King",
+                health=30,
+                max_health=30,
+                armor=8,
+                hero_power_id=65,
+                hero_power_card_id="TB_BaconShop_HP_022",
+                hero_power_name="Reborn Rites",
+                hero_power_cost=0,
+                hero_power_exhausted=False,
+                hero_power_passive=False,
+            ),
+            gold=3,
+            max_gold=3,
+            tavern_tier=1,
+            upgrade_cost=5,
+            refresh_cost=1,
+        )
+        self._roll_shop()
+
+    def _alloc_id(self) -> int:
+        self._next_eid += 1
+        return self._next_eid
+
+    def _roll_shop(self) -> None:
+        count = min(6, 2 + self.state.tavern_tier)
+        offers: list[MinionState] = []
+        for pos in range(1, count + 1):
+            cid, name, atk, hp, tribe, tier = self.rng.choice(self._SHOP_POOL)
+            scale = max(1, self.state.tavern_tier)
+            offers.append(
+                MinionState(
+                    entity_id=self._alloc_id(),
+                    card_id=cid,
+                    name=name,
+                    position=pos,
+                    atk=atk + scale - 1,
+                    health=hp + scale - 1,
+                    max_health=hp + scale - 1,
+                    cost=3,
+                    tech_level=tier,
+                    minion_type=tribe,
+                )
+            )
+        self.state.shop = offers
+        self.state.shop_frozen = False
+
+    def apply(self, action: LegalAction) -> int:
+        """Apply a LegalAction; return combat_hp_delta if END_TURN ran combat."""
+        s = self.state
+        p = action.params
+
+        if action.action_type == "BUY":
+            idx = int(p["shop_index"])
+            if (
+                0 <= idx < len(s.shop)
+                and s.gold >= s.shop[idx].cost
+                and len(s.hand) < 10
+            ):
+                bought = s.shop.pop(idx)
+                s.gold -= bought.cost
+                s.hand.append(
+                    HandCardState(
+                        entity_id=bought.entity_id,
+                        card_id=bought.card_id,
+                        name=bought.name,
+                        position=len(s.hand) + 1,
+                        card_type=bought.card_type,
+                        cost=0,
+                        atk=bought.atk,
+                        health=bought.health,
+                        minion_type=bought.minion_type,
+                        keywords=list(bought.keywords),
+                    )
+                )
+            return 0
+
+        if action.action_type == "PLAY":
+            idx = int(p["hand_index"])
+            if 0 <= idx < len(s.hand) and len(s.board) < 7:
+                card = s.hand.pop(idx)
+                pos = int(p.get("board_pos", len(s.board) + 1))
+                insert_at = max(0, min(len(s.board), pos - 1))
+                s.board.insert(
+                    insert_at,
+                    MinionState(
+                        entity_id=card.entity_id,
+                        card_id=card.card_id,
+                        name=card.name,
+                        position=insert_at + 1,
+                        atk=card.atk,
+                        health=card.health,
+                        max_health=card.health,
+                        minion_type=card.minion_type,
+                        keywords=list(card.keywords),
+                    ),
+                )
+                for i, m in enumerate(s.board, start=1):
+                    m.position = i
+            return 0
+
+        if action.action_type == "SELL":
+            idx = int(p["board_index"])
+            if 0 <= idx < len(s.board):
+                s.board.pop(idx)
+                s.gold = min(10, s.gold + 1)
+                for i, m in enumerate(s.board, start=1):
+                    m.position = i
+            return 0
+
+        if action.action_type == "REORDER":
+            i, j = int(p["from_index"]), int(p["to_index"])
+            if 0 <= i < len(s.board) and 0 <= j < len(s.board):
+                s.board[i], s.board[j] = s.board[j], s.board[i]
+                for idx_m, m in enumerate(s.board, start=1):
+                    m.position = idx_m
+            return 0
+
+        if action.action_type == "UPGRADE":
+            if s.tavern_tier < 6 and s.gold >= s.upgrade_cost:
+                s.gold -= s.upgrade_cost
+                s.tavern_tier += 1
+                s.upgrade_cost = DEFAULT_UPGRADE_COSTS.get(s.tavern_tier, 0)
+            return 0
+
+        if action.action_type == "REFRESH":
+            if s.gold >= s.refresh_cost:
+                s.gold -= s.refresh_cost
+                self._roll_shop()
+            return 0
+
+        if action.action_type == "FREEZE":
+            s.shop_frozen = not s.shop_frozen
+            for offer in s.shop:
+                offer.frozen = s.shop_frozen
+            return 0
+
+        if action.action_type == "HERO_POWER":
+            if (
+                s.hero
+                and not s.hero.hero_power_exhausted
+                and s.gold >= s.hero.hero_power_cost
+            ):
+                s.gold -= s.hero.hero_power_cost
+                s.hero.hero_power_exhausted = True
+                if s.board:
+                    if "Reborn" not in s.board[0].keywords:
+                        s.board[0].keywords.append("Reborn")
+            return 0
+
+        if action.action_type == "END_TURN":
+            return self._resolve_combat_and_advance()
+
+        return 0
+
+    def _resolve_combat_and_advance(self) -> int:
+        s = self.state
+        board_power = sum(m.atk + m.health for m in s.board) + s.tavern_tier * 2
+        opp_power = self.rng.randint(2, 5 + s.turn * 3)
+        delta = max(-15, min(15, board_power - opp_power))
+        s.last_combat_hp_delta = delta
+        if delta < 0 and s.hero is not None:
+            dmg = -delta
+            absorb = min(s.hero.armor, dmg)
+            s.hero.armor -= absorb
+            rem = dmg - absorb
+            s.hero.damage += rem
+            s.hero.health = max(0, s.hero.max_health - s.hero.damage)
+
+        hero_dead = s.hero is not None and s.hero.health <= 0
+        if hero_dead or s.turn >= self.max_turns:
+            s.phase = "game_over"
+            # Score placement deterministically from board strength + remaining HP
+            hp_score = s.hero.effective_hp if s.hero else 0
+            strength = board_power + hp_score // 4
+            if hero_dead:
+                s.placement = 8
+            elif strength >= 22:
+                s.placement = 1
+            elif strength >= 18:
+                s.placement = 2
+            elif strength >= 15:
+                s.placement = 3
+            elif strength >= 12:
+                s.placement = 4
+            elif strength >= 9:
+                s.placement = 5
+            elif strength >= 6:
+                s.placement = 6
+            else:
+                s.placement = 7
+            return delta
+
+        s.turn += 1
+        s.max_gold = min(10, 2 + s.turn)
+        s.gold = s.max_gold
+        s.upgrade_cost = max(0, s.upgrade_cost - 1)
+        if s.hero is not None:
+            s.hero.hero_power_exhausted = False
+        if not s.shop_frozen:
+            self._roll_shop()
+        return delta
+
+
+class BattlegroundsAgent(AgentBase):
+    """AgentBase driving one full Hearthstone Battlegrounds match."""
+
+    def __init__(
+        self,
+        *,
+        executor: BaseExecutor | None = None,
+        tailer: PowerLogTailer | None = None,
+        telemetry: SupabaseTelemetryClient | None = None,
+        playbook: PlaybookStore | None = None,
+        dataset_recorder: BattlegroundsSFTDatasetRecorder | None = None,
+        model_name: str = "default",
+        policy_version: str = "v0",
+        adapter_path: str | Path | None = None,
+        training_step: int = 0,
+        stream_youtube_id: str | None = None,
+        stream_bilibili_room: str | None = None,
+        stream_url_file: Path | str | None = None,
+        stream_live_url: str | None = None,
+        max_prompt_tokens: int = 1200,
+        max_output_tokens: int = 150,
+        max_steps_per_turn: int = 12,
+        max_total_steps: int = 120,
+        action_settle_s: float = 0.6,
+        gamma: float = 0.95,
+        tokenizer: Any | None = None,
+        start_monotonic: float | None = None,
+        duplex_enabled: bool = False,
+        multimodal_train: bool = False,
+        attach_frames: bool | None = None,
+        capture_hz: float = 2.5,
+        frame_diff_threshold: float = 0.025,
+        scene_cut_threshold: float = 0.12,
+        max_idle_interval_s: float = 4.0,
+        visual_ui_grounding: bool = True,
+        duplex_controller: DuplexStreamController | None = None,
+        temperature: float = 0.7,
+        top_p: float = 0.85,
+        repetition_penalty: float = 1.0,
+        power_idle_check_s: float = 45.0,
+        visual_gameover_confirm_delay_s: float | None = None,
+        visual_gameover_confirmations: int = 2,
+        relaunch_throttle_s: float = 90.0,
+        stuck_force_restart_throttle_s: float = 180.0,
+        relaunch_wait_s: float = 20.0,
+        missing_window_relaunch_s: float = 30.0,
+        frame_failure_relaunch_threshold: int = 5,
+        combat_to_recruiting_grace_s: float | None = None,
+        post_anim_settle_s: float | None = None,
+        max_combat_anim_wait_s: float = 28.0,
+        noop_repeat_suppress_threshold: int = 2,
+    ):
+        self.executor = executor or DryRunExecutor()
+        self.tailer = tailer
+        self.telemetry = telemetry
+        self.playbook = playbook
+        self.dataset_recorder = dataset_recorder
+        self.model_name = model_name
+        self.policy_version = policy_version
+        self.adapter_path = str(adapter_path) if adapter_path else ""
+        self.training_step = training_step
+        self.stream_youtube_id = stream_youtube_id
+        self.stream_bilibili_room = validate_bilibili_room_id(stream_bilibili_room)
+        self.stream_url_file: Path | None = (
+            Path(stream_url_file) if stream_url_file is not None else None
+        )
+        self.stream_live_url = stream_live_url
+        self.max_prompt_tokens = max_prompt_tokens
+        self.max_output_tokens = max_output_tokens
+        self.max_steps_per_turn = max_steps_per_turn
+        self.max_total_steps = max_total_steps
+        self.action_settle_s = action_settle_s
+        self.gamma = gamma
+        self.tokenizer = tokenizer
+        self._start_monotonic = start_monotonic or time.monotonic()
+        self.duplex_enabled = bool(duplex_enabled or duplex_controller is not None)
+        self.multimodal_train = bool(multimodal_train)
+        self.attach_frames = (
+            bool(self.duplex_enabled and self.multimodal_train)
+            if attach_frames is None
+            else bool(attach_frames)
+        )
+        self.capture_hz = float(capture_hz)
+        self.frame_diff_threshold = float(frame_diff_threshold)
+        self.scene_cut_threshold = float(scene_cut_threshold)
+        self.max_idle_interval_s = float(max_idle_interval_s)
+        self.visual_ui_grounding = bool(visual_ui_grounding)
+        self.duplex_controller = duplex_controller
+        self._active_controller: DuplexStreamController | None = duplex_controller
+        self.temperature = float(temperature)
+        self.top_p = float(top_p)
+        self.repetition_penalty = float(repetition_penalty)
+        self.power_idle_check_s = max(0.0, float(power_idle_check_s))
+        self.visual_gameover_confirm_delay_s = (
+            None
+            if visual_gameover_confirm_delay_s is None
+            else max(0.0, float(visual_gameover_confirm_delay_s))
+        )
+        self.visual_gameover_confirmations = max(1, int(visual_gameover_confirmations))
+        self.relaunch_throttle_s = max(0.0, float(relaunch_throttle_s))
+        self.stuck_force_restart_throttle_s = max(
+            0.0, float(stuck_force_restart_throttle_s)
+        )
+        self.relaunch_wait_s = max(0.0, float(relaunch_wait_s))
+        self.missing_window_relaunch_s = max(0.0, float(missing_window_relaunch_s))
+        self.frame_failure_relaunch_threshold = max(
+            1, int(frame_failure_relaunch_threshold)
+        )
+        self.combat_to_recruiting_grace_s = (
+            None
+            if combat_to_recruiting_grace_s is None
+            else max(0.0, float(combat_to_recruiting_grace_s))
+        )
+        self.post_anim_settle_s = (
+            None
+            if post_anim_settle_s is None
+            else max(0.0, float(post_anim_settle_s))
+        )
+        self.max_combat_anim_wait_s = max(0.0, float(max_combat_anim_wait_s))
+        self.noop_repeat_suppress_threshold = max(
+            1, int(noop_repeat_suppress_threshold)
+        )
+        self._last_relaunch_ts: float = 0.0
+        self._last_think: str = ""
+        self.last_match_summary: MatchSummary | None = None
+        # Recorded policy requests of the current run(); ids missing from
+        # `last_match_summary.response_ids` (failed steps) are never rewarded.
+        self.policy_response_ids: list[str] = []
+
+    async def _maybe_relaunch_hearthstone(
+        self,
+        *,
+        force_restart: bool,
+        reason: str,
+        stop_event: asyncio.Event | None = None,
+        throttle_s: float | None = None,
+    ) -> bool:
+        """Throttled self-healing Hearthstone launch/restart (default 90s)."""
+        now = time.monotonic()
+        effective_throttle = (
+            self.relaunch_throttle_s
+            if throttle_s is None
+            else max(0.0, float(throttle_s))
+        )
+        if (
+            self._last_relaunch_ts > 0.0
+            and (now - self._last_relaunch_ts) < effective_throttle
+        ):
+            logger.info(
+                "Skipping Hearthstone relaunch (reason=%s, force_restart=%s); "
+                "throttled (%.1fs < %.1fs)",
+                reason,
+                force_restart,
+                now - self._last_relaunch_ts,
+                effective_throttle,
+            )
+            return False
+
+        logger.warning(
+            "Triggering self-healing Hearthstone relaunch "
+            "(reason=%s, force_restart=%s)",
+            reason,
+            force_restart,
+        )
+        try:
+            ok = await self.executor.launch_hearthstone(force_restart=force_restart)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Hearthstone relaunch failed (reason=%s): %s: %s",
+                reason,
+                type(exc).__name__,
+                exc,
+            )
+            ok = False
+
+        self._last_relaunch_ts = time.monotonic()
+        if self.relaunch_wait_s > 0.0:
+            logger.info(
+                "Waiting %.1fs for Hearthstone to initialize after relaunch (ok=%s)",
+                self.relaunch_wait_s,
+                ok,
+            )
+            if stop_event is not None:
+                try:
+                    await asyncio.wait_for(
+                        stop_event.wait(), timeout=self.relaunch_wait_s
+                    )
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(self.relaunch_wait_s)
+        return ok
+
+    def _get_or_create_controller(self) -> DuplexStreamController | None:
+        if not self.duplex_enabled:
+            return None
+        if self._active_controller is None:
+            self._active_controller = DuplexStreamController(
+                self.executor,
+                tailer=self.tailer,
+                capture_hz=self.capture_hz,
+                diff_gate=FrameDiffGate(
+                    threshold=self.frame_diff_threshold,
+                    scene_cut_threshold=self.scene_cut_threshold,
+                    max_idle_interval_s=self.max_idle_interval_s,
+                ),
+                frame_buffer=RollingFrameBuffer(max_frames=2),
+            )
+        return self._active_controller
+
+    @property
+    def _stream_telemetry(self) -> dict[str, Any] | None:
+        return self._current_stream_telemetry()
+
+    def _current_stream_telemetry(self) -> dict[str, Any] | None:
+        live_url = read_live_stream_url(self.stream_url_file, self.stream_live_url)
+        return build_stream_telemetry(
+            bilibili_room_id=self.stream_bilibili_room,
+            youtube_video_id=self.stream_youtube_id,
+            live_mjpeg_url=live_url,
+        )
+
+    def _attach_duplex_snapshot(
+        self,
+        snapshot: dict[str, Any],
+        *,
+        controller: DuplexStreamController | None,
+        visual_mode: str = "hybrid",
+        overlay: dict[str, Any] | None = None,
+        last_think: str | None = None,
+    ) -> dict[str, Any]:
+        stream_telemetry = self._current_stream_telemetry()
+        if controller is None:
+            if stream_telemetry is None:
+                return snapshot
+            enriched = dict(snapshot)
+            enriched["duplex"] = build_duplex_telemetry(
+                enabled=False,
+                capture_hz=0.0,
+                multimodal_train=self.multimodal_train,
+                visual_mode="text",
+                last_think=last_think if last_think is not None else self._last_think,
+                stream=stream_telemetry,
+            )
+            return enriched
+        enriched = dict(snapshot)
+        mode: Any = (
+            visual_mode if visual_mode in ("hybrid", "visual", "text") else "hybrid"
+        )
+        effective_think = (
+            last_think
+            if last_think is not None
+            else (controller.last_think or self._last_think)
+        )
+        enriched["duplex"] = controller.telemetry_dict(
+            multimodal_train=self.multimodal_train,
+            visual_mode=mode,
+            overlay=overlay,
+            last_think=effective_think,
+            stream=stream_telemetry,
+        )
+        return enriched
+
+    async def run(self, data: Any, **extra_kwargs) -> dict[str, float]:
+        """Run one full BG match (or dry-run replay) and return `{id: reward}`."""
+        base_url = extra_kwargs["base_url"]
+        api_key = extra_kwargs["api_key"]
+        http_client = extra_kwargs.get("http_client")
+
+        client_kwargs: dict[str, Any] = {
+            "base_url": base_url,
+            "api_key": api_key,
+            "max_retries": 0,
+        }
+        if http_client is not None:
+            client_kwargs["http_client"] = http_client
+
+        client = AsyncOpenAI(**client_kwargs)
+        self.policy_response_ids = []
+        self.last_match_summary = None
+        config = data if isinstance(data, dict) else {}
+        mode = config.get("mode", self.executor.mode)
+
+        try:
+            if (
+                mode == "dry-run"
+                or "power_log_lines" in config
+                or "power_log_path" in config
+            ):
+                return await self._run_dry_run(client, config)
+            return await self._run_live(client, config)
+        finally:
+            if http_client is None:
+                await client.close()
+
+    async def _decide_and_act(
+        self,
+        client: AsyncOpenAI,
+        state: BattlegroundsState,
+        match_id: str,
+        step_idx: int,
+        active_rule_texts: list[str],
+        *,
+        legal_actions_override: list[LegalAction] | None = None,
+    ) -> tuple[StepOutcome, LegalAction, dict[str, Any]]:
+        legal_actions = (
+            legal_actions_override
+            if legal_actions_override is not None
+            else generate_legal_actions(state)
+        )
+        if not legal_actions:
+            raise RuntimeError(f"No legal actions in phase={state.phase!r}")
+
+        base_messages: list[dict[str, Any]] = build_prompt(
+            state,
+            legal_actions,
+            active_rule_texts,
+            max_prompt_tokens=self.max_prompt_tokens,
+            tokenizer=self.tokenizer,
+        )
+        system_prompt = str(base_messages[0]["content"]) if base_messages else ""
+        state_prompt = (
+            str(base_messages[1]["content"]) if len(base_messages) > 1 else ""
+        )
+        messages: list[dict[str, Any]] = base_messages
+        controller = self._active_controller if self.duplex_enabled else None
+        visual_mode = (
+            "hybrid" if (controller is not None or self.attach_frames) else "text"
+        )
+        frame = None
+        if self.attach_frames:
+            try:
+                if controller is not None:
+                    buffered = await controller.ensure_latest_frame()
+                    if buffered is not None:
+                        frame = buffered.frame
+                else:
+                    frame = await self.executor.capture_frame(width=640, height=360)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "In-match frame capture failed (continuing text-only): %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+                frame = None
+            if frame is not None:
+                messages = build_hybrid_multimodal_prompt(messages, frame.data_url)
+
+        t0 = time.monotonic()
+        create_kwargs: dict[str, Any] = {
+            "model": self.model_name,
+            "messages": messages,
+            "max_tokens": self.max_output_tokens,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+        }
+        extra_body = sampling_extra_body(self.repetition_penalty)
+        if extra_body is not None:
+            create_kwargs["extra_body"] = extra_body
+        response = await client.chat.completions.create(**create_kwargs)
+        self.policy_response_ids.append(response.id)
+        latency_ms = (time.monotonic() - t0) * 1000.0
+
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        finish_reason = getattr(choice, "finish_reason", None)
+        truncated = finish_reason in ("length", "max_tokens")
+        parsed = parse_decision(content, legal_actions)
+        self._last_think = parsed.think_text
+        if controller is not None:
+            controller.last_think = parsed.think_text
+
+        action_probs: dict[str, float] = {}
+        if choice.logprobs and choice.logprobs.content:
+            # Capture top token probabilities around the chosen action token
+            for tok in choice.logprobs.content[-4:]:
+                if tok.token.strip().lstrip("-").isdigit():
+                    action_probs[tok.token.strip()] = round(math.exp(tok.logprob), 6)
+
+        if parsed.valid and parsed.action is not None:
+            chosen = parsed.action
+            invalid = False
+        else:
+            # Safe fallback: END_TURN if available, otherwise first legal action
+            end_turn = next(
+                (a for a in legal_actions if a.action_type == "END_TURN"),
+                legal_actions[0],
+            )
+            chosen = end_turn
+            invalid = True
+
+        if controller is not None:
+            async with controller.action_guard():
+                exec_res = await self.executor.execute_action(chosen, state)
+        else:
+            exec_res = await self.executor.execute_action(chosen, state)
+
+        overlay: dict[str, Any] | None = None
+        if controller is not None:
+            raw_overlay = exec_res.detail.get("normalized_overlay")
+            if isinstance(raw_overlay, dict):
+                overlay = dict(raw_overlay)
+                overlay["label"] = chosen.label
+                overlay["interrupted"] = bool(
+                    exec_res.interrupted or overlay.get("interrupted", False)
+                )
+            else:
+                cmds = action_to_commands(chosen, state, self.executor.geometry)
+                if cmds:
+                    overlay = normalize_overlay(
+                        cmds[-1],
+                        self.executor.geometry,
+                        label=chosen.label,
+                        interrupted=bool(exec_res.interrupted),
+                    )
+            controller.last_overlay = overlay
+
+        board_snapshot = self._attach_duplex_snapshot(
+            state.snapshot(),
+            controller=controller,
+            visual_mode=visual_mode,
+            overlay=overlay,
+            last_think=parsed.think_text,
+        )
+
+        unspent_gold = state.gold if chosen.action_type == "END_TURN" else 0
+        if self.dataset_recorder is not None:
+            self.dataset_recorder.record_turn(
+                match_id=match_id,
+                turn=state.turn,
+                step_in_match=step_idx,
+                system_prompt=system_prompt,
+                user_prompt=state_prompt,
+                raw_response=content,
+                think_text=parsed.think_text,
+                action=chosen.to_dict(),
+                valid_action=not invalid,
+                phase=state.phase,
+                hero=state.hero,
+                board_state=state.snapshot(),
+                policy_version=self.policy_version,
+                adapter_path=self.adapter_path or None,
+                image_bytes=frame.jpeg_bytes if frame is not None else None,
+                response_id=response.id,
+            )
+
+        outcome = StepOutcome(
+            response_id=response.id,
+            turn=state.turn,
+            step_idx=step_idx,
+            action_type=chosen.action_type,
+            unspent_gold_at_end_turn=unspent_gold,
+            combat_hp_delta=0,
+            invalid_action=invalid,
+            truncated=truncated,
+        )
+        turn_record = {
+            "match_id": match_id,
+            "turn": state.turn,
+            "step_idx": step_idx,
+            "phase": state.phase,
+            "board_snapshot": board_snapshot,
+            "legal_actions": [a.to_dict() for a in legal_actions],
+            "think_text": parsed.think_text,
+            "chosen_action_id": chosen.action_id,
+            "chosen_action_label": chosen.label,
+            "action_probs": action_probs,
+            "combat_hp_delta": 0,
+            "latency_ms": latency_ms,
+            "policy_version": self.policy_version,
+        }
+        return outcome, chosen, turn_record
+
+    async def _upsert_match_start(
+        self,
+        *,
+        match_id: str,
+        started_at: str,
+        state: BattlegroundsState,
+    ) -> None:
+        if self.telemetry is None:
+            return
+        hero_name = (state.hero.name if state.hero else None) or "Unknown Hero"
+        hero_card_id = state.hero.card_id if state.hero else None
+        await self.telemetry.upsert_match(
+            match_id=match_id,
+            started_at=started_at,
+            hero_name=hero_name,
+            hero_card_id=hero_card_id,
+            policy_version=self.policy_version,
+        )
+
+    async def _run_dry_run(
+        self, client: AsyncOpenAI, config: dict[str, Any]
+    ) -> dict[str, float]:
+        started_at = _utc_now()
+        active_rules = self.playbook.get_active_rules() if self.playbook else []
+        active_rule_texts = [r.rule_text for r in active_rules]
+        active_rule_ids = [r.id for r in active_rules]
+        controller = self._get_or_create_controller()
+        started_controller = False
+        if controller is not None and not controller.running:
+            await controller.start()
+            started_controller = True
+
+        try:
+            # Option A: replay a Power.log fixture and decide on recruiting snapshots
+            if "power_log_lines" in config or "power_log_path" in config:
+                lines = config.get("power_log_lines")
+                if lines is None:
+                    lines = (
+                        Path(config["power_log_path"])
+                        .read_text(encoding="utf-8")
+                        .splitlines()
+                    )
+                parser = PowerLogParser()
+                steps: list[StepOutcome] = []
+                turn_records: list[dict[str, Any]] = []
+                turn_combat_deltas: dict[int, int] = {}
+                match_id = str(
+                    config.get("match_id") or f"bg-replay-{uuid.uuid4().hex[:10]}"
+                )
+                replay_match_registered = False
+                decided_turns: set[int] = set()
+                step_idx = 0
+
+                for line in lines:
+                    events = parser.feed_line(line)
+                    snap = parser.state
+                    for ev in events:
+                        if ev.kind == "combat_ended":
+                            turn_combat_deltas[ev.turn] = int(
+                                ev.detail.get("combat_hp_delta", 0)
+                            )
+                    if (
+                        snap.phase == "recruiting"
+                        and snap.turn > 0
+                        and snap.turn not in decided_turns
+                        and (snap.shop or snap.hand or snap.board)
+                    ):
+                        if not replay_match_registered:
+                            await self._upsert_match_start(
+                                match_id=match_id,
+                                started_at=started_at,
+                                state=snap,
+                            )
+                            replay_match_registered = True
+                        decided_turns.add(snap.turn)
+                        outcome, _, record = await self._decide_and_act(
+                            client, snap, match_id, step_idx, active_rule_texts
+                        )
+                        steps.append(outcome)
+                        turn_records.append(record)
+                        step_idx += 1
+
+                final_state = parser.state
+                return await self._finalize_match(
+                    match_id=match_id,
+                    started_at=started_at,
+                    final_state=final_state,
+                    steps=steps,
+                    turn_records=turn_records,
+                    turn_combat_deltas=turn_combat_deltas,
+                    active_rule_ids=active_rule_ids,
+                    skip_match_upsert_if_empty=not replay_match_registered,
+                )
+
+            # Option B: interactive synthetic Battlegrounds match simulator
+            seed = int(config.get("seed", 42))
+            max_turns = int(config.get("max_turns", 3))
+            sim = DryRunMatchSimulator(seed=seed, max_turns=max_turns)
+            match_id = str(config.get("match_id") or sim.state.game_id)
+            await self._upsert_match_start(
+                match_id=match_id,
+                started_at=started_at,
+                state=sim.state,
+            )
+
+            steps = []
+            turn_records = []
+            turn_combat_deltas = {}
+            step_idx = 0
+            steps_in_turn = 0
+            current_turn = sim.state.turn
+
+            while sim.state.phase != "game_over" and step_idx < self.max_total_steps:
+                if sim.state.turn != current_turn:
+                    current_turn = sim.state.turn
+                    steps_in_turn = 0
+
+                outcome, chosen, record = await self._decide_and_act(
+                    client, sim.state, match_id, step_idx, active_rule_texts
+                )
+                steps.append(outcome)
+                turn_records.append(record)
+                step_idx += 1
+                steps_in_turn += 1
+
+                if (
+                    steps_in_turn >= self.max_steps_per_turn
+                    and chosen.action_type != "END_TURN"
+                ):
+                    # Guard against infinite loops if model never chooses END_TURN
+                    end_action = LegalAction(
+                        0, "END_TURN", "END_TURN (forced step cap)", {}
+                    )
+                    delta = sim.apply(end_action)
+                    turn_combat_deltas[outcome.turn] = delta
+                else:
+                    delta = sim.apply(chosen)
+                    if chosen.action_type == "END_TURN":
+                        turn_combat_deltas[outcome.turn] = delta
+
+                if self.telemetry is not None:
+                    status_phase = (
+                        "matching"
+                        if sim.state.phase == "game_over"
+                        else sim.state.phase
+                    )
+                    current_board = self._attach_duplex_snapshot(
+                        sim.state.snapshot(),
+                        controller=controller,
+                        visual_mode="hybrid",
+                        last_think=record["think_text"],
+                    )
+                    await self.telemetry.upsert_agent_status(
+                        phase=status_phase,
+                        is_live=True,
+                        stream_youtube_id=self.stream_youtube_id,
+                        policy_version=self.policy_version,
+                        training_step=self.training_step,
+                        uptime_seconds=time.monotonic() - self._start_monotonic,
+                        executor_mode=self.executor.mode,
+                        current_match_id=match_id,
+                        current_board=current_board,
+                    )
+
+            return await self._finalize_match(
+                match_id=match_id,
+                started_at=started_at,
+                final_state=sim.state,
+                steps=steps,
+                turn_records=turn_records,
+                turn_combat_deltas=turn_combat_deltas,
+                active_rule_ids=active_rule_ids,
+            )
+        finally:
+            if started_controller and controller is not None:
+                await controller.stop()
+
+    async def _run_live(
+        self, client: AsyncOpenAI, config: dict[str, Any]
+    ) -> dict[str, float]:
+        if self.tailer is None:
+            raise RuntimeError("Live mode requires a PowerLogTailer")
+
+        started_at = _utc_now()
+        active_rules = self.playbook.get_active_rules() if self.playbook else []
+        active_rule_texts = [r.rule_text for r in active_rules]
+        active_rule_ids = [r.id for r in active_rules]
+
+        stop_event: asyncio.Event | None = config.get("stop_event")
+        steps: list[StepOutcome] = []
+        turn_records: list[dict[str, Any]] = []
+        turn_combat_deltas: dict[int, int] = {}
+        step_idx = 0
+        steps_in_turn = 0
+        last_turn = -1
+
+        # Drain any stale game_over lines accumulated during a training pause
+        if config.get("drain_stale_log") or (
+            self.tailer.from_end and self.tailer._active_file is not None
+        ):
+            if self.tailer.drain_stale_if_ended():
+                logger.info(
+                    "Drained stale ended match from Power.log before starting "
+                    "fresh live episode (phase=%s)",
+                    self.tailer.state.phase,
+                )
+
+        # Wait for game to enter an active phase
+        initial_game_id = self.tailer.state.game_id
+        explicit_match_id = bool(config.get("match_id"))
+        match_id = str(config.get("match_id") or initial_game_id)
+        match_active = bool(
+            explicit_match_id
+            or self.tailer.state.phase in ("hero_select", "recruiting", "combat")
+        )
+        registered_match_ids: set[str] = set()
+        match_hero_keys: dict[str, str] = {}
+
+        async def _sync_match_row(
+            mid: str, st: BattlegroundsState, *, force: bool = False
+        ) -> None:
+            hero = st.hero
+            if mid not in registered_match_ids:
+                if not force and not _is_match_ready_to_register(st):
+                    return
+                await self._upsert_match_start(
+                    match_id=mid,
+                    started_at=started_at,
+                    state=st,
+                )
+                registered_match_ids.add(mid)
+                if hero is not None and not _is_placeholder_hero(
+                    hero.card_id, hero.name
+                ):
+                    match_hero_keys[mid] = f"{hero.card_id}:{hero.name}"
+                logger.info(
+                    "Match registered: match_id=%s hero=%s (%s) phase=%s turn=%d",
+                    mid,
+                    hero.name if hero else "Unknown Hero",
+                    hero.card_id if hero else "",
+                    st.phase,
+                    st.turn,
+                )
+                return
+            if hero is not None and not _is_placeholder_hero(hero.card_id, hero.name):
+                hkey = f"{hero.card_id}:{hero.name}"
+                if match_hero_keys.get(mid) != hkey:
+                    await self._upsert_match_start(
+                        match_id=mid,
+                        started_at=started_at,
+                        state=st,
+                    )
+                    match_hero_keys[mid] = hkey
+                    logger.info(
+                        "Updated bg_matches hero: match_id=%s hero=%s (%s)",
+                        mid,
+                        hero.name,
+                        hero.card_id,
+                    )
+
+        if _is_match_ready_to_register(self.tailer.state):
+            await _sync_match_row(match_id, self.tailer.state)
+
+        controller = self._get_or_create_controller()
+        started_controller = False
+        if controller is not None and not controller.running:
+            await controller.start()
+            started_controller = True
+        last_ui_frame_seq = 0
+        consecutive_errors = 0
+        consecutive_frame_failures = 0
+        missing_window_since: float | None = None
+        last_health_check_ts = 0.0
+        last_recruit_state_key: tuple[Any, ...] | None = None
+        stalled_recruit_steps = 0
+        last_power_event_ts = time.monotonic()
+        last_idle_visual_check_ts = 0.0
+        visual_gameover_confirm_count = 0
+        last_discover_sig: tuple[int, ...] | None = None
+        discover_stuck_attempts = 0
+        suppressed_discover_sigs: set[tuple[int, ...]] = set()
+        # Combat-to-recruiting animation sync & per-turn no-op action guard
+        combat_ended_ts: float | None = None
+        anim_wait_started_ts: float | None = None
+        was_ui_transitioning = False
+        last_executed_state_key: tuple[Any, ...] | None = None
+        last_executed_action_sig: tuple[Any, ...] | None = None
+        noop_counts_by_sig: dict[tuple[Any, ...], int] = {}
+        suppressed_action_sigs: set[tuple[Any, ...]] = set()
+
+        def _combat_grace_s() -> float:
+            if self.combat_to_recruiting_grace_s is not None:
+                return self.combat_to_recruiting_grace_s
+            return 0.0 if self.action_settle_s < 0.25 else 2.5
+
+        def _post_anim_settle_s() -> float:
+            if self.post_anim_settle_s is not None:
+                return self.post_anim_settle_s
+            return 0.0 if self.action_settle_s < 0.25 else 1.2
+
+        def _error_backoff_s(err_count: int) -> float:
+            if self.action_settle_s < 0.25:
+                return min(0.2, max(self.action_settle_s * 2.0, 0.03) * err_count)
+            base = max(self.action_settle_s, 1.0)
+            return min(5.0, base * (2 ** min(err_count - 1, 3)))
+
+        def _gameover_confirm_delay_s() -> float:
+            if self.visual_gameover_confirm_delay_s is not None:
+                return self.visual_gameover_confirm_delay_s
+            return 0.02 if self.action_settle_s < 0.25 else 4.0
+
+        try:
+            while step_idx < self.max_total_steps:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                prev_offset = self.tailer._offset
+                events = self.tailer.poll_once()
+                if events or self.tailer._offset != prev_offset:
+                    last_power_event_ts = time.monotonic()
+                    visual_gameover_confirm_count = 0
+                elif self.tailer.last_data_ts > last_power_event_ts:
+                    last_power_event_ts = self.tailer.last_data_ts
+                    visual_gameover_confirm_count = 0
+                state = self.tailer.state
+                saw_game_over_event = False
+                for ev in events:
+                    if ev.kind == "game_started":
+                        match_active = True
+                        if controller is not None:
+                            controller.reset_stuck_state()
+                        if not explicit_match_id:
+                            match_id = state.game_id
+                        # Defer bg_matches upsert until turn>=1 or hero selection
+                        # to avoid empty 0-turn ghost rows on restarts/reconnects.
+                        if _is_match_ready_to_register(state):
+                            await _sync_match_row(match_id, state)
+                    elif ev.kind == "combat_ended":
+                        turn_combat_deltas[ev.turn] = int(
+                            ev.detail.get("combat_hp_delta", 0)
+                        )
+                        combat_ended_ts = time.monotonic()
+                        anim_wait_started_ts = None
+                    elif ev.kind == "game_over":
+                        saw_game_over_event = True
+
+                # Handle state transitions polled concurrently by DuplexStreamController
+                if not explicit_match_id and state.game_id != initial_game_id:
+                    match_active = True
+                    match_id = state.game_id
+                    if _is_match_ready_to_register(state):
+                        await _sync_match_row(match_id, state)
+                if state.phase in ("hero_select", "recruiting", "combat"):
+                    match_active = True
+                    if controller is not None and state.phase in (
+                        "recruiting",
+                        "combat",
+                    ):
+                        controller.reset_stuck_state()
+                    if not explicit_match_id:
+                        match_id = state.game_id
+                    if (
+                        match_id in registered_match_ids
+                        or _is_match_ready_to_register(state)
+                    ):
+                        await _sync_match_row(match_id, state)
+
+                if state.phase == "game_over":
+                    if (
+                        match_active
+                        or saw_game_over_event
+                        or controller is None
+                        or not self.visual_ui_grounding
+                    ):
+                        break
+
+                if (
+                    state.phase in ("recruiting", "hero_select")
+                    or state.discover_options
+                    or state.is_timewarped_shop
+                ):
+                    if state.turn != last_turn:
+                        last_turn = state.turn
+                        steps_in_turn = 0
+                        last_recruit_state_key = None
+                        stalled_recruit_steps = 0
+                        last_discover_sig = None
+                        discover_stuck_attempts = 0
+                        suppressed_discover_sigs.clear()
+                        last_executed_state_key = None
+                        last_executed_action_sig = None
+                        noop_counts_by_sig.clear()
+                        suppressed_action_sigs.clear()
+
+                    # Combat-to-recruiting animation sync: Power.log GameState emits
+                    # recruiting / Timewarped choices 8-20s before client animations
+                    # and the "招揽随从" banner finish. Wait cleanly before acting.
+                    if self.tailer.parser.is_ui_transitioning:
+                        now_anim = time.monotonic()
+                        if anim_wait_started_ts is None:
+                            anim_wait_started_ts = now_anim
+                            logger.info(
+                                "Waiting for client combat/choice animation to finish "
+                                "(turn=%d timewarped=%s combat_anim=%s choice_wait=%s)",
+                                state.turn,
+                                state.is_timewarped_shop,
+                                self.tailer.parser.client_combat_animating,
+                                self.tailer.parser.choice_waiting_for_ui,
+                            )
+                        if (
+                            now_anim - anim_wait_started_ts
+                        ) < self.max_combat_anim_wait_s:
+                            was_ui_transitioning = True
+                            await asyncio.sleep(self.tailer.poll_interval_s)
+                            continue
+                        logger.warning(
+                            "Client animation sync timed out after %.1fs; proceeding",
+                            now_anim - anim_wait_started_ts,
+                        )
+                        self.tailer.parser.clear_ui_transition_wait()
+                        anim_wait_started_ts = None
+                        was_ui_transitioning = False
+                        combat_ended_ts = None
+                    elif was_ui_transitioning:
+                        was_ui_transitioning = False
+                        anim_wait_started_ts = None
+                        combat_ended_ts = None
+                        settle_s = _post_anim_settle_s()
+                        if settle_s > 0.0:
+                            logger.info(
+                                "Client animation finished; settling %.1fs",
+                                settle_s,
+                            )
+                            await asyncio.sleep(settle_s)
+                            continue
+                    elif combat_ended_ts is not None:
+                        grace_s = _combat_grace_s()
+                        if (time.monotonic() - combat_ended_ts) < grace_s:
+                            await asyncio.sleep(self.tailer.poll_interval_s)
+                            continue
+                        combat_ended_ts = None
+
+                    # Clear stale/stuck DISCOVER choices after 3 unchanged attempts
+                    # (never clears active Timewarped Tavern shop offers).
+                    if state.discover_options and not state.is_timewarped_shop:
+                        curr_disc_sig = tuple(
+                            d.entity_id for d in state.discover_options
+                        )
+                        if curr_disc_sig in suppressed_discover_sigs or (
+                            curr_disc_sig == last_discover_sig
+                            and discover_stuck_attempts >= 3
+                        ):
+                            logger.warning(
+                                "DISCOVER choice sig=%s unchanged after %d attempts; "
+                                "clearing stale discover_options for turn %d",
+                                curr_disc_sig,
+                                discover_stuck_attempts,
+                                state.turn,
+                            )
+                            suppressed_discover_sigs.add(curr_disc_sig)
+                            self.tailer.parser._pending_choice_ids = []
+                            self.tailer.parser._in_choice_block = False
+                            last_discover_sig = None
+                            discover_stuck_attempts = 0
+                            state = self.tailer.state
+                    else:
+                        last_discover_sig = None
+                        discover_stuck_attempts = 0
+
+                    # Per-turn no-op action guard: detect zero Power.log state change
+                    # after repeating the same action and suppress dead clicks.
+                    state_key = _recruiting_state_key(state)
+                    if last_executed_state_key is not None:
+                        if state_key != last_executed_state_key:
+                            noop_counts_by_sig.clear()
+                            suppressed_action_sigs.clear()
+                            last_executed_action_sig = None
+                            last_executed_state_key = None
+                        elif last_executed_action_sig is not None:
+                            new_cnt = (
+                                noop_counts_by_sig.get(last_executed_action_sig, 0) + 1
+                            )
+                            noop_counts_by_sig[last_executed_action_sig] = new_cnt
+                            if (
+                                new_cnt >= self.noop_repeat_suppress_threshold
+                                and last_executed_action_sig[0]
+                                not in ("END_TURN", "DISCOVER")
+                                and last_executed_action_sig
+                                not in suppressed_action_sigs
+                            ):
+                                logger.warning(
+                                    "Per-turn no-op guard suppressing %s on turn %d "
+                                    "after %d unchanged attempts",
+                                    last_executed_action_sig,
+                                    state.turn,
+                                    new_cnt,
+                                )
+                                suppressed_action_sigs.add(last_executed_action_sig)
+                            last_executed_action_sig = None
+
+                    # If repeated in-match actions produced zero Power.log change,
+                    # a tutorial modal (好！/OK) or popup may be blocking the board.
+                    if (
+                        controller is not None
+                        and self.visual_ui_grounding
+                        and state.phase == "recruiting"
+                        and not state.discover_options
+                        and not state.is_timewarped_shop
+                        and last_recruit_state_key is not None
+                        and state_key == last_recruit_state_key
+                        and stalled_recruit_steps >= 2
+                    ):
+                        stalled_recruit_steps = 0
+                        tutorial_hint = (
+                            "An active Battlegrounds match/tutorial appears blocked "
+                            "by a modal dialog. If a tutorial dialog with 好！/OK/继续 "
+                            "or popup is visible, classify TUTORIAL_POPUP or POPUP to "
+                            "dismiss it; otherwise output IN_MATCH and WAIT."
+                        )
+                        try:
+                            ui_res = await controller.step_visual_ui_grounding(
+                                client,
+                                self.model_name,
+                                max_tokens=min(self.max_output_tokens, 120),
+                                phase=state.phase,
+                                context_hint=tutorial_hint,
+                                allow_screens=("TUTORIAL_POPUP", "POPUP"),
+                            )
+                        except Exception as exc:
+                            consecutive_errors += 1
+                            err_note = f"[Visual UI error] {type(exc).__name__}: {exc}"
+                            logger.warning(
+                                "In-match tutorial popup check failed: %s", err_note
+                            )
+                            self._last_think = err_note[:240]
+                            controller.last_think = self._last_think
+                            await asyncio.sleep(_error_backoff_s(consecutive_errors))
+                            continue
+
+                        if ui_res.get("ok"):
+                            consecutive_errors = 0
+                            ui_think = str(
+                                ui_res.get("think_text") or controller.last_think or ""
+                            )
+                            if ui_think:
+                                self._last_think = ui_think
+                            if self.telemetry is not None:
+                                current_board = self._attach_duplex_snapshot(
+                                    state.snapshot(),
+                                    controller=controller,
+                                    visual_mode="visual",
+                                    overlay=ui_res.get("overlay"),
+                                    last_think=ui_think,
+                                )
+                                await self.telemetry.upsert_agent_status(
+                                    phase=state.phase,
+                                    is_live=True,
+                                    stream_youtube_id=self.stream_youtube_id,
+                                    policy_version=self.policy_version,
+                                    training_step=self.training_step,
+                                    uptime_seconds=time.monotonic()
+                                    - self._start_monotonic,
+                                    executor_mode=self.executor.mode,
+                                    current_match_id=match_id,
+                                    current_board=current_board,
+                                )
+                            if ui_res.get("screen") == "DISCONNECT_POPUP":
+                                controller.reset_stuck_state()
+                                await self._maybe_relaunch_hearthstone(
+                                    force_restart=True,
+                                    reason="DISCONNECT_POPUP (in-match stall)",
+                                    stop_event=stop_event,
+                                )
+                                break
+                            parsed_ui = ui_res.get("parsed")
+                            if (
+                                parsed_ui is not None
+                                and parsed_ui.valid
+                                and parsed_ui.kind in ("click", "drag")
+                            ):
+                                await asyncio.sleep(self.action_settle_s)
+                                continue
+                        else:
+                            consecutive_errors += 1
+                            await asyncio.sleep(_error_backoff_s(consecutive_errors))
+                            continue
+
+                    if steps_in_turn < self.max_steps_per_turn:
+                        raw_legal = generate_legal_actions(state)
+                        legal = _filter_suppressed_actions(
+                            raw_legal, suppressed_action_sigs
+                        )
+                        if legal:
+                            await _sync_match_row(match_id, state, force=True)
+                            try:
+                                outcome, chosen, record = await self._decide_and_act(
+                                    client,
+                                    state,
+                                    match_id,
+                                    step_idx,
+                                    active_rule_texts,
+                                    legal_actions_override=legal,
+                                )
+                            except Exception as exc:
+                                consecutive_errors += 1
+                                err_note = (
+                                    f"[Inference error] {type(exc).__name__}: {exc}"
+                                )
+                                logger.warning(
+                                    "Live in-match inference/action step failed "
+                                    "(turn=%d, step=%d, errs=%d): %s",
+                                    state.turn,
+                                    step_idx,
+                                    consecutive_errors,
+                                    err_note,
+                                )
+                                self._last_think = err_note[:240]
+                                if controller is not None:
+                                    controller.last_think = self._last_think
+                                await asyncio.sleep(
+                                    _error_backoff_s(consecutive_errors)
+                                )
+                                continue
+
+                            consecutive_errors = 0
+                            last_executed_state_key = state_key
+                            last_executed_action_sig = _action_signature(chosen)
+                            if state_key == last_recruit_state_key:
+                                stalled_recruit_steps += 1
+                            else:
+                                last_recruit_state_key = state_key
+                                stalled_recruit_steps = 1
+
+                            if (
+                                chosen.action_type == "DISCOVER"
+                                and state.discover_options
+                            ):
+                                disc_sig = tuple(
+                                    d.entity_id for d in state.discover_options
+                                )
+                                if disc_sig == last_discover_sig:
+                                    discover_stuck_attempts += 1
+                                else:
+                                    last_discover_sig = disc_sig
+                                    discover_stuck_attempts = 1
+                                if discover_stuck_attempts == 2:
+                                    confirm_pt = normalized_to_pixel(
+                                        0.50, 0.78, self.executor.geometry
+                                    )
+                                    logger.info(
+                                        "Repeated DISCOVER attempt #2 (sig=%s); "
+                                        "clicking Confirm at (0.50, 0.78)",
+                                        disc_sig,
+                                    )
+                                    await self.executor.click(
+                                        confirm_pt.x, confirm_pt.y
+                                    )
+                            else:
+                                last_discover_sig = None
+                                discover_stuck_attempts = 0
+
+                            logger.info(
+                                "Live turn action: match=%s turn=%d step=%d "
+                                "phase=%s action=%s (%.0fms)",
+                                match_id,
+                                state.turn,
+                                step_idx,
+                                state.phase,
+                                chosen.label,
+                                record["latency_ms"],
+                            )
+                            steps.append(outcome)
+                            turn_records.append(record)
+                            step_idx += 1
+                            steps_in_turn += 1
+                            if self.telemetry is not None:
+                                await self.telemetry.insert_turn(
+                                    match_id=record["match_id"],
+                                    turn=record["turn"],
+                                    step_idx=record["step_idx"],
+                                    phase=record["phase"],
+                                    board_snapshot=record["board_snapshot"],
+                                    legal_actions=record["legal_actions"],
+                                    think_text=record["think_text"],
+                                    chosen_action_id=record["chosen_action_id"],
+                                    chosen_action_label=record["chosen_action_label"],
+                                    action_probs=record["action_probs"],
+                                    combat_hp_delta=0,
+                                    step_reward=0.0,
+                                    latency_ms=record["latency_ms"],
+                                    policy_version=record["policy_version"],
+                                )
+                                record["_persisted"] = True
+                                current_board = self._attach_duplex_snapshot(
+                                    state.snapshot(),
+                                    controller=controller,
+                                    visual_mode="hybrid",
+                                    last_think=record["think_text"],
+                                )
+                                await self.telemetry.upsert_agent_status(
+                                    phase=state.phase,
+                                    is_live=True,
+                                    stream_youtube_id=self.stream_youtube_id,
+                                    policy_version=self.policy_version,
+                                    training_step=self.training_step,
+                                    uptime_seconds=time.monotonic()
+                                    - self._start_monotonic,
+                                    executor_mode=self.executor.mode,
+                                    current_match_id=match_id,
+                                    current_board=current_board,
+                                )
+                            await asyncio.sleep(self.action_settle_s)
+                            continue
+
+                # Visual game-over fallback: 8-player BG elimination stops writing
+                # Power.log without emitting STATE=COMPLETE or PLAYSTATE=LOST.
+                now_mono = time.monotonic()
+                idle_s = now_mono - last_power_event_ts
+                idle_recheck_s = min(15.0, max(self.power_idle_check_s * 0.25, 0.02))
+                if (
+                    match_active
+                    and controller is not None
+                    and self.visual_ui_grounding
+                    and self.power_idle_check_s > 0.0
+                    and idle_s >= self.power_idle_check_s
+                    and (now_mono - last_idle_visual_check_ts) >= idle_recheck_s
+                ):
+                    last_idle_visual_check_ts = now_mono
+                    idle_hint = (
+                        "Power.log has been idle during an active match. Inspect if "
+                        "the match ended: classify GAME_OVER if a desaturated "
+                        "placement crest (第一名..第八名 / 1st..8th / +0 / +XP) is "
+                        "shown and state the placement in <think>, BG_LOBBY if back "
+                        "in the Battlegrounds lobby, MAIN_MENU if on the main menu, "
+                        "TUTORIAL_POPUP if blocked by 好！, or IN_MATCH otherwise."
+                    )
+                    try:
+                        idle_res = await controller.step_visual_ui_grounding(
+                            client,
+                            self.model_name,
+                            max_tokens=min(self.max_output_tokens, 120),
+                            phase="game_over",
+                            context_hint=idle_hint,
+                            force=True,
+                            execute=False,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Idle visual game-over check failed: %s: %s",
+                            type(exc).__name__,
+                            exc,
+                        )
+                        idle_res = {"ok": False}
+
+                    if idle_res.get("ok"):
+                        idle_screen = idle_res.get("screen")
+                        idle_think = str(
+                            idle_res.get("think_text") or controller.last_think or ""
+                        )
+                        if idle_think:
+                            self._last_think = idle_think
+                        if idle_screen == "DISCONNECT_POPUP":
+                            controller.reset_stuck_state()
+                            await self._maybe_relaunch_hearthstone(
+                                force_restart=True,
+                                reason="DISCONNECT_POPUP (in-match idle)",
+                                stop_event=stop_event,
+                            )
+                            break
+                        if idle_screen in ("GAME_OVER", "BG_LOBBY", "MAIN_MENU"):
+                            visual_gameover_confirm_count += 1
+                            if (
+                                visual_gameover_confirm_count
+                                < self.visual_gameover_confirmations
+                            ):
+                                confirm_delay = _gameover_confirm_delay_s()
+                                logger.info(
+                                    "Visual game-over candidate #%d/%d "
+                                    "(match=%s screen=%s); waiting %.2fs for "
+                                    "confirmation with 0 new Power.log events",
+                                    visual_gameover_confirm_count,
+                                    self.visual_gameover_confirmations,
+                                    match_id,
+                                    idle_screen,
+                                    confirm_delay,
+                                )
+                                last_idle_visual_check_ts = 0.0
+                                await asyncio.sleep(confirm_delay)
+                                continue
+
+                            placement = (
+                                extract_placement_from_text(idle_think)
+                                or state.placement
+                                or 8
+                            )
+                            logger.info(
+                                "Visual game-over confirmed (%d/%d) after %.1fs "
+                                "Power.log idle: match=%s screen=%s placement=%d",
+                                visual_gameover_confirm_count,
+                                self.visual_gameover_confirmations,
+                                idle_s,
+                                match_id,
+                                idle_screen,
+                                placement,
+                            )
+                            self.tailer.parser._placement = placement
+                            self.tailer.parser._phase = "game_over"
+                            if idle_screen == "GAME_OVER":
+                                dismiss_delay = (
+                                    0.02 if self.action_settle_s < 0.25 else 1.5
+                                )
+                                gx, gy = project_reference_coords(
+                                    *GAME_OVER_CONTINUE_COORDS,
+                                    self.executor.geometry,
+                                )
+                                dismiss_action = ParsedUIAction(
+                                    kind="click",
+                                    x1=gx,
+                                    y1=gy,
+                                    x2=gx,
+                                    y2=gy,
+                                    think_text=idle_think,
+                                    valid=True,
+                                    raw_action=f"CLICK {gx:.2f} {gy:.2f}",
+                                    screen="GAME_OVER",
+                                    guardrail_applied=True,
+                                    label_override=(
+                                        "DISMISS GAME_OVER -> Click to Continue"
+                                    ),
+                                )
+                                await controller.execute_ui_action(dismiss_action)
+                                await asyncio.sleep(dismiss_delay)
+                                await controller.execute_ui_action(dismiss_action)
+                            break
+                        visual_gameover_confirm_count = 0
+                        if (
+                            idle_screen == "TUTORIAL_POPUP"
+                            and idle_res.get("parsed") is not None
+                        ):
+                            await controller.execute_ui_action(idle_res["parsed"])
+                            await asyncio.sleep(self.action_settle_s)
+                            continue
+                    else:
+                        visual_gameover_confirm_count = 0
+
+                # Visual UI Grounding mode: lobby / game_over / hero_select / popups
+                if (
+                    controller is not None
+                    and self.visual_ui_grounding
+                    and state.phase in ("lobby", "game_over", "hero_select")
+                ):
+                    frame_retry_backoff = (
+                        1.5
+                        if self.action_settle_s >= 0.25
+                        else max(self.action_settle_s, 0.02)
+                    )
+                    # Periodically check /health for missing Hearthstone window (>=30s)
+                    now_h = time.monotonic()
+                    health_poll_interval = (
+                        min(5.0, max(self.missing_window_relaunch_s / 3.0, 0.02))
+                        if self.missing_window_relaunch_s > 0.0
+                        else 5.0
+                    )
+                    if (
+                        self.missing_window_relaunch_s > 0.0
+                        and (now_h - last_health_check_ts) >= health_poll_interval
+                    ):
+                        last_health_check_ts = now_h
+                        try:
+                            health_info = await self.executor.health()
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            logger.warning(
+                                "Lobby /health check failed: %s: %s",
+                                type(exc).__name__,
+                                exc,
+                            )
+                            health_info = None
+                        if isinstance(health_info, dict) and health_info.get("ok"):
+                            if "hearthstone_window" in health_info:
+                                if health_info.get("hearthstone_window") is None:
+                                    if missing_window_since is None:
+                                        missing_window_since = now_h
+                                    elif (
+                                        now_h - missing_window_since
+                                    ) >= self.missing_window_relaunch_s:
+                                        missing_dur = now_h - missing_window_since
+                                        missing_window_since = None
+                                        await self._maybe_relaunch_hearthstone(
+                                            force_restart=False,
+                                            reason=(
+                                                "hearthstone_window missing for "
+                                                f"{missing_dur:.1f}s"
+                                            ),
+                                            stop_event=stop_event,
+                                        )
+                                        continue
+                                else:
+                                    missing_window_since = None
+
+                    latest = controller.frame_buffer.latest()
+                    if latest is None:
+                        try:
+                            latest = await controller.ensure_latest_frame()
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            consecutive_frame_failures += 1
+                            err_note = f"[Frame error] {type(exc).__name__}: {exc}"
+                            logger.warning(
+                                "Lobby ensure_latest_frame failed "
+                                "(phase=%s, frame_errs=%d): %s",
+                                state.phase,
+                                consecutive_frame_failures,
+                                err_note,
+                            )
+                            self._last_think = err_note[:240]
+                            controller.last_think = self._last_think
+                            if (
+                                consecutive_frame_failures
+                                >= self.frame_failure_relaunch_threshold
+                            ):
+                                streak = consecutive_frame_failures
+                                consecutive_frame_failures = 0
+                                await self._maybe_relaunch_hearthstone(
+                                    force_restart=False,
+                                    reason=f"{streak} consecutive /frame failures",
+                                    stop_event=stop_event,
+                                )
+                            else:
+                                await asyncio.sleep(frame_retry_backoff)
+                            continue
+
+                    if latest is None:
+                        consecutive_frame_failures += 1
+                        logger.warning(
+                            "No frame available from /frame "
+                            "(phase=%s, frame_errs=%d); backing off %.2fs",
+                            state.phase,
+                            consecutive_frame_failures,
+                            frame_retry_backoff,
+                        )
+                        if (
+                            consecutive_frame_failures
+                            >= self.frame_failure_relaunch_threshold
+                        ):
+                            streak = consecutive_frame_failures
+                            consecutive_frame_failures = 0
+                            await self._maybe_relaunch_hearthstone(
+                                force_restart=False,
+                                reason=f"{streak} consecutive /frame failures",
+                                stop_event=stop_event,
+                            )
+                        else:
+                            await asyncio.sleep(frame_retry_backoff)
+                        continue
+
+                    consecutive_frame_failures = 0
+                    if latest.seq > last_ui_frame_seq:
+                        if state.phase == "game_over":
+                            ui_hint = (
+                                "A Battlegrounds match just ended. Dismiss any "
+                                "post-game victory/defeat/rating banner (GAME_OVER / "
+                                "点击继续), then click Play (开始) in BG_LOBBY to "
+                                "queue the next match. If a disconnect or reconnect-"
+                                "failed modal (重新连接失败/无法重新连接/请重新启动/"
+                                "退出游戏/关闭/Disconnected/broken Wi-Fi X icon) is "
+                                "shown, output DISCONNECT_POPUP."
+                            )
+                        elif state.phase == "lobby":
+                            ui_hint = (
+                                "Navigate Hearthstone menus (MAIN_MENU 酒馆战棋, "
+                                "BG_INTRO 出发！, BG_LOBBY 开始/Play, or dismiss "
+                                "TUTORIAL_POPUP 好！/GAME_OVER banners) to enter "
+                                "and start a Battlegrounds match. If a disconnect, "
+                                "reconnect-failed, or closed dialog (重新连接失败/"
+                                "无法重新连接/请重新启动/退出游戏/关闭/游戏连接中断/"
+                                "Disconnected/broken Wi-Fi X icon) is shown, output "
+                                "DISCONNECT_POPUP."
+                            )
+                        else:
+                            ui_hint = (
+                                "Select a Battlegrounds hero portrait and click "
+                                "Confirm (确认), or dismiss tutorial (好！)/popup "
+                                "dialogs."
+                            )
+                        try:
+                            ui_res = await controller.step_visual_ui_grounding(
+                                client,
+                                self.model_name,
+                                max_tokens=min(self.max_output_tokens, 120),
+                                phase=state.phase,
+                                context_hint=ui_hint,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            consecutive_errors += 1
+                            err_note = f"[Visual UI error] {type(exc).__name__}: {exc}"
+                            logger.warning(
+                                "Visual UI grounding step crashed "
+                                "(phase=%s, errs=%d): %s",
+                                state.phase,
+                                consecutive_errors,
+                                err_note,
+                            )
+                            self._last_think = err_note[:240]
+                            controller.last_think = self._last_think
+                            await asyncio.sleep(_error_backoff_s(consecutive_errors))
+                            continue
+
+                        ui_think = str(
+                            ui_res.get("think_text") or controller.last_think or ""
+                        )
+                        if ui_think:
+                            self._last_think = ui_think
+                        if self.telemetry is not None:
+                            current_board = self._attach_duplex_snapshot(
+                                state.snapshot(),
+                                controller=controller,
+                                visual_mode="visual",
+                                overlay=ui_res.get("overlay"),
+                                last_think=ui_think,
+                            )
+                            active_mid = (
+                                match_id if match_id in registered_match_ids else None
+                            )
+                            await self.telemetry.upsert_agent_status(
+                                phase="matching",
+                                is_live=True,
+                                stream_youtube_id=self.stream_youtube_id,
+                                policy_version=self.policy_version,
+                                training_step=self.training_step,
+                                uptime_seconds=time.monotonic() - self._start_monotonic,
+                                executor_mode=self.executor.mode,
+                                current_match_id=active_mid,
+                                current_board=current_board,
+                            )
+                        if not ui_res.get("ok"):
+                            consecutive_errors += 1
+                            logger.warning(
+                                "Visual UI grounding returned error "
+                                "(phase=%s, errs=%d): %s",
+                                state.phase,
+                                consecutive_errors,
+                                ui_res.get("error"),
+                            )
+                            if ui_res.get("frame_error"):
+                                consecutive_frame_failures += 1
+                                if (
+                                    consecutive_frame_failures
+                                    >= self.frame_failure_relaunch_threshold
+                                ):
+                                    streak = consecutive_frame_failures
+                                    consecutive_frame_failures = 0
+                                    await self._maybe_relaunch_hearthstone(
+                                        force_restart=False,
+                                        reason=f"{streak} consecutive /frame failures",
+                                        stop_event=stop_event,
+                                    )
+                                    continue
+                            await asyncio.sleep(_error_backoff_s(consecutive_errors))
+                            continue
+
+                        consecutive_errors = 0
+                        last_ui_frame_seq = latest.seq
+                        if ui_res.get("screen") == "DISCONNECT_POPUP":
+                            controller.reset_stuck_state()
+                            await self._maybe_relaunch_hearthstone(
+                                force_restart=True,
+                                reason="DISCONNECT_POPUP",
+                                stop_event=stop_event,
+                            )
+                            continue
+                        if ui_res.get("needs_force_restart"):
+                            recoveries = int(
+                                ui_res.get("consecutive_stuck_recoveries") or 5
+                            )
+                            controller.reset_stuck_state()
+                            await self._maybe_relaunch_hearthstone(
+                                force_restart=True,
+                                reason=(
+                                    "stuck UI deadman "
+                                    f"({recoveries} failed recoveries)"
+                                ),
+                                stop_event=stop_event,
+                                throttle_s=self.stuck_force_restart_throttle_s,
+                            )
+                            continue
+                        await asyncio.sleep(self.action_settle_s)
+                        continue
+
+                await asyncio.sleep(self.tailer.poll_interval_s)
+
+            return await self._finalize_match(
+                match_id=match_id,
+                started_at=started_at,
+                final_state=self.tailer.state,
+                steps=steps,
+                turn_records=turn_records,
+                turn_combat_deltas=turn_combat_deltas,
+                active_rule_ids=active_rule_ids,
+                skip_match_upsert_if_empty=(match_id not in registered_match_ids),
+            )
+        finally:
+            if started_controller and controller is not None:
+                await controller.stop()
+
+    async def _finalize_match(
+        self,
+        *,
+        match_id: str,
+        started_at: str,
+        final_state: BattlegroundsState,
+        steps: list[StepOutcome],
+        turn_records: list[dict[str, Any]],
+        turn_combat_deltas: dict[int, int],
+        active_rule_ids: list[str],
+        skip_match_upsert_if_empty: bool = False,
+    ) -> dict[str, float]:
+        ended_at = _utc_now()
+        step_rewards = compute_step_rewards(
+            steps,
+            final_state.placement,
+            gamma=self.gamma,
+            turn_combat_deltas=turn_combat_deltas,
+        )
+        total_reward = (
+            placement_reward(final_state.placement)
+            if final_state.placement is not None
+            else (sum(step_rewards.values()) / max(1, len(step_rewards)))
+        )
+
+        hero_name = final_state.hero.name if final_state.hero else "Unknown"
+        hero_card_id = final_state.hero.card_id if final_state.hero else ""
+        archetype = infer_archetype_tag(final_state)
+
+        if self.dataset_recorder is not None and (
+            steps or self.dataset_recorder.has_live_match(match_id)
+        ):
+            turn_rewards = {
+                outcome.step_idx: float(step_rewards.get(outcome.response_id, 0.0))
+                for outcome in steps
+            }
+            self.dataset_recorder.finalize_match(
+                match_id=match_id,
+                started_at=started_at,
+                ended_at=ended_at,
+                hero=hero_name,
+                placement=final_state.placement,
+                final_turn=final_state.turn,
+                final_reward=total_reward,
+                turn_rewards=turn_rewards,
+                policy_version=self.policy_version,
+                adapter_path=self.adapter_path or None,
+            )
+
+        if self.telemetry is not None:
+            for outcome, rec in zip(steps, turn_records):
+                delta = turn_combat_deltas.get(outcome.turn, 0)
+                reward_val = step_rewards.get(outcome.response_id, 0.0)
+                if rec.get("_persisted"):
+                    await self.telemetry.update_turn_reward(
+                        match_id=rec["match_id"],
+                        turn=rec["turn"],
+                        step_idx=rec["step_idx"],
+                        combat_hp_delta=delta,
+                        step_reward=reward_val,
+                    )
+                else:
+                    await self.telemetry.insert_turn(
+                        match_id=rec["match_id"],
+                        turn=rec["turn"],
+                        step_idx=rec["step_idx"],
+                        phase=rec["phase"],
+                        board_snapshot=rec["board_snapshot"],
+                        legal_actions=rec["legal_actions"],
+                        think_text=rec["think_text"],
+                        chosen_action_id=rec["chosen_action_id"],
+                        chosen_action_label=rec["chosen_action_label"],
+                        action_probs=rec["action_probs"],
+                        combat_hp_delta=delta,
+                        step_reward=reward_val,
+                        latency_ms=rec["latency_ms"],
+                        policy_version=rec["policy_version"],
+                    )
+            if not (
+                skip_match_upsert_if_empty
+                and not steps
+                and final_state.turn == 0
+            ):
+                await self.telemetry.upsert_match(
+                    match_id=match_id,
+                    started_at=started_at,
+                    ended_at=ended_at,
+                    hero_name=hero_name,
+                    hero_card_id=hero_card_id,
+                    placement=final_state.placement,
+                    mmr_before=final_state.mmr_before,
+                    mmr_after=final_state.mmr_after,
+                    turns_played=final_state.turn,
+                    total_reward=total_reward,
+                    policy_version=self.policy_version,
+                    archetype_tag=archetype,
+                    is_milestone=(final_state.placement == 1),
+                    milestone_note=(
+                        "1st place victory" if final_state.placement == 1 else None
+                    ),
+                )
+        logger.info(
+            "Match finalized: match_id=%s hero=%s placement=%s turns=%d "
+            "steps=%d total_reward=%.3f",
+            match_id,
+            hero_name,
+            final_state.placement,
+            final_state.turn,
+            len(steps),
+            total_reward,
+        )
+
+        if (
+            self.playbook is not None
+            and final_state.placement is not None
+            and active_rule_ids
+        ):
+            updated_rules = self.playbook.record_match_outcome(
+                active_rule_ids, placement=final_state.placement
+            )
+            if self.telemetry is not None:
+                for rule in updated_rules:
+                    await self.telemetry.upsert_playbook_rule(rule.to_supabase_row())
+
+        if self.telemetry is not None:
+            controller = self._active_controller if self.duplex_enabled else None
+            final_board = self._attach_duplex_snapshot(
+                final_state.snapshot(),
+                controller=controller,
+                visual_mode="hybrid",
+                last_think=(
+                    self._last_think
+                    or (controller.last_think if controller is not None else "")
+                ),
+            )
+            await self.telemetry.upsert_agent_status(
+                phase="matching",
+                is_live=True,
+                stream_youtube_id=self.stream_youtube_id,
+                mmr=final_state.mmr_after,
+                policy_version=self.policy_version,
+                training_step=self.training_step,
+                uptime_seconds=time.monotonic() - self._start_monotonic,
+                executor_mode=self.executor.mode,
+                current_match_id=None,
+                current_board=final_board,
+            )
+
+        self.last_match_summary = MatchSummary(
+            match_id=match_id,
+            started_at=started_at,
+            ended_at=ended_at,
+            hero_name=hero_name,
+            hero_card_id=hero_card_id,
+            placement=final_state.placement,
+            turns_played=final_state.turn,
+            total_reward=total_reward,
+            policy_version=self.policy_version,
+            archetype_tag=archetype,
+            response_ids=[s.response_id for s in steps],
+            step_turns=[s.turn for s in steps],
+            step_rewards=step_rewards,
+        )
+        return step_rewards

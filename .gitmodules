@@ -1,0 +1,8 @@
+[submodule "third_party/mlx"]
+	path = third_party/mlx
+	url = https://github.com/ml-explore/mlx.git
+	shallow = true
+[submodule "third_party/mlx-c"]
+	path = third_party/mlx-c
+	url = https://github.com/ml-explore/mlx-c.git
+	shallow = true

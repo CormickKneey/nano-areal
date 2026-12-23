@@ -1,0 +1,15 @@
+{
+  "steps": 20,
+  "groups_per_step": 8,
+  "max_offpolicyness": 1,
+  "max_inflight": 16,
+  "train_max_wait_s": null,
+  "truncation": "zero_reward",
+  "eval_every": 5,
+  "save_every": 10,
+  "seed": 0,
+  "out": "bench/results/m5/omni-grpo",
+  "record_trajectories": true,
+  "record_media": false,
+  "log": true
+}

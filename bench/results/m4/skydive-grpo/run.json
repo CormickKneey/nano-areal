@@ -1,0 +1,18 @@
+{
+  "model": "mlx-community/Qwen3-VL-4B-Instruct-4bit",
+  "backend": "Mlx",
+  "device": "Apple M5 Pro (applegpu_g17s)",
+  "frame": [
+    448,
+    256
+  ],
+  "max_tokens": 96,
+  "games_per_group": 4,
+  "groups_per_step": 1,
+  "temperature": 1.0,
+  "lr": 0.00002,
+  "rank": 16,
+  "kl_coef": 0.0,
+  "max_offpolicyness": 1,
+  "reward": "RewardConfig { gamma: 0.95, wasted_gold_coef: 0.02, wasted_gold_min_turn: 2, invalid_action_penalty: 0.15, truncation_penalty: 0.2 }"
+}

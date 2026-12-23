@@ -1,0 +1,196 @@
+{
+  "family": "qwen2_5_omni",
+  "seed": 20270301,
+  "generator": {
+    "script": "tools/fixtures/gen_omni_fixtures.py",
+    "transformers": "5.27.1",
+    "torch": "2.16.0",
+    "numpy": "2.5.5",
+    "python": "3.13.7",
+    "attn_implementation": "eager",
+    "dtype": "float32"
+  },
+  "tokens": {
+    "vision_start": 498,
+    "vision_end": 499,
+    "image": 500,
+    "video": 501,
+    "audio": 502,
+    "audio_start": 503,
+    "audio_end": 504
+  },
+  "cases": [
+    {
+      "name": "text",
+      "file": "case_text.safetensors",
+      "prompt_len": 17,
+      "total_len": 20,
+      "media": []
+    },
+    {
+      "name": "image",
+      "file": "case_image.safetensors",
+      "prompt_len": 38,
+      "total_len": 41,
+      "media": [
+        {
+          "modality": "image",
+          "grid": [
+            1,
+            8,
+            12
+          ]
+        }
+      ]
+    },
+    {
+      "name": "audio",
+      "file": "case_audio.safetensors",
+      "prompt_len": 30,
+      "total_len": 33,
+      "media": [
+        {
+          "modality": "audio",
+          "grid": [
+            75,
+            1,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "name": "video",
+      "file": "case_video.safetensors",
+      "prompt_len": 30,
+      "total_len": 33,
+      "media": [
+        {
+          "modality": "video",
+          "grid": [
+            3,
+            4,
+            6
+          ]
+        }
+      ]
+    },
+    {
+      "name": "video_audio",
+      "file": "case_video_audio.safetensors",
+      "prompt_len": 88,
+      "total_len": 91,
+      "media": [
+        {
+          "modality": "video",
+          "grid": [
+            5,
+            4,
+            4
+          ]
+        },
+        {
+          "modality": "audio",
+          "grid": [
+            230,
+            1,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "name": "video_audio_short",
+      "file": "case_video_audio_short.safetensors",
+      "prompt_len": 82,
+      "total_len": 85,
+      "media": [
+        {
+          "modality": "video",
+          "grid": [
+            4,
+            4,
+            4
+          ]
+        },
+        {
+          "modality": "audio",
+          "grid": [
+            230,
+            1,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "name": "video_audio_tail",
+      "file": "case_video_audio_tail.safetensors",
+      "prompt_len": 94,
+      "total_len": 97,
+      "media": [
+        {
+          "modality": "video",
+          "grid": [
+            2,
+            4,
+            4
+          ]
+        },
+        {
+          "modality": "audio",
+          "grid": [
+            310,
+            1,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "name": "image_audio",
+      "file": "case_image_audio.safetensors",
+      "prompt_len": 47,
+      "total_len": 50,
+      "media": [
+        {
+          "modality": "audio",
+          "grid": [
+            40,
+            1,
+            1
+          ]
+        },
+        {
+          "modality": "image",
+          "grid": [
+            1,
+            6,
+            10
+          ]
+        },
+        {
+          "modality": "audio",
+          "grid": [
+            21,
+            1,
+            1
+          ]
+        }
+      ]
+    }
+  ],
+  "sha256": {
+    "case_audio.safetensors": "273713d5c1d75c29ed7b3b82daec86ac73c23d579a9d3dd444add9052918e2dc",
+    "case_image.safetensors": "42f77e21c2a15d41afd9e0bf38b49b0c34d6ef80f1c137bd474cfbdda7f84915",
+    "case_image_audio.safetensors": "61eeb9b8970f8cf9a9404af9e507bff0b8bae56fdc7e8b6f48f824f02cda6e86",
+    "case_text.safetensors": "55801393aa6019283519712ed685a2795196a6eb8b5e31ef997b82a8774bb610",
+    "case_video.safetensors": "d2488c0622c3aeb7c719aa7272072e1dfabd50365defba581157800e18b4ef08",
+    "case_video_audio.safetensors": "60c59e08df1aba0584a016856b5432f733d69228865275f8e8fdf22ac7660718",
+    "case_video_audio_short.safetensors": "e6b3cda2375bc48619f0f6df4538b27d84a4e96b42f5722669321792589eca12",
+    "case_video_audio_tail.safetensors": "e99cfb51c7061ea601107602036fd2a457326435329fbc0e8d91951d6e047a1d",
+    "config.json": "f62c4f7cd4e1b6053027ba63e65be1c3d4786134a76b12507810114c810a8efb",
+    "generation_config.json": "4f9f2d98ecd5268bdfd3aaa1dd19cb5197e6b8543b71343d515ae759bcaffa3a",
+    "model.safetensors": "c738c8a4d44b792166336210c366f2dfb857b06fa086ce3864aa9de2907f0fb6"
+  }
+}

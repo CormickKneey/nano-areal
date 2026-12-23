@@ -1,0 +1,13 @@
+[package]
+name = "archon-nn"
+description = "Backend-generic layers, weight builder and KV caches shared by model families"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+archon-core.workspace = true
+
+[dev-dependencies]
+archon-reference.workspace = true

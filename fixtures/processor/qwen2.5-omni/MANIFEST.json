@@ -1,0 +1,48 @@
+{
+  "family": "qwen2_5_omni",
+  "seed": 20270301,
+  "checkpoint": {
+    "repo": "Qwen/Qwen2.5-Omni-3B",
+    "revision": "f75b40e3da2003cdd6e1829b1f420ca70797c34e",
+    "path": "/Users/ryanpu/.cache/huggingface/hub/models--Qwen--Qwen2.5-Omni-3B/snapshots/f75b40e3da2003cdd6e1829b1f420ca70797c34e"
+  },
+  "generator": {
+    "script": "tools/fixtures/gen_omni_fixtures.py",
+    "python": "3.13.7",
+    "numpy": "2.5.5",
+    "torch": "2.16.0",
+    "torchvision": "0.29.2",
+    "pillow": "13.0.0",
+    "transformers": "5.27.1",
+    "torch_cpu_capability": "DEFAULT"
+  },
+  "sha256": {
+    "audio.safetensors": "74a130b844fb2d9fa9af2bc02ccb3d309eb5561496ca43b2decaecc4cc593abc",
+    "cases.json": "8bc27e3c2fcd1885c7b392f32c3c7d3cb72dac3c82f095acb1235d76bd418e79",
+    "media/a.png": "47406c91010dcfa62c8bb99ede40aa2d55d9bf824a2367daf97c7ac1a6b54640",
+    "media/a.resized.pil.png": "7fbc3da62b0f063d5e1d0e927299b1d7a940149f25ef884987641990840a3296",
+    "media/a.resized.png": "6394b423fc22e8e0086dacf04be2aa465f1e1a3b44128a703e9e720d6f0546cb",
+    "media/exif.png": "aaa05a77ee6de81dae43e596745edc822c8e6277d2505bed97d6aec2ded41656",
+    "media/exif.resized.png": "07ffa4c5f604984748730cb3a8d9695012e923f72b40ff0029adfd8695c7ef72",
+    "media/gray.png": "1178d5715eca72ddb22e9c3848c460cc79366f048407452615da0a1741b453f4",
+    "media/gray.resized.png": "d613d97383a781a718dde1a5522ba8c9622bc2eab25b3ac4d8330362e50bde9c",
+    "media/long.wav": "2cfafe13a6478ebc928f3d6704d98d11092df4cbdb535f9f3f6ecb8019dd403f",
+    "media/odd.wav": "e92d267cc23056ad3735dfb648a043e521732fc9933cc93d13192539029da7c8",
+    "media/pcm24.wav": "7d7651d96fb649d3bb75d705f792d511770836a48a695ce1046138de77579f66",
+    "media/rgba.png": "0c6db784741ae12b7ea3b0694f6fa46fd678708e3c75c09444acad106c2bbc9d",
+    "media/rgba.resized.png": "769dc8fdf185289189cbc578934e2b6f0146c5a983850bf90fae05b196b0afc6",
+    "media/short.wav": "c72ee220de46c261d15c2ab5aaa848be6ce0d1f16b3b08ea9107d925b3c2927f",
+    "media/silence.wav": "21ad46c61e28516737a53777d0f5ad5419448257bd4b5e4cea06bab9dbeaae07",
+    "media/stereo.wav": "e8fcf6dbddc70b9ba031cbd9d4c713dc5302ac40c4ab95ba31f2dfbc6718e283",
+    "media/tiny.png": "35317c32f6c084d8b88cee8f3e76144ee8b275bfb46aaf7f7bb30fcf2a40a2b4",
+    "media/tiny.resized.png": "971db9cc80e7a03642395506758fe092e6f58da16a037ef13da1ebd65d1fd37b",
+    "media/trunc.wav": "2ef6817fb7a75639879e8f02cf6981d9b595492b0bccbebd6291bb98a024f8f6",
+    "media/v30.frames.png": "26d8ec511a85a4eada41c82af61084edf8583673b9fcee68bf70afeddebf4ed2",
+    "media/v5.frames.png": "022c1ad2cb33de8e1b8485efd1be08fd3f7b532ed84b8071bae8d0be6e542a51",
+    "media/v6.frames.png": "2eb7d3db6a28bbcfa86459e48b8ac560efd34b68794854cbe4be37234053678f",
+    "processor/chat_template.json": "1933f7ca08e6503460e981d9037ddc0b851196abfa3aceea52d6ee0c0fdfd9f0",
+    "processor/config.json": "20790f362c37a1718a3e764f597ae33dfc20177399762018dffaabf8321d4dd1",
+    "processor/preprocessor_config.json": "b47055ce61463ce143e9aab741d55c0aa520801a0a5d63be73c5b17cecb6bc69",
+    "processor/tokenizer_config.json": "569aa7a9171e36dfff80f0a7550ab0c9c09e46ac840fea5030641417394fb0d2"
+  }
+}
