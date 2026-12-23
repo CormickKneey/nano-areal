@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use archon_core::{Audio, DType, Media, Model, Result, Video};
-use archon_engine::{EngineConfig, EngineHandle, MediaItem, Request, SamplingParams};
+use archon_engine::{EngineConfig, EngineHandle, MediaItem, Request, SamplingParams, Weights};
 use archon_models::{LoadOptions, ProcessorOptions};
 use archon_reference::Reference;
 use archon_server::{AppState, Interaction, InteractionSink, ServerConfig};
@@ -434,6 +434,18 @@ async fn unsupported_requests_fail_closed() {
         .unwrap();
     assert_eq!(r.status(), 400);
 
+    for (name, value) in [(archon_server::ADAPTER_HEADER, "lora"), (archon_server::RECORD_HEADER, "maybe")] {
+        let r = s
+            .http
+            .post(format!("{}/v1/chat/completions", s.url))
+            .header(name, value)
+            .json(&image_chat(json!({})))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{name}: {value}");
+    }
+
     let (status, r) = s.post("/v1/messages", &json!({"messages": [{"role": "user", "content": "hi"}]})).await;
     assert_eq!(status, 400);
     assert_eq!(r["type"], "error");
@@ -486,7 +498,9 @@ async fn every_generation_is_recorded() {
         .http
         .post(format!("{}/v1/messages", s.url))
         .header(archon_server::EPISODE_HEADER, "ep-1")
-        .json(&json!({"max_tokens": 3, "stream": true, "messages": [{"role": "user", "content": "hi"}]}))
+        .header(archon_server::ADAPTER_HEADER, "base")
+        .header(archon_server::RECORD_HEADER, "0")
+        .json(&json!({"max_tokens": 3, "stream": true, "temperature": 0.7, "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -498,6 +512,8 @@ async fn every_generation_is_recorded() {
     assert_eq!(got[0].prompt, ids(&r["prompt_token_ids"]));
     assert_eq!(got[0].media.len(), 1);
     assert_eq!((got[0].episode.as_deref(), got[1].episode.as_deref()), (None, Some("ep-1")));
+    assert_eq!((got[0].weights, got[0].record, got[0].temperature), (Weights::Policy, true, 0.0));
+    assert_eq!((got[1].weights, got[1].record, got[1].temperature), (Weights::Base, false, 0.7));
     let tokens: Vec<u32> = got[0].choices[0].tokens.iter().map(|t| t.id).collect();
     assert_eq!(tokens, ids(&r["choices"][0]["token_ids"]));
     let lps: Vec<f32> = r["choices"][0]["logprobs"]["content"]

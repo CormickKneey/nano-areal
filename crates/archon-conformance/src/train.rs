@@ -6,6 +6,9 @@
 //! * partial rollout: an adapter swap mid-request recomputes the request
 //!   under the new policy; every token carries the version that sampled it
 //!   and its logprob is that version's.
+//! * base requests: `Weights::Base` requests batched with policy requests
+//!   get the base model's logprobs (version 0) while the policy requests
+//!   get the adapter's, and neither reuses the other's prefix cache.
 //! * learning: GRPO raises the logprob of the rewarded completion.
 //! * save: the PEFT adapter and version round-trip.
 //! * swap validation: an adapter for another site list is refused.
@@ -14,7 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use archon_core::{Adapter, Backend, Model, Result};
-use archon_engine::{Engine, EngineConfig, Event, Request, RequestId, SamplingParams, TokenOutput};
+use archon_engine::{Engine, EngineConfig, Event, Request, RequestId, SamplingParams, TokenOutput, Weights};
 use archon_train::loss::{LossConfig, LossKind};
 use archon_train::{AdamWConfig, Grad, Lora, Sample, TrainConfig, Trainer};
 
@@ -68,6 +71,7 @@ pub fn check_fixture<B: Backend>(dir: impl AsRef<Path>, settings: &Settings) -> 
     let mut suite = Suite { model, prompts, lora, cfg, tol, report };
     suite.on_policy(settings)?;
     suite.partial_rollout(settings)?;
+    suite.base_requests(settings)?;
     suite.learning(settings)?;
     suite.save()?;
     suite.swap_validation()?;
@@ -208,6 +212,42 @@ impl<B: Backend> Suite<B> {
             let lp: Vec<f32> = tokens.iter().map(|t| t.logprob).collect();
             self.compare(format!("partial rollout {name}: old-policy tokens"), &old[..split], &lp[..split]);
             self.compare(format!("partial rollout {name}: new-policy tokens"), &new[split..], &lp[split..]);
+        }
+        Ok(())
+    }
+
+    /// Round 1 batches a policy request with a base one; round 2 sends each
+    /// prompt again under the other weights, after round 1 cached its blocks.
+    fn base_requests(&mut self, settings: &Settings) -> Result<()> {
+        const VERSION: u64 = 7;
+        let policy = self.trainer(self.lora.clone())?;
+        let base = self.trainer(Lora::<B>::init(test_lora_config(), &self.model.adapter_sites(), 0)?)?;
+        let mut engine = engine(&self.model)?;
+        engine.set_adapter(Some(adapter(&policy)?), VERSION)?;
+        let last = self.prompts.len() - 1;
+        let rounds = [[(0, Weights::Policy), (last, Weights::Base)], [(0, Weights::Base), (last, Weights::Policy)]];
+        let mut out = vec![Vec::new(); 4];
+        for (r, round) in rounds.iter().enumerate() {
+            for (j, &(i, weights)) in round.iter().enumerate() {
+                let mut req = self.request(i, 300 + j as u64, settings.max_new);
+                req.weights = weights;
+                engine.add_request(RequestId((2 * r + j) as u64), req)?;
+            }
+            drive(&mut engine, &mut out, |_| false)?;
+        }
+        for (k, &(i, weights)) in rounds.iter().flatten().enumerate() {
+            let name = format!("base requests {} {weights:?} (round {})", self.prompts[i].0, k / 2 + 1);
+            let tokens = &out[k];
+            let (model, version) = match weights {
+                Weights::Policy => (&policy, VERSION),
+                Weights::Base => (&base, 0),
+            };
+            let s = sample_of(&self.prompts[i].1, tokens, 0.0);
+            let want = model.logprobs(std::slice::from_ref(&s))?.remove(0);
+            let lp: Vec<f32> = tokens.iter().map(|t| t.logprob).collect();
+            self.compare(format!("{name}: logprobs"), &lp, &want);
+            let stamps = !tokens.is_empty() && tokens.iter().all(|t| t.policy_version == version);
+            self.check(format!("{name}: version stamps"), stamps, "wrong policy version");
         }
         Ok(())
     }

@@ -16,6 +16,9 @@
 //! Every completed generation is offered to an optional [`InteractionSink`]
 //! (exact prompt ids, media hashes, output tokens and logprobs): the hook the
 //! RL runtime uses to record agent trajectories without changing the agent.
+//! Request headers [`EPISODE_HEADER`], [`ADAPTER_HEADER`] and
+//! [`RECORD_HEADER`] tag a request for it; [`router_with`] mounts extra
+//! routes (the RL runtime's agent API) behind the same auth.
 
 pub mod anthropic;
 pub mod error;
@@ -28,7 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use archon_engine::{EngineHandle, MediaItem, SamplingParams};
+use archon_engine::{EngineHandle, MediaItem, SamplingParams, Weights};
 use archon_models::{GenerationConfig, Processor};
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -95,6 +98,44 @@ impl Default for ServerConfig {
 
 /// Header naming the episode a request belongs to (see [`Interaction::episode`]).
 pub const EPISODE_HEADER: &str = "x-archon-episode";
+/// `base`: run the request on the base weights alone ([`Weights::Base`]),
+/// even while an adapter is served; `policy` (the default): base + adapter.
+pub const ADAPTER_HEADER: &str = "x-archon-adapter";
+/// `0`: the request is not for training (see [`Interaction::record`]).
+pub const RECORD_HEADER: &str = "x-archon-record";
+
+/// A request's recording tags (headers plus its resolved temperature).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tags {
+    pub episode: Option<String>,
+    pub weights: Weights,
+    pub record: bool,
+    pub temperature: f32,
+}
+
+impl Tags {
+    /// [`EPISODE_HEADER`] counts if it is non-empty visible ASCII of at most
+    /// 128 bytes (anything else is ignored); [`ADAPTER_HEADER`] and
+    /// [`RECORD_HEADER`] must be one of their values (400 otherwise).
+    pub(crate) fn of(headers: &HeaderMap) -> ApiResult<Self> {
+        let episode = headers
+            .get(EPISODE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty() && v.len() <= 128 && v.bytes().all(|b| b.is_ascii_graphic()));
+        let value = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or("?").trim().to_ascii_lowercase());
+        let weights = match value(ADAPTER_HEADER).as_deref() {
+            None | Some("policy") => Weights::Policy,
+            Some("base") => Weights::Base,
+            Some(v) => return Err(ApiError::invalid(format!("{ADAPTER_HEADER}: {v:?} (expected base or policy)"))),
+        };
+        let record = match value(RECORD_HEADER).as_deref() {
+            None | Some("1") | Some("true") => true,
+            Some("0") | Some("false") => false,
+            Some(v) => return Err(ApiError::invalid(format!("{RECORD_HEADER}: {v:?} (expected 0 or 1)"))),
+        };
+        Ok(Self { episode: episode.map(str::to_string), weights, record, temperature: 1.0 })
+    }
+}
 
 /// One completed generation (all choices), as served.
 #[derive(Clone, Debug)]
@@ -104,6 +145,13 @@ pub struct Interaction {
     /// The [`EPISODE_HEADER`] of the request: an agent's turns share it, so
     /// a sink can chain them into one trajectory (`archon_rl::EpisodeRecorder`).
     pub episode: Option<String>,
+    /// The weights that served it (base-weight tokens are not the policy's).
+    pub weights: Weights,
+    /// False when the client sent `x-archon-record: 0` (not for training).
+    pub record: bool,
+    /// The sampling temperature: the behavior logprobs are
+    /// `log_softmax(logits / temperature)`.
+    pub temperature: f32,
     pub prompt: Vec<u32>,
     /// The prompt's media, in placeholder order.
     pub media: Vec<MediaItem>,
@@ -156,14 +204,7 @@ impl AppState {
         SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
     }
 
-    pub(crate) fn record(
-        &self,
-        id: &str,
-        dialect: Dialect,
-        prepared: &Prepared,
-        collector: &Collector,
-        episode: Option<&str>,
-    ) {
+    pub(crate) fn record(&self, id: &str, dialect: Dialect, prepared: &Prepared, collector: &Collector, tags: &Tags) {
         let Some(sink) = &self.sink else { return };
         if collector.choices.iter().any(|c| c.end.is_none()) {
             return;
@@ -171,19 +212,15 @@ impl AppState {
         sink.record(Interaction {
             id: id.to_string(),
             dialect,
-            episode: episode.map(str::to_string),
+            episode: tags.episode.clone(),
+            weights: tags.weights,
+            record: tags.record,
+            temperature: tags.temperature,
             prompt: prepared.prompt.clone(),
             media: prepared.media.clone(),
             choices: collector.choices.clone(),
         });
     }
-}
-
-/// The request's episode id: [`EPISODE_HEADER`] if it is non-empty
-/// visible ASCII of at most 128 bytes (anything else is ignored).
-pub(crate) fn episode(headers: &HeaderMap) -> Option<String> {
-    let v = headers.get(EPISODE_HEADER)?.to_str().ok()?;
-    (!v.is_empty() && v.len() <= 128 && v.bytes().all(|b| b.is_ascii_graphic())).then(|| v.to_string())
 }
 
 fn splitmix64(mut x: u64) -> u64 {
@@ -194,6 +231,15 @@ fn splitmix64(mut x: u64) -> u64 {
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
+    router_with(state, Router::new())
+}
+
+/// [`router`] plus `extra` routes (already given their state) behind the
+/// same auth and body limit.
+pub fn router_with(state: Arc<AppState>, extra: Router) -> Router {
+    // `route_layer` panics on a router without routes.
+    let extra =
+        if extra.has_routes() { extra.route_layer(middleware::from_fn_with_state(state.clone(), auth)) } else { extra };
     let api = Router::new()
         .route("/v1/chat/completions", post(openai::chat_completions))
         .route("/v1/messages", post(anthropic::messages))
@@ -207,8 +253,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(|| async { "" }))
         .route("/version", get(|| async { axum::Json(json!({"version": env!("CARGO_PKG_VERSION")})) }))
         .route("/metrics", get(metrics))
+        .with_state(state.clone())
+        .merge(extra)
         .layer(DefaultBodyLimit::max(state.config.max_body_bytes))
-        .with_state(state)
 }
 
 /// Serve until `shutdown` resolves.
@@ -217,7 +264,17 @@ pub async fn serve(
     state: Arc<AppState>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    axum::serve(listener, router(state)).with_graceful_shutdown(shutdown).await
+    serve_with(listener, state, Router::new(), shutdown).await
+}
+
+/// [`serve`] with extra routes (see [`router_with`]).
+pub async fn serve_with(
+    listener: tokio::net::TcpListener,
+    state: Arc<AppState>,
+    extra: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    axum::serve(listener, router_with(state, extra)).with_graceful_shutdown(shutdown).await
 }
 
 fn presented_keys(headers: &HeaderMap) -> impl Iterator<Item = &str> {

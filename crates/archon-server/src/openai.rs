@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use archon_engine::{SamplingParams, TokenOutput, Usage};
+use archon_engine::{SamplingParams, TokenOutput, Usage, Weights};
 use archon_tokenizer::{RenderOptions, ToolCall};
 use axum::Json;
 use axum::body::Bytes;
@@ -20,11 +20,11 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::AppState;
 use crate::error::{ApiError, ApiResult, Dialect};
 use crate::generate::{ChoiceEnd, Collector, Conversation, Finish, GenSpec, Piece, Prepared, StopReason};
 use crate::media::{MediaRef, Source};
 use crate::sse::{self, Formatter, data};
+use crate::{AppState, Tags};
 
 /// Most choices per request.
 pub const MAX_N: usize = 64;
@@ -385,6 +385,7 @@ fn plan(state: &AppState, req: ChatRequest) -> ApiResult<Plan> {
         skip_special_tokens: req.skip_special_tokens.unwrap_or(true),
         parse_tools,
         cache_salt: req.cache_salt,
+        weights: Weights::Policy,
     };
     let report = Report {
         logprobs,
@@ -407,9 +408,12 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, headers: Heade
 
 async fn chat(state: Arc<AppState>, headers: &HeaderMap, body: Bytes) -> ApiResult<Response> {
     let req: ChatRequest = serde_json::from_slice(&body)?;
+    let mut tags = Tags::of(headers)?;
     let mut plan = plan(&state, req)?;
+    plan.spec.weights = tags.weights;
     let prepared = state.prepare(plan.conversation).await?;
     state.resolve_sampling(&mut plan.spec.sampling, plan.max_tokens, prepared.prompt.len())?;
+    tags.temperature = plan.spec.sampling.temperature;
     let n = plan.spec.n;
     let rx = state.generate(&prepared, plan.spec);
     let out = Out {
@@ -421,7 +425,7 @@ async fn chat(state: Arc<AppState>, headers: &HeaderMap, body: Bytes) -> ApiResu
         state: state.clone(),
         prepared,
         collector: Collector::new(n),
-        episode: crate::episode(headers),
+        tags,
     };
     if plan.stream {
         return Ok(sse::respond(rx, out));
@@ -440,7 +444,7 @@ struct Out {
     state: Arc<AppState>,
     prepared: Prepared,
     collector: Collector,
-    episode: Option<String>,
+    tags: Tags,
 }
 
 fn finish_str(f: Finish) -> &'static str {
@@ -548,7 +552,7 @@ impl Out {
         if self.report.token_ids {
             out["prompt_token_ids"] = json!(self.prepared.prompt);
         }
-        self.state.record(&self.id, Dialect::OpenAi, &self.prepared, &self.collector, self.episode.as_deref());
+        self.state.record(&self.id, Dialect::OpenAi, &self.prepared, &self.collector, &self.tags);
         Ok(Json(out).into_response())
     }
 }
@@ -619,7 +623,7 @@ impl Formatter for Out {
     }
 
     fn end(&mut self) -> Vec<axum::response::sse::Event> {
-        self.state.record(&self.id, Dialect::OpenAi, &self.prepared, &self.collector, self.episode.as_deref());
+        self.state.record(&self.id, Dialect::OpenAi, &self.prepared, &self.collector, &self.tags);
         let mut events = vec![];
         if self.report.include_usage {
             let mut c = self.chunk(json!([]));

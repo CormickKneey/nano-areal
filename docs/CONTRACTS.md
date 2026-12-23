@@ -371,7 +371,12 @@ the request). The engine depends only on `archon-core`'s `Model<B>` /
 `KvStore<B>` traits, so a new family or backend needs no engine change.
 
 - **Request**: prompt ids with placeholders already expanded, `MediaItem`s
-  (input + content hash), `SamplingParams`, optional `cache_salt`.
+  (input + content hash), `SamplingParams`, optional `cache_salt`, and
+  `Weights` — `Policy` (base + the served adapter, default) or `Base` (the
+  adapter is masked off for that request's rows only, via
+  `archon_core::RowMasked`; a batch mixes both). A base request's prefix
+  blocks are hashed apart from policy blocks (`chain_root(salt, weights)`)
+  and its tokens report policy version 0.
   `add_request` rejects (with nothing queued) duplicate live ids, empty
   prompts, ids outside the vocabulary, bad sampling parameters, a layout that
   does not cover the prompt, and `prompt + max_tokens > max_model_len`
@@ -487,8 +492,17 @@ pipeline (`generate.rs`), so they agree token for token.
   async runtime.
 - **Lifecycle**: a client that disconnects aborts its requests (their KV is
   released). Each completed generation is offered to an `InteractionSink`
-  (prompt ids, media, output tokens with logprobs and policy versions, and
-  the `x-archon-episode` header) — the RL runtime's recording hook.
+  (prompt ids, media, output tokens with logprobs and policy versions, the
+  resolved temperature and the request's `Tags`) — the RL runtime's
+  recording hook.
+- **Request headers** (`archon_server::Tags`, both dialects):
+  `x-archon-episode: <id>` (≤ 128 visible ASCII bytes, else ignored) groups
+  requests into one episode; `x-archon-adapter: base | policy` runs the
+  request on the base weights alone (e.g. a UI-grounding call that the LoRA
+  must not steer) or on the policy; `x-archon-record: 0 | 1` opts a request
+  out of training. Unknown values of the last two are 400.
+- **Extra routes**: `router_with(state, extra)` / `serve_with` mount more
+  routes (the agent RL API, §2j) behind the same auth.
 - **Auth**: with `--api-key`, API routes need `Authorization: Bearer` or
   `x-api-key` (compared in constant time); errors use the route's dialect.
 
@@ -542,6 +556,11 @@ fuses the LM head with the loss in `head_rows` chunks.
   requeues running sequences for recompute; tokens before the swap carry the
   old version and match the old adapter's logprobs, tokens after carry the
   new one and match the new adapter's (both spans non-empty, swap at the cut).
+- **Base requests**: with an adapter served, a batch mixing `Weights::Policy`
+  and `Weights::Base` requests (two rounds, positions swapped) gives each
+  request the logprobs the trainer recomputes under its own weights (the
+  adapter, or a zero-delta LoRA = the base) and version stamps of the
+  adapter's version or 0.
 - **Learning**: three GRPO steps on a group with rewards `[1, 0, 0, 0]` raise
   the rewarded completion's logprob and lower the others'; loss and gradient
   norm stay finite.
@@ -573,9 +592,10 @@ flight across a swap continue under the new version (partial rollout).
   whole; groups train in index order.
 - **Truncation**: `ZeroReward` (default) — a length-finished trajectory
   trains with reward 0; `Keep`.
-- **Rewards** are computed in-process from the decoded completion
-  (`NumberMatch`, `ChoiceMatch` on the last `<answer>` tag); an agent never
-  reports its own reward.
+- **Rewards** of in-process environments are computed from the decoded
+  completion (`NumberMatch`, `ChoiceMatch` on the last `<answer>` tag) or
+  the game, never reported by the model's output. An external agent posts
+  rewards to the agent API (§2j), a trusted client behind `--api-key`.
 - **Group prompts** (`Tasks::group(i, n)`): the `n` prompts of one
   advantage group, each with its own reference answer; default `n` copies
   of `get(i)`. `SingleTurn` samples, rewards and stores each with its own
@@ -609,7 +629,7 @@ shape-dependent kernels give behavior drift MAE 0.010–0.019 per step (max
 0.5–2.2 on rare low-probability tokens, flat over 30 CLEVR steps, ratio mean
 within 1 ± 1.2e-3) — bit-exactness on MLX is the deferred exact mode (§5).
 
-## 2h. Game agent (`examples/mini-skydive`)
+## 2h. Game agent (`agent/battlegrounds/mini-skydive`)
 
 The game logic (Power.log parser, legal-action menu, rewards, simulator,
 executor geometry) does not depend on archon; the agent drives a
@@ -642,7 +662,7 @@ executor geometry) does not depend on archon; the agent drives a
   decision. The pointer executor stops a batch when the user moves the
   mouse; `--dry-run` records commands only. See `docs/THREAT_MODEL.md`.
 
-## 2i. Full-modal tasks (`examples/omni-rl`)
+## 2i. Full-modal tasks (`agent/omni`)
 
 AV-QA multiple choice for Qwen2.5-Omni; the task is a pure function of
 `(kind, seed, SynthConfig)` (SplitMix64, no files, no network).
@@ -684,6 +704,54 @@ AV-QA multiple choice for Qwen2.5-Omni; the task is a pure function of
   whose answer is not `A` is all wrong and has zero advantage (no push
   against `A`), while a group whose answer is `A` keeps rewarding it
   (bench `M5`).
+
+## 2j. Agent RL API (`archon_rl::AgentApi`, `archon serve --train`)
+
+Online RL for an agent in any language (`agent/`) that talks to archon only
+through the OpenAI / Anthropic endpoints: the agent plays, archon records
+what it served, the agent posts rewards, archon trains and hot-swaps the
+adapter in the same process (no restart, no weight upload).
+
+- **Recording** (`EpisodeRecorder`, `RecorderConfig`): a served generation
+  opens or extends an episode — keyed by `x-archon-episode`, or, untagged,
+  by its response id (`chatcmpl-…` / `msg_…`). Skipped (and counted):
+  `x-archon-adapter: base`, `x-archon-record: 0`, and a temperature other
+  than the training temperature (`--train-temperature`, within 1e-6;
+  greedy reports 0), since behavior logprobs are `log_softmax(logits / T)`
+  and the trainer recomputes them at that `T`. At most
+  `--max-open-episodes` stay open; the oldest is evicted (each holds its
+  media until it closes).
+- `POST /v1/rl/groups` `{task?, episodes: [{id, reward, group?,
+  advantage?}]}` closes the episodes and queues all their trajectories as
+  one buffer group; `group` names the advantage group inside a step
+  (default: one per submission), `advantage` replaces the group-normalized
+  reward and is all or none, fixed for the run by its first submission.
+  Answers `{trajectories, missing, version}`: `missing` lists ids with
+  nothing recorded (unknown, evicted, base, opted out, other temperature).
+  Rejected with 400 before anything is consumed: duplicate ids, non-finite
+  rewards or advantages, advantages on some episodes only or against the
+  run's mode. The call blocks while `--max-queued-groups` groups wait
+  (backpressure: clients need a long timeout); the episodes are closed
+  before it blocks, so a client that gives up then loses them.
+- `POST /v1/rl/discard` `{ids}` drops open episodes (e.g. an abandoned
+  match); `GET /v1/rl/status`: policy version, steps, last step metrics,
+  queue length, open episodes, recorder and submission counters.
+- **Training**: `AgentApi` is the runner's `Environment` — each rollout is
+  the next submitted group — so the staleness gate (η =
+  `--max-offpolicyness`) and the off-policy filter apply as in §2g; a group
+  is stamped with the versions of the tokens it was sampled at, not its
+  submission time. `--train-max-wait-s` bounds how long a step waits for an
+  idle engine under a busy agent. `--steps 0` trains until Ctrl-C; the
+  current step finishes, the adapter is saved (`<out>/adapter`, every
+  `--save-every` steps too) and submissions then fail with 503.
+  `--resume` continues `<out>/adapter` at its saved version;
+  `--init-adapter DIR` starts from a PEFT adapter at version 0.
+
+Checked by `crates/archon-rl/tests/agent.rs` (real HTTP, reference backend):
+recorder filters and counters, discard, the 400 cases, `missing`, two
+policy updates driven by posted rewards and the status that reports them;
+an open-ended run stopped after one step saves its adapter, and blocked and
+new submissions get 503.
 
 ## 3. MLX precision policy
 

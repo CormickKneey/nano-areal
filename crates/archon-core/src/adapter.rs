@@ -61,6 +61,53 @@ pub trait Adapter<B: Backend>: Send + Sync {
     fn delta(&self, site: usize, x: &Tensor<B>) -> Result<Option<Tensor<B>>>;
 }
 
+/// `inner` on some rows of a packed batch only: the delta of a row whose
+/// flag is false is zeroed. `d · 1 = d` and `y + 0 = y`, so every row gets
+/// exactly what a batch of its own kind computes, and one forward serves
+/// requests with and without the adapter.
+///
+/// requires: every activation the adapter sees is packed as
+/// `(rows, .., d_in)` in the batch's row order (all archon models do so).
+pub struct RowMasked<'a, B: Backend> {
+    inner: &'a dyn Adapter<B>,
+    rows: Vec<f32>,
+    /// The mask in the activation dtype and rank, built on first use.
+    mask: std::sync::Mutex<Option<Tensor<B>>>,
+}
+
+impl<'a, B: Backend> RowMasked<'a, B> {
+    pub fn new(inner: &'a dyn Adapter<B>, adapted: &[bool]) -> Self {
+        let rows = adapted.iter().map(|&a| if a { 1.0 } else { 0.0 }).collect();
+        Self { inner, rows, mask: std::sync::Mutex::new(None) }
+    }
+
+    fn mask_for(&self, d: &Tensor<B>) -> Result<Tensor<B>> {
+        let mut shape = vec![1; d.rank()];
+        match shape.first_mut() {
+            Some(n) if d.shape()[0] == self.rows.len() => *n = self.rows.len(),
+            _ => return Err(Error::shape(format!("delta {:?} for {} masked rows", d.shape(), self.rows.len()))),
+        }
+        let mut cached = self.mask.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(m) = cached.as_ref().filter(|m| m.dtype() == d.dtype() && m.shape() == shape) {
+            return Ok(m.clone());
+        }
+        let m = Tensor::from_f32(&self.rows, &shape)?.cast(d.dtype())?;
+        *cached = Some(m.clone());
+        Ok(m)
+    }
+}
+
+impl<B: Backend> Adapter<B> for RowMasked<'_, B> {
+    fn num_sites(&self) -> usize {
+        self.inner.num_sites()
+    }
+
+    fn delta(&self, site: usize, x: &Tensor<B>) -> Result<Option<Tensor<B>>> {
+        let Some(d) = self.inner.delta(site, x)? else { return Ok(None) };
+        d.mul(&self.mask_for(&d)?).map(Some)
+    }
+}
+
 /// Check that `adapter` was built for a model with `sites` sites.
 pub fn check_adapter<B: Backend>(adapter: Option<&dyn Adapter<B>>, sites: usize) -> Result<()> {
     match adapter {

@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use archon_engine::Weights;
 use archon_tokenizer::{RenderOptions, ToolCall};
 use axum::Json;
 use axum::body::Bytes;
@@ -20,11 +21,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::AppState;
 use crate::error::{ApiError, ApiResult, Dialect};
 use crate::generate::{Collector, Conversation, Finish, GenSpec, Piece, Prepared, StopReason};
 use crate::media::{MediaRef, Source};
 use crate::sse::{self, Formatter};
+use crate::{AppState, Tags};
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -275,6 +276,7 @@ fn plan(state: &AppState, req: MessagesRequest, count_only: bool) -> ApiResult<P
         skip_special_tokens: true,
         parse_tools: parse,
         cache_salt: None,
+        weights: Weights::Policy,
     };
     Ok(Plan {
         conversation: Conversation { messages, media, render },
@@ -294,9 +296,12 @@ pub async fn messages(State(state): State<Arc<AppState>>, headers: HeaderMap, bo
 
 async fn run(state: Arc<AppState>, headers: &HeaderMap, body: Bytes) -> ApiResult<Response> {
     let req: MessagesRequest = serde_json::from_slice(&body)?;
+    let mut tags = Tags::of(headers)?;
     let mut plan = plan(&state, req, false)?;
+    plan.spec.weights = tags.weights;
     let prepared = state.prepare(plan.conversation).await?;
     state.resolve_sampling(&mut plan.spec.sampling, plan.max_tokens, prepared.prompt.len())?;
+    tags.temperature = plan.spec.sampling.temperature;
     let rx = state.generate(&prepared, plan.spec);
     let out = Out {
         id: state.new_id("msg_"),
@@ -307,7 +312,7 @@ async fn run(state: Arc<AppState>, headers: &HeaderMap, body: Bytes) -> ApiResul
         blocks: 0,
         text_open: false,
         pending_ws: String::new(),
-        episode: crate::episode(headers),
+        tags,
     };
     if plan.stream {
         return Ok(sse::respond(rx, out));
@@ -347,7 +352,7 @@ struct Out {
     /// Leading whitespace not yet emitted: a text block is only opened for
     /// real text, so whitespace before a tool call does not create one.
     pending_ws: String,
-    episode: Option<String>,
+    tags: Tags,
 }
 
 impl Out {
@@ -376,7 +381,7 @@ impl Out {
         }
         let (stop_reason, stop_sequence) = stop_fields(end.finish, &end.stop_reason);
         let usage = self.collector.usage();
-        self.state.record(&self.id, Dialect::Anthropic, &self.prepared, &self.collector, self.episode.as_deref());
+        self.state.record(&self.id, Dialect::Anthropic, &self.prepared, &self.collector, &self.tags);
         Ok(Json(json!({
             "id": self.id,
             "type": "message",
@@ -488,7 +493,7 @@ impl Formatter for Out {
     }
 
     fn end(&mut self) -> Vec<Event> {
-        self.state.record(&self.id, Dialect::Anthropic, &self.prepared, &self.collector, self.episode.as_deref());
+        self.state.record(&self.id, Dialect::Anthropic, &self.prepared, &self.collector, &self.tags);
         vec![event("message_stop", json!({}))]
     }
 }

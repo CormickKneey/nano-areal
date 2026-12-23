@@ -31,7 +31,7 @@ pub mod shape;
 pub mod tensor;
 pub mod weights;
 
-pub use adapter::{Adapter, AdapterSite, Embedded, Layered, check_adapter};
+pub use adapter::{Adapter, AdapterSite, Embedded, Layered, RowMasked, check_adapter};
 pub use attention::{AttentionStore, KvStore, PagedMeta, PagedSeq, SeqId};
 pub use backend::{AttnMask, Backend, BinaryOp, ReduceOp, UnaryOp};
 pub use dtype::DType;

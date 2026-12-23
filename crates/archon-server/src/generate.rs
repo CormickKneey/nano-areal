@@ -23,7 +23,9 @@
 use std::sync::Arc;
 
 use archon_core::Media;
-use archon_engine::{Event, FinishReason, MediaItem, Request, RequestStream, SamplingParams, TokenOutput, Usage};
+use archon_engine::{
+    Event, FinishReason, MediaItem, Request, RequestStream, SamplingParams, TokenOutput, Usage, Weights,
+};
 use archon_models::Processor;
 use archon_tokenizer::{Detokenizer, RenderOptions, StopMatcher, ToolCall, ToolCallSplitter};
 use futures_util::future::join_all;
@@ -67,6 +69,7 @@ pub struct GenSpec {
     /// Split tool calls out of the text with the family's parser.
     pub parse_tools: bool,
     pub cache_salt: Option<String>,
+    pub weights: Weights,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -205,6 +208,7 @@ impl AppState {
                 sampling.seed = sampling.seed.map(|s| s.wrapping_add(i as u64));
                 let mut req = Request::new(prepared.prompt.clone(), prepared.media.clone(), sampling);
                 req.cache_salt = spec.cache_salt.clone();
+                req.weights = spec.weights;
                 self.engine.submit(req)
             })
             .collect();

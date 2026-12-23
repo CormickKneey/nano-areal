@@ -32,6 +32,19 @@ impl MediaItem {
     }
 }
 
+/// The weights a request runs on.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Weights {
+    /// The base weights plus the served adapter (the policy).
+    #[default]
+    Policy,
+    /// The base weights alone, even while an adapter is served (e.g. a
+    /// frozen grounding model next to the policy being trained). Batched
+    /// with policy requests in one forward; its tokens report policy
+    /// version 0.
+    Base,
+}
+
 /// One generation request: a rendered, tokenized prompt (placeholders
 /// expanded, see [`archon_core::Model::media_tokens`]) and its media in order
 /// of appearance.
@@ -42,11 +55,12 @@ pub struct Request {
     pub sampling: SamplingParams,
     /// Isolates prefix-cache sharing (e.g. per tenant or adapter version).
     pub cache_salt: Option<String>,
+    pub weights: Weights,
 }
 
 impl Request {
     pub fn new(prompt: Vec<u32>, media: Vec<MediaItem>, sampling: SamplingParams) -> Self {
-        Self { prompt, media, sampling, cache_salt: None }
+        Self { prompt, media, sampling, cache_salt: None, weights: Weights::Policy }
     }
 }
 
@@ -57,7 +71,8 @@ pub struct TokenOutput {
     /// Alternatives, most likely first (see [`SamplingParams::logprobs`]).
     pub top: Vec<(u32, f32)>,
     /// Version of the policy (adapter) that sampled the token
-    /// ([`Engine::set_adapter`](crate::Engine::set_adapter); 0 = base).
+    /// ([`Engine::set_adapter`](crate::Engine::set_adapter); 0 = base,
+    /// including every [`Weights::Base`] request).
     pub policy_version: u64,
 }
 

@@ -267,6 +267,7 @@ dependencies = [
  "archon-reference",
  "archon-server",
  "archon-train",
+ "axum",
  "futures-util",
  "reqwest",
  "safetensors",

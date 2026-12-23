@@ -8,11 +8,12 @@
 //! (history rewritten, re-tokenized differently, truncated) starts a new
 //! segment; every segment of an episode gets its reward.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
-use archon_engine::{MediaItem, TokenOutput};
+use archon_engine::{MediaItem, TokenOutput, Weights};
 use archon_server::{Finish as ServedFinish, Interaction, InteractionSink};
+use serde::{Deserialize, Serialize};
 
 use crate::trajectory::{Finish, Trajectory};
 
@@ -113,14 +114,54 @@ impl EpisodeBuilder {
     }
 }
 
+/// What an [`EpisodeRecorder`] records. Base-weight requests and requests
+/// sent with `x-archon-record: 0` are never recorded.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecorderConfig {
+    /// Also record requests without [`archon_server::EPISODE_HEADER`], each
+    /// as a one-turn episode named by its response id (`chatcmpl-…`,
+    /// `msg_…`), so an agent can reward the responses it got back.
+    pub untagged: bool,
+    /// Record only requests sampled at this temperature (the trainer's: the
+    /// behavior logprobs are `log_softmax(logits / temperature)`).
+    pub temperature: Option<f32>,
+    /// Open episodes kept at most (each holds its prompt's media); the
+    /// earliest started is dropped first.
+    pub capacity: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecorderStats {
+    /// Turns recorded.
+    pub recorded: u64,
+    /// Open episodes dropped to stay within the capacity.
+    pub evicted: u64,
+    pub skipped_base: u64,
+    pub skipped_opt_out: u64,
+    /// Sampled at another temperature than the trainer's.
+    pub skipped_temperature: u64,
+}
+
+#[derive(Default)]
+struct Open {
+    /// Episode -> (start number, turns).
+    episodes: HashMap<String, (u64, EpisodeBuilder)>,
+    /// Start order; entries of closed episodes are skipped (and compacted).
+    order: VecDeque<(u64, String)>,
+    started: u64,
+    stats: RecorderStats,
+}
+
 /// Records an HTTP agent's requests by episode ([`archon_server::EPISODE_HEADER`]),
 /// so agents that only speak OpenAI/Anthropic become trainable unchanged.
-/// The reward is computed in-process and given to [`finish`](Self::finish);
-/// only choice 0 of each request is recorded. Requests without the header
-/// are ignored.
+/// The reward is given to [`finish`](Self::finish) (in-process, or by the
+/// agent over HTTP: [`crate::agent`]); only choice 0 of each request is
+/// recorded. Untagged requests are ignored unless
+/// [`RecorderConfig::untagged`].
 #[derive(Default)]
 pub struct EpisodeRecorder {
-    open: Mutex<HashMap<String, EpisodeBuilder>>,
+    cfg: RecorderConfig,
+    open: Mutex<Open>,
 }
 
 impl EpisodeRecorder {
@@ -128,35 +169,80 @@ impl EpisodeRecorder {
         Self::default()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, EpisodeBuilder>> {
+    pub fn with_config(cfg: RecorderConfig) -> Self {
+        Self { cfg, open: Mutex::default() }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Open> {
         self.open.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Episodes with recorded turns.
     pub fn open(&self) -> usize {
-        self.lock().len()
+        self.lock().episodes.len()
+    }
+
+    pub fn stats(&self) -> RecorderStats {
+        self.lock().stats
     }
 
     /// Close `episode`: its trajectories (empty if nothing was recorded).
     pub fn finish(&self, episode: &str, task: &str, group: &str, reward: f64) -> Vec<Trajectory> {
-        self.lock().remove(episode).map(|b| b.finish(episode, task, group, reward)).unwrap_or_default()
+        self.lock().episodes.remove(episode).map(|(_, b)| b.finish(episode, task, group, reward)).unwrap_or_default()
     }
 
-    /// Drop `episode` without training on it.
-    pub fn discard(&self, episode: &str) {
-        self.lock().remove(episode);
+    /// Drop `episode` without training on it; whether it was open.
+    pub fn discard(&self, episode: &str) -> bool {
+        self.lock().episodes.remove(episode).is_some()
     }
 }
 
 impl InteractionSink for EpisodeRecorder {
     fn record(&self, i: Interaction) {
-        let (Some(episode), Some(choice)) = (i.episode, i.choices.first()) else { return };
+        let Some(choice) = i.choices.first() else { return };
         let Some(end) = &choice.end else { return };
+        let Some(episode) = i.episode.or_else(|| self.cfg.untagged.then_some(i.id)) else { return };
+        let mut open = self.lock();
+        let stats = &mut open.stats;
+        if i.weights == Weights::Base {
+            stats.skipped_base += 1;
+            return;
+        }
+        if !i.record {
+            stats.skipped_opt_out += 1;
+            return;
+        }
+        if self.cfg.temperature.is_some_and(|t| (t - i.temperature).abs() > 1e-6) {
+            stats.skipped_temperature += 1;
+            return;
+        }
+        stats.recorded += 1;
         let finish = match end.finish {
             ServedFinish::Length => Finish::Length,
             ServedFinish::Stop | ServedFinish::ToolCalls => Finish::Stop,
         };
-        self.lock().entry(episode).or_default().push(&i.prompt, &i.media, &choice.tokens, finish);
+        let Open { episodes, order, started, stats } = &mut *open;
+        let (_, builder) = episodes.entry(episode.clone()).or_insert_with(|| {
+            *started += 1;
+            order.push_back((*started, episode));
+            (*started, EpisodeBuilder::new())
+        });
+        builder.push(&i.prompt, &i.media, &choice.tokens, finish);
+        let live = |episodes: &HashMap<String, (u64, EpisodeBuilder)>, (n, e): &(u64, String)| {
+            episodes.get(e).is_some_and(|(m, _)| m == n)
+        };
+        if let Some(cap) = self.cfg.capacity {
+            while episodes.len() > cap {
+                let Some(first) = order.pop_front() else { break };
+                if live(episodes, &first) {
+                    episodes.remove(&first.1);
+                    stats.evicted += 1;
+                }
+            }
+        }
+        if order.len() > 2 * episodes.len() + 64 {
+            order.retain(|x| live(episodes, x));
+        }
     }
 }
 

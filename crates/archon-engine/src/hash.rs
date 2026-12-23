@@ -4,6 +4,8 @@ use archon_core::{MediaInput, MediaSpan, Modality};
 use archon_nn::BlockHash;
 use sha2::{Digest, Sha256};
 
+use crate::request::Weights;
+
 /// Content hash of a pre-processed media item.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MediaHash(pub [u8; 32]);
@@ -32,10 +34,13 @@ pub fn media_hash(input: &MediaInput) -> MediaHash {
 }
 
 /// Root of a request's block chain: requests share KV only under equal
-/// salts.
-pub fn chain_root(salt: Option<&str>) -> BlockHash {
+/// salts and weights.
+pub fn chain_root(salt: Option<&str>, weights: Weights) -> BlockHash {
     let mut h = Sha256::new();
     h.update(b"archon-kv-v1");
+    if weights == Weights::Base {
+        h.update(b"base");
+    }
     if let Some(s) = salt {
         h.update([1]);
         h.update(s.as_bytes());
@@ -88,7 +93,7 @@ mod tests {
     }
 
     #[test]
-    fn chains_separate_media_content_salt_and_tokens() {
+    fn chains_separate_media_content_salt_weights_and_tokens() {
         let (img, other) = (media_hash(&image(0.5)), media_hash(&image(0.25)));
         assert_ne!(img, other);
         // 2 text, 4 placeholders, 2 text; blocks of 4.
@@ -96,7 +101,7 @@ mod tests {
         let spans = [MediaSpan { start: 2, len: 4, media: 0, offset: 0 }];
         let chain = |media: MediaHash, salt: Option<&str>, tokens: &[u32]| {
             let mut c = Vec::new();
-            extend_chain(&mut c, &chain_root(salt), tokens, &spans, &[media], 4, true);
+            extend_chain(&mut c, &chain_root(salt, Weights::Policy), tokens, &spans, &[media], 4, true);
             c
         };
         let base = chain(img, None, &tokens);
@@ -105,14 +110,18 @@ mod tests {
         let swapped = chain(other, None, &tokens);
         assert!(swapped[0] != base[0] && swapped[1] != base[1]);
         assert!(chain(img, Some("a"), &tokens)[0] != base[0]);
+        let mut on_base = Vec::new();
+        extend_chain(&mut on_base, &chain_root(None, Weights::Base), &tokens, &spans, &[img], 4, true);
+        assert!(on_base[0] != base[0]);
         let mut t2 = tokens;
         t2[7] = 5;
         let edited = chain(img, None, &t2);
         assert!(edited[0] == base[0] && edited[1] != base[1]);
         // Incremental extension equals the one-shot chain.
         let mut c = Vec::new();
-        extend_chain(&mut c, &chain_root(None), &tokens[..5], &spans, &[img], 4, true);
-        extend_chain(&mut c, &chain_root(None), &tokens, &spans, &[img], 4, true);
+        let root = chain_root(None, Weights::Policy);
+        extend_chain(&mut c, &root, &tokens[..5], &spans, &[img], 4, true);
+        extend_chain(&mut c, &root, &tokens, &spans, &[img], 4, true);
         assert_eq!(c, base);
     }
 }

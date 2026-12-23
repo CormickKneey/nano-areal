@@ -16,7 +16,9 @@
 //! * Evaluation runs between steps, so the policy is pinned meanwhile.
 //!
 //! With η = 0 the loop is synchronous and on-policy: every trained token
-//! was sampled by the version being trained.
+//! was sampled by the version being trained. [`run_with`] adds [`Hooks`]: a
+//! stop signal (ends the run after the current step, adapter saved) and a
+//! per-step callback, for open-ended runs fed by an external agent.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -31,13 +33,13 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 use crate::buffer::{Buffer, BufferStats, Group};
-use crate::env::{Environment, Eval, Evaluator, RolloutCtx};
+use crate::env::{BoxFuture, Environment, Eval, Evaluator, RolloutCtx};
 use crate::store::TrajectoryLog;
 use crate::trajectory::{Trajectory, Truncation};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunConfig {
-    /// Policy updates to run.
+    /// Policy updates to run (`u64::MAX`: until stopped, see [`Hooks`]).
     pub steps: u64,
     /// Advantage groups per update.
     pub groups_per_step: usize,
@@ -125,6 +127,19 @@ pub struct RunSummary {
     pub seconds: f64,
 }
 
+/// A per-step callback ([`Hooks::on_step`]).
+pub type OnStep = Box<dyn Fn(&StepMetrics) + Send + Sync>;
+
+/// Optional runner callbacks ([`run_with`]).
+#[derive(Default)]
+pub struct Hooks {
+    /// Resolving ends the run after the current step; the run still
+    /// evaluates (if configured), saves the adapter and returns its summary.
+    pub stop: Option<BoxFuture<'static, ()>>,
+    /// Called after every step with its metrics.
+    pub on_step: Option<OnStep>,
+}
+
 /// Producer state (see the module docs).
 #[derive(Default)]
 struct Prod {
@@ -189,9 +204,9 @@ async fn produce(shared: Arc<Shared>, env: Arc<dyn Environment>, engine: EngineH
             }
             // Never start a group no step will consume.
             while p.error.is_none()
-                && p.next < cfg.steps * per_step
+                && p.next < cfg.steps.saturating_mul(per_step)
                 && p.inflight < cfg.max_inflight
-                && p.consumed + p.pending < (p.steps + cfg.max_offpolicyness + 1) * per_step
+                && p.consumed + p.pending < (p.steps + cfg.max_offpolicyness + 1).saturating_mul(per_step)
             {
                 let ctx = RolloutCtx { engine: engine.clone(), index: p.next, seed: cfg.seed, version: p.version };
                 p.next += 1;
@@ -310,6 +325,22 @@ where
     B: Backend,
     I: FnOnce(&Arc<dyn Model<G<B>>>) -> Result<Trainer<B>> + Send + 'static,
 {
+    run_with(engine, init, env, evaluator, cfg, Hooks::default()).await
+}
+
+/// [`run`] with [`Hooks`].
+pub async fn run_with<B, I>(
+    engine: EngineHandle,
+    init: I,
+    env: Arc<dyn Environment>,
+    evaluator: Option<Arc<dyn Evaluator>>,
+    cfg: RunConfig,
+    hooks: Hooks,
+) -> Result<RunSummary>
+where
+    B: Backend,
+    I: FnOnce(&Arc<dyn Model<G<B>>>) -> Result<Trainer<B>> + Send + 'static,
+{
     if cfg.groups_per_step == 0 || cfg.max_inflight == 0 {
         return Err(Error::invalid("groups_per_step and max_inflight must be positive"));
     }
@@ -331,7 +362,7 @@ where
         buffer: Buffer::new(),
     });
     let producer = tokio::spawn(produce(shared.clone(), env, engine.clone(), cfg.clone()));
-    let out = Loop { engine: &engine, shared: &shared, evaluator, cfg: &cfg }.run(trainer).await;
+    let out = Loop { engine: &engine, shared: &shared, evaluator, cfg: &cfg }.run(trainer, hooks).await;
     shared.lock().stop = true;
     shared.wake.notify_one();
     let _ = producer.await;
@@ -372,8 +403,10 @@ impl Loop<'_> {
         Ok(())
     }
 
-    async fn run<B: Backend>(&self, mut trainer: Trainer<B>) -> Result<(RunSummary, Trainer<B>)> {
+    async fn run<B: Backend>(&self, mut trainer: Trainer<B>, hooks: Hooks) -> Result<(RunSummary, Trainer<B>)> {
         let cfg = self.cfg;
+        let mut stop = hooks.stop.unwrap_or_else(|| Box::pin(std::future::pending()));
+        let total = if cfg.steps == u64::MAX { String::new() } else { format!("/{}", cfg.steps) };
         let t_start = Instant::now();
         let mut summary = RunSummary {
             steps: vec![],
@@ -394,7 +427,11 @@ impl Loop<'_> {
             }
             let t0 = Instant::now();
             let generated0 = self.engine.stats().generated_tokens;
-            let taken = self.shared.buffer.take(cfg.groups_per_step, version, cfg.max_offpolicyness).await;
+            let taken = tokio::select! {
+                biased;
+                () = &mut stop => break,
+                t = self.shared.buffer.take(cfg.groups_per_step, version, cfg.max_offpolicyness) => t,
+            };
             {
                 let mut p = self.shared.lock();
                 p.pending -= (taken.groups.len() + taken.discarded.len()) as u64;
@@ -467,9 +504,8 @@ impl Loop<'_> {
             if cfg.log {
                 let info: Vec<String> = m.info.iter().map(|(k, v)| format!("{k} {v:.2}")).collect();
                 eprintln!(
-                    "step {}/{} v{}: reward {:.3}±{:.3} [{}] len {:.0} trunc {} gap≤{} disc {} | wait {:.1}s train {:.1}s | loss {:+.4} |g| {:.3} drift {:.1e}",
+                    "step {}{total} v{}: reward {:.3}±{:.3} [{}] len {:.0} trunc {} gap≤{} disc {} | wait {:.1}s train {:.1}s | loss {:+.4} |g| {:.3} drift {:.1e}",
                     step + 1,
-                    cfg.steps,
                     m.version,
                     m.reward_mean,
                     m.reward_std,
@@ -490,6 +526,9 @@ impl Loop<'_> {
                 if cfg.save_every > 0 && (step + 1) % cfg.save_every == 0 && step + 1 < cfg.steps {
                     trainer = save(self.engine, trainer, dir.join("adapter")).await?;
                 }
+            }
+            if let Some(f) = &hooks.on_step {
+                f(&m);
             }
             summary.steps.push(m);
         }

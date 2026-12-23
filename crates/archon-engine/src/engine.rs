@@ -5,15 +5,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use archon_core::{
-    Adapter, Backend, DType, Error, KvStore, LogitsRows, MediaEmbedding, MediaInput, Modality, Model, Result, SeqChunk,
-    SeqId, SequenceLayout, Tensor, forward_step,
+    Adapter, Backend, DType, Error, KvStore, LogitsRows, MediaEmbedding, MediaInput, Modality, Model, Result,
+    RowMasked, SeqChunk, SeqId, SequenceLayout, Tensor, forward_step,
 };
 use archon_nn::{BlockHash, PagedConfig, PagedStore, PrefixHit};
 
 use crate::config::{EngineConfig, Flaw};
 use crate::encode_cache::EncodeCache;
 use crate::hash::{MediaHash, chain_root, extend_chain};
-use crate::request::{Event, FinishReason, MediaItem, Output, Request, RequestId, TokenOutput, Usage};
+use crate::request::{Event, FinishReason, MediaItem, Output, Request, RequestId, TokenOutput, Usage, Weights};
 use rayon::prelude::*;
 
 use crate::sampling::{SamplingParams, sample};
@@ -135,6 +135,7 @@ struct Seq<B: Backend> {
     cached: Option<usize>,
     sampling: SamplingParams,
     seed: u64,
+    weights: Weights,
 }
 
 impl<B: Backend> Seq<B> {
@@ -358,7 +359,7 @@ impl<B: Backend> Engine<B> {
         if self.waiting.iter().chain(&self.running).any(|s| s.id == id) {
             return Err(Error::invalid(format!("request {id:?} is already live")));
         }
-        let Request { prompt, media, sampling, cache_salt } = req;
+        let Request { prompt, media, sampling, cache_salt, weights } = req;
         if prompt.is_empty() {
             return Err(Error::invalid("empty prompt"));
         }
@@ -401,13 +402,14 @@ impl<B: Backend> Engine<B> {
             media,
             media_rows,
             media_end,
-            root: chain_root(cache_salt.as_deref()),
+            root: chain_root(cache_salt.as_deref(), weights),
             hashes: Vec::new(),
             kv: None,
             computed: 0,
             cached: None,
             sampling,
             seed,
+            weights,
         };
         if self.cfg.prefix_caching {
             seq.extend_hashes(self.store.block_size(), !self.cfg.has(Flaw::PrefixIgnoresMedia));
@@ -729,7 +731,20 @@ impl<B: Backend> Engine<B> {
             .collect();
         let seqs: Vec<SeqId> =
             sched.plan.iter().map(|&(i, _)| running[i].kv.expect("planned requests hold kv")).collect();
-        let logits = forward_step(&*self.model, &mut self.store, &seqs, &chunks, self.adapter.as_deref())?;
+        // Base-weight requests ride in the same forward with the adapter
+        // masked off on their rows.
+        let base = |&(i, _): &(usize, usize)| running[i].weights == Weights::Base;
+        let masked;
+        let adapter: Option<&dyn Adapter<B>> = match self.adapter.as_deref() {
+            Some(_) if sched.plan.iter().all(base) => None,
+            Some(a) if sched.plan.iter().any(base) => {
+                let rows: Vec<bool> = sched.plan.iter().flat_map(|p| std::iter::repeat_n(!base(p), p.1)).collect();
+                masked = RowMasked::new(a, &rows);
+                Some(&masked)
+            }
+            a => a,
+        };
+        let logits = forward_step(&*self.model, &mut self.store, &seqs, &chunks, adapter)?;
         let t_eval = Instant::now();
         self.stats.time.build_us += (t_eval - t_build).as_micros() as u64;
 
@@ -819,7 +834,7 @@ impl<B: Backend> Engine<B> {
                             id: x.token,
                             logprob: x.logprob,
                             top: x.top,
-                            policy_version: version,
+                            policy_version: if s.weights == Weights::Base { 0 } else { version },
                         }),
                     });
                     match finish_reason(s, &self.eos, self.max_model_len) {

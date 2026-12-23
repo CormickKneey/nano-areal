@@ -16,7 +16,10 @@
 //!   trajectories.
 //! * [`runner`] — [`run`]: producers gated by staleness, the trainer
 //!   stepping in inference-first idle jobs, hot adapter swaps, metrics.
+//! * [`agent`] — [`AgentApi`]: online RL for an external agent over HTTP
+//!   (reward submission, status), as the runner's environment.
 
+pub mod agent;
 pub mod buffer;
 pub mod env;
 pub mod episode;
@@ -26,13 +29,14 @@ pub mod runner;
 pub mod store;
 pub mod trajectory;
 
+pub use agent::{AgentApi, AgentStatus, EpisodeReward, SubmitGroup, SubmitStats, Submitted};
 pub use buffer::{Buffer, BufferStats, Group, Taken};
 pub use env::{
     BoxFuture, Detokenize, Environment, Eval, Evaluator, RolloutCtx, SingleTurn, SingleTurnEval, Task, Tasks,
 };
-pub use episode::{EpisodeBuilder, EpisodeRecorder};
+pub use episode::{EpisodeBuilder, EpisodeRecorder, RecorderConfig, RecorderStats};
 pub use reward::{ChoiceMatch, NumberMatch, Reward, Scored, answer_tag, choice_letter};
-pub use runner::{RunConfig, RunSummary, StepMetrics, run};
+pub use runner::{Hooks, OnStep, RunConfig, RunSummary, StepMetrics, run, run_with};
 pub use store::{MediaDir, TrajectoryLog, load_trajectories};
 pub use trajectory::{Finish, Record, Trajectory, Truncation};
 
