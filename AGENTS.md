@@ -21,15 +21,19 @@ crates/archon-engine       continuous-batching engine: scheduler (chunked prefil
                            (media-aware block hashes), encoder cache, Philox sampler; EngineHandle (engine thread + streams)
 crates/archon-conformance  backend op suite, kv store suite, HF-fixture model suite, engine suite, HF processor suite, tests/flaws
 crates/archon-server       axum OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) serving over EngineHandle:
-                           media policy, text pipeline (detok -> stop -> tool calls), fail-closed accounting, InteractionSink
+                           media policy, text pipeline (detok -> stop -> tool calls), fail-closed accounting, InteractionSink,
+                           x-archon-episode / -adapter / -record headers, router_with (extra routes behind auth)
+crates/archon-rl           RL runtime: trajectories, buffer, runner, EpisodeRecorder, AgentApi (/v1/rl/* for external agents)
 crates/archon-bench        serving load generator, image corpus, memory sampler
-crates/archon-cli          `archon` binary: probe | parity | bench | serve
+crates/archon-cli          `archon` binary: probe | parity | bench | serve [--train] | rl
+agent/                     agents, any language, using archon only through HTTP or its public in-process API:
+                           battlegrounds/mini-skydive (Rust), battlegrounds/python (Python, uv/pytest/ruff), omni (Rust)
 fixtures/                  HF golden fixtures (tiny random configs) + MANIFEST.json sha256
 fixtures/hf/               real-checkpoint fixtures (gitignored; reference a local HF snapshot)
 fixtures/processor/        HF processor fixtures (media PNGs, cases.json; tokenizer from the local HF snapshot)
 tools/fixtures/            gen_fixtures.py (uv script, transformers/torch; tiny or --checkpoint),
                            gen_mlx_fixtures.py (mlx-vlm oracle, quantized checkpoints),
-                           gen_processor_fixtures.py (HF processor oracle) — only Python in the repo
+                           gen_processor_fixtures.py (HF processor oracle) — the only Python under crates/ tooling
 third_party/{mlx,mlx-c}    git submodules (pinned)
 ```
 
@@ -47,6 +51,9 @@ cargo run --release -p archon-cli -- parity --backend reference --suite engine  
 cargo run --release -p archon-cli -- parity --suite processor -v   # processor checks only, per check
 cargo run --release -p archon-cli -- bench table bench/results/m0/*.json   # baseline report
 cargo run --release -p archon-cli -- serve --model mlx-community/Qwen3-VL-4B-Instruct-4bit --port 8000
+cargo run --release -p archon-cli -- serve --model <model> --train --out runs/agent --train-temperature 0.7  # agent RL API
+(cd agent/battlegrounds/python && uv venv -p 3.13 .venv && uv pip install --python .venv/bin/python -e '.[dev]' \
+    && .venv/bin/python -m pytest -q && .venv/bin/ruff check .)   # Python agent
 cargo run --release -p archon-cli -- bench serve --url http://127.0.0.1:8000 --model <id> --pid <server pid> \
     --extra '{"ignore_eos":true,"logit_bias":{"151645":-100,"151643":-100},"top_p":1.0,"top_k":0}'
 uv run tools/fixtures/gen_fixtures.py --out fixtures            # regenerate fixtures
@@ -125,6 +132,7 @@ cargo run --release -p archon-cli -- parity --suite model --fixture fixtures/hf/
   non-zero on error.
 - **Patching MLX/mlx-c**: never edit `third_party/`; add a patch to
   `MLX_C_PATCHES` or a file under `crates/archon-mlx-sys/ext/`.
-- No Python outside `tools/`. Commits carry
+- Infra (`crates/`) is Rust; Python only in `tools/` and agents under
+  `agent/` (which never import infra internals). Commits carry
   `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`
   when written with Copilot.
