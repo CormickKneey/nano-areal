@@ -10586,3 +10586,202 @@ def test_agent_cross_match_mmr_stamping_and_bg_lobby_backfill(tmp_path: Path):
     asyncio.run(_run())
 
 
+def test_finalize_match_not_clobbered_by_stale_game_over_upsert_and_mmr_backfill(
+    tmp_path: Path,
+):
+    """Regression test for finalized bg_matches clobber on stale game_over start.
+
+    Replays the exact live sequence:
+    1. finalize_match(placement=2, turns=41) writes finalized match row.
+    2. Spurious _upsert_match_start(phase="game_over") and direct start-only
+       upsert_match() (both warm SQLite and cold restarted SQLite) run.
+    3. BG_LOBBY Vision OCR observes 987 -> update_match_mmr(mmr_after=987).
+    Asserts placement==2, turns_played==41, ended_at is not None, and
+    mmr_after==987 in both SQLite and mocked PostgREST Supabase.
+    """
+    from urllib.parse import parse_qs
+
+    from skydive.agent import _is_match_ready_to_register
+    from skydive.power_log import BattlegroundsState, HeroState
+
+    remote_matches: dict[str, dict[str, Any]] = {}
+    remote_requests: list[tuple[str, str, str, dict[str, Any]]] = []
+
+    def _mock_transport(request: httpx.Request) -> httpx.Response:
+        body = (
+            json.loads(request.content.decode("utf-8")) if request.content else {}
+        )
+        prefer = request.headers.get("prefer", "")
+        query = request.url.query.decode("utf-8") if request.url.query else ""
+        if request.url.path.endswith("/bg_matches"):
+            remote_requests.append((request.method, query, prefer, dict(body)))
+            if request.method == "POST":
+                mid = str(body["id"])
+                if "resolution=ignore-duplicates" in prefer:
+                    if mid not in remote_matches:
+                        remote_matches[mid] = dict(body)
+                elif "resolution=merge-duplicates" in prefer:
+                    merged = dict(remote_matches.get(mid, {}))
+                    merged.update(body)
+                    remote_matches[mid] = merged
+                else:
+                    remote_matches[mid] = dict(body)
+            elif request.method == "PATCH":
+                qs = parse_qs(query)
+                id_filter = qs.get("id", [""])[0]
+                mid = id_filter[3:] if id_filter.startswith("eq.") else ""
+                row = remote_matches.get(mid)
+                if row is not None:
+                    matches_filter = True
+                    if (
+                        qs.get("placement") == ["is.null"]
+                        and row.get("placement") is not None
+                    ):
+                        matches_filter = False
+                    if (
+                        qs.get("ended_at") == ["is.null"]
+                        and row.get("ended_at") is not None
+                    ):
+                        matches_filter = False
+                    if matches_filter:
+                        row.update(body)
+        return httpx.Response(200)
+
+    async def _run() -> None:
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(_mock_transport))
+        telemetry = SupabaseTelemetryClient(
+            tmp_path / "clobber_guard.sqlite3",
+            supabase_url="https://example.supabase.co",
+            service_role_key="test-key",
+            http_client=mock_http,
+        )
+        agent = BattlegroundsAgent(
+            executor=DryRunExecutor(),
+            telemetry=telemetry,
+            model_name="test-model",
+            policy_version="v0",
+            duplex_enabled=False,
+        )
+        cold_telemetry = SupabaseTelemetryClient(
+            tmp_path / "cold_restarted.sqlite3",
+            supabase_url="https://example.supabase.co",
+            service_role_key="test-key",
+            http_client=mock_http,
+        )
+        try:
+            match_id = "bg-27509e17939d"
+            hero = HeroState(
+                entity_id=1,
+                card_id="BG20_HERO_280",
+                name="库尔特鲁斯·陨烬",
+                health=12,
+                max_health=30,
+            )
+            active_state = BattlegroundsState(
+                game_id=match_id,
+                turn=20,
+                phase="recruiting",
+                hero=hero,
+            )
+            game_over_state = BattlegroundsState(
+                game_id=match_id,
+                turn=41,
+                phase="game_over",
+                hero=hero,
+                placement=2,
+            )
+            assert _is_match_ready_to_register(active_state) is True
+            assert _is_match_ready_to_register(game_over_state) is False
+
+            # 1. Start match & finalize (placement=2, turns=41)
+            await agent._upsert_match_start(
+                match_id=match_id,
+                started_at="2026-12-23T13:48:15+00:00",
+                state=active_state,
+            )
+            assert "resolution=ignore-duplicates" in remote_requests[-1][2]
+
+            await agent._finalize_match(
+                match_id=match_id,
+                started_at="2026-12-23T13:48:15+00:00",
+                final_state=game_over_state,
+                steps=[],
+                turn_records=[],
+                turn_combat_deltas={},
+                active_rule_ids=[],
+            )
+            assert match_id in agent._finalized_match_ids
+
+            # 2a. Spurious _upsert_match_start on stale game_over (must be no-op)
+            req_count_before = len(remote_requests)
+            await agent._upsert_match_start(
+                match_id=match_id,
+                started_at="2026-12-23T14:02:58+00:00",
+                state=game_over_state,
+            )
+            # Also guarded even if phase were recruiting for an already-finalized id
+            await agent._upsert_match_start(
+                match_id=match_id,
+                started_at="2026-12-23T14:02:58+00:00",
+                state=active_state,
+            )
+            assert len(remote_requests) == req_count_before
+
+            # 2b. Direct start-only upsert_match on warm SQLite (must not clobber)
+            await telemetry.upsert_match(
+                match_id=match_id,
+                started_at="2026-12-23T14:02:58+00:00",
+                hero_name=hero.name,
+                hero_card_id=hero.card_id,
+                policy_version="v0",
+            )
+            assert len(remote_requests) == req_count_before
+
+            # 2c. Direct start-only upsert_match from a cold restarted SQLite DB
+            # must use resolution=ignore-duplicates so Supabase stays intact!
+            await cold_telemetry.upsert_match(
+                match_id=match_id,
+                started_at="2026-12-23T14:02:58+00:00",
+                hero_name=hero.name,
+                hero_card_id=hero.card_id,
+                policy_version="v0",
+            )
+            assert "resolution=ignore-duplicates" in remote_requests[-1][2]
+
+            # 3. BG_LOBBY OCR observes 987 -> backfills mmr_after without clobbering
+            await agent._record_observed_mmr(987)
+
+            mmr_patches = [
+                r
+                for r in remote_requests
+                if r[0] == "PATCH" and r[1] == f"id=eq.{match_id}"
+            ]
+            assert len(mmr_patches) == 1
+            assert set(mmr_patches[0][3].keys()).issubset(
+                {"mmr_before", "mmr_after", "mmr_delta"}
+            )
+            assert mmr_patches[0][3]["mmr_after"] == 987
+
+            # Verify SQLite row
+            sqlite_rows = {r["id"]: r for r in telemetry.read_table("bg_matches")}
+            sq = sqlite_rows[match_id]
+            assert sq["placement"] == 2
+            assert sq["turns_played"] == 41
+            assert sq["ended_at"] is not None
+            assert sq["mmr_after"] == 987
+
+            # Verify mocked Supabase row
+            rm = remote_matches[match_id]
+            assert rm["placement"] == 2
+            assert rm["turns_played"] == 41
+            assert rm["ended_at"] is not None
+            assert rm["mmr_after"] == 987
+        finally:
+            await cold_telemetry.aclose()
+            await telemetry.aclose()
+            await mock_http.aclose()
+
+    asyncio.run(_run())
+
+
+

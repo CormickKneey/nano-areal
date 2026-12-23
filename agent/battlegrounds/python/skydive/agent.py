@@ -138,6 +138,8 @@ def _action_signature(action: LegalAction) -> tuple[Any, ...]:
 
 def _is_match_ready_to_register(state: BattlegroundsState) -> bool:
     """Return True only once a match has actually started (turn>=1 or real hero)."""
+    if state.phase == "game_over":
+        return False
     if state.turn >= 1:
         return True
     if state.phase == "hero_select" and bool(state.discover_options):
@@ -567,6 +569,7 @@ class BattlegroundsAgent(AgentBase):
         )
         self._pending_mmr_match_id: str | None = None
         self._pending_mmr_before: int | None = None
+        self._finalized_match_ids: set[str] = set()
         self.last_match_summary: MatchSummary | None = None
         # Recorded policy requests of the current run(); ids missing from
         # `last_match_summary.response_ids` (failed steps) are never rewarded.
@@ -963,6 +966,15 @@ class BattlegroundsAgent(AgentBase):
     ) -> None:
         if self.telemetry is None:
             return
+        if state.phase == "game_over" or match_id in self._finalized_match_ids:
+            logger.debug(
+                "Skipping _upsert_match_start for finished match: match_id=%s "
+                "phase=%s already_finalized=%s",
+                match_id,
+                state.phase,
+                match_id in self._finalized_match_ids,
+            )
+            return
         hero_name = (state.hero.name if state.hero else None) or "Unknown Hero"
         hero_card_id = state.hero.card_id if state.hero else None
         resolved_before = (
@@ -1192,6 +1204,8 @@ class BattlegroundsAgent(AgentBase):
             mid: str, st: BattlegroundsState, *, force: bool = False
         ) -> None:
             nonlocal match_mmr_before
+            if st.phase == "game_over" or mid in self._finalized_match_ids:
+                return
             if match_mmr_before is None and self.current_mmr is not None:
                 match_mmr_before = self.current_mmr
             hero = st.hero
@@ -2221,6 +2235,8 @@ class BattlegroundsAgent(AgentBase):
                         "1st place victory" if final_state.placement == 1 else None
                     ),
                 )
+        if match_persisted:
+            self._finalized_match_ids.add(match_id)
         if match_persisted and resolved_mmr_after is None:
             self._pending_mmr_match_id = match_id
             self._pending_mmr_before = resolved_mmr_before

@@ -409,16 +409,23 @@ class SupabaseTelemetryClient:
             )
             conn.commit()
 
-    def _remote_headers(self, *, upsert: bool = False) -> dict[str, str]:
+    def _remote_headers(
+        self,
+        *,
+        upsert: bool = False,
+        conflict_resolution: str | None = None,
+    ) -> dict[str, str]:
+        if conflict_resolution is not None:
+            prefer = f"resolution={conflict_resolution},return=minimal"
+        elif upsert:
+            prefer = "resolution=merge-duplicates,return=minimal"
+        else:
+            prefer = "return=minimal"
         headers = {
             "apikey": self.service_role_key,
             "Authorization": f"Bearer {self.service_role_key}",
             "Content-Type": "application/json",
-            "Prefer": (
-                "resolution=merge-duplicates,return=minimal"
-                if upsert
-                else "return=minimal"
-            ),
+            "Prefer": prefer,
         }
         return headers
 
@@ -429,6 +436,7 @@ class SupabaseTelemetryClient:
         *,
         method: str = "POST",
         upsert: bool = False,
+        conflict_resolution: str | None = None,
         query: str = "",
     ) -> bool:
         if not self.remote_enabled:
@@ -438,7 +446,10 @@ class SupabaseTelemetryClient:
             resp = await self._http.request(
                 method,
                 url,
-                headers=self._remote_headers(upsert=upsert),
+                headers=self._remote_headers(
+                    upsert=upsert,
+                    conflict_resolution=conflict_resolution,
+                ),
                 json=payload,
             )
             if resp.status_code >= 400:
@@ -689,6 +700,7 @@ class SupabaseTelemetryClient:
         is_milestone: bool = False,
         milestone_note: str | None = None,
     ) -> dict[str, Any]:
+        is_start_only = placement is None and ended_at is None
         if mmr_delta is None and mmr_before is not None and mmr_after is not None:
             mmr_delta = mmr_after - mmr_before
         normalized_hero_name = (
@@ -711,35 +723,191 @@ class SupabaseTelemetryClient:
             "is_milestone": bool(is_milestone),
             "milestone_note": milestone_note,
         }
+        existed_before = False
         with self._connect() as conn:
-            conn.execute(
+            existing = conn.execute(
                 """
-                INSERT OR REPLACE INTO bg_matches (
-                    id, started_at, ended_at, hero_name, hero_card_id, placement,
-                    mmr_before, mmr_after, mmr_delta, turns_played, total_reward,
-                    policy_version, archetype_tag, is_milestone, milestone_note
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                SELECT id, started_at, ended_at, hero_name, hero_card_id,
+                       placement, mmr_before, mmr_after, mmr_delta,
+                       turns_played, total_reward, policy_version,
+                       archetype_tag, is_milestone, milestone_note
+                FROM bg_matches
+                WHERE id = ?
                 """,
-                (
-                    payload["id"],
-                    payload["started_at"],
-                    payload["ended_at"],
-                    payload["hero_name"],
-                    payload["hero_card_id"],
-                    payload["placement"],
-                    payload["mmr_before"],
-                    payload["mmr_after"],
-                    payload["mmr_delta"],
-                    payload["turns_played"],
-                    payload["total_reward"],
-                    payload["policy_version"],
-                    payload["archetype_tag"],
-                    int(payload["is_milestone"]),
-                    payload["milestone_note"],
-                ),
-            )
+                (match_id,),
+            ).fetchone()
+            if existing is not None:
+                existed_before = True
+                already_finalized = (
+                    existing["placement"] is not None
+                    or existing["ended_at"] is not None
+                )
+                if is_start_only and already_finalized:
+                    return {
+                        "id": existing["id"],
+                        "started_at": existing["started_at"],
+                        "ended_at": existing["ended_at"],
+                        "hero_name": existing["hero_name"],
+                        "hero_card_id": existing["hero_card_id"],
+                        "placement": existing["placement"],
+                        "mmr_before": existing["mmr_before"],
+                        "mmr_after": existing["mmr_after"],
+                        "mmr_delta": existing["mmr_delta"],
+                        "turns_played": existing["turns_played"],
+                        "total_reward": existing["total_reward"],
+                        "policy_version": existing["policy_version"],
+                        "archetype_tag": existing["archetype_tag"],
+                        "is_milestone": bool(existing["is_milestone"]),
+                        "milestone_note": existing["milestone_note"],
+                    }
+
+            if is_start_only:
+                conn.execute(
+                    """
+                    INSERT INTO bg_matches (
+                        id, started_at, ended_at, hero_name, hero_card_id, placement,
+                        mmr_before, mmr_after, mmr_delta, turns_played, total_reward,
+                        policy_version, archetype_tag, is_milestone, milestone_note
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        hero_name = CASE
+                            WHEN excluded.hero_name != 'Unknown Hero'
+                                THEN excluded.hero_name
+                            ELSE bg_matches.hero_name
+                        END,
+                        hero_card_id = COALESCE(
+                            excluded.hero_card_id, bg_matches.hero_card_id
+                        ),
+                        mmr_before = COALESCE(
+                            excluded.mmr_before, bg_matches.mmr_before
+                        ),
+                        policy_version = excluded.policy_version
+                    WHERE bg_matches.placement IS NULL
+                      AND bg_matches.ended_at IS NULL
+                    """,
+                    (
+                        payload["id"],
+                        payload["started_at"],
+                        payload["ended_at"],
+                        payload["hero_name"],
+                        payload["hero_card_id"],
+                        payload["placement"],
+                        payload["mmr_before"],
+                        payload["mmr_after"],
+                        payload["mmr_delta"],
+                        payload["turns_played"],
+                        payload["total_reward"],
+                        payload["policy_version"],
+                        payload["archetype_tag"],
+                        int(payload["is_milestone"]),
+                        payload["milestone_note"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO bg_matches (
+                        id, started_at, ended_at, hero_name, hero_card_id, placement,
+                        mmr_before, mmr_after, mmr_delta, turns_played, total_reward,
+                        policy_version, archetype_tag, is_milestone, milestone_note
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        started_at = COALESCE(
+                            bg_matches.started_at, excluded.started_at
+                        ),
+                        ended_at = COALESCE(
+                            excluded.ended_at, bg_matches.ended_at
+                        ),
+                        hero_name = CASE
+                            WHEN excluded.hero_name != 'Unknown Hero'
+                                THEN excluded.hero_name
+                            ELSE bg_matches.hero_name
+                        END,
+                        hero_card_id = COALESCE(
+                            excluded.hero_card_id, bg_matches.hero_card_id
+                        ),
+                        placement = COALESCE(
+                            excluded.placement, bg_matches.placement
+                        ),
+                        mmr_before = COALESCE(
+                            excluded.mmr_before, bg_matches.mmr_before
+                        ),
+                        mmr_after = COALESCE(
+                            excluded.mmr_after, bg_matches.mmr_after
+                        ),
+                        mmr_delta = COALESCE(
+                            excluded.mmr_delta, bg_matches.mmr_delta
+                        ),
+                        turns_played = CASE
+                            WHEN excluded.turns_played > 0
+                                THEN excluded.turns_played
+                            ELSE COALESCE(
+                                bg_matches.turns_played, excluded.turns_played
+                            )
+                        END,
+                        total_reward = CASE
+                            WHEN bg_matches.placement IS NOT NULL
+                             AND excluded.placement IS NULL
+                                THEN bg_matches.total_reward
+                            ELSE excluded.total_reward
+                        END,
+                        policy_version = excluded.policy_version,
+                        archetype_tag = COALESCE(
+                            excluded.archetype_tag, bg_matches.archetype_tag
+                        ),
+                        is_milestone = MAX(
+                            bg_matches.is_milestone, excluded.is_milestone
+                        ),
+                        milestone_note = COALESCE(
+                            excluded.milestone_note, bg_matches.milestone_note
+                        )
+                    """,
+                    (
+                        payload["id"],
+                        payload["started_at"],
+                        payload["ended_at"],
+                        payload["hero_name"],
+                        payload["hero_card_id"],
+                        payload["placement"],
+                        payload["mmr_before"],
+                        payload["mmr_after"],
+                        payload["mmr_delta"],
+                        payload["turns_played"],
+                        payload["total_reward"],
+                        payload["policy_version"],
+                        payload["archetype_tag"],
+                        int(payload["is_milestone"]),
+                        payload["milestone_note"],
+                    ),
+                )
             conn.commit()
-        await self._push_remote("bg_matches", payload, method="POST", upsert=True)
+
+        if is_start_only:
+            if not existed_before:
+                await self._push_remote(
+                    "bg_matches",
+                    payload,
+                    method="POST",
+                    conflict_resolution="ignore-duplicates",
+                )
+            else:
+                patch: dict[str, Any] = {
+                    "hero_name": normalized_hero_name,
+                    "policy_version": str(policy_version),
+                }
+                if hero_card_id is not None:
+                    patch["hero_card_id"] = hero_card_id
+                if mmr_before is not None:
+                    patch["mmr_before"] = mmr_before
+                await self._push_remote(
+                    "bg_matches",
+                    patch,
+                    method="PATCH",
+                    upsert=False,
+                    query=f"?id=eq.{match_id}&placement=is.null&ended_at=is.null",
+                )
+        else:
+            await self._push_remote("bg_matches", payload, method="POST", upsert=True)
         return payload
 
     async def update_match_mmr(
