@@ -3,7 +3,10 @@
 //!
 //! Content parts: `text`; `image_url` (`{"url": ...}` or a string);
 //! `{"type": "video", "video": [frame urls], "fps": 2.0}` for a video given
-//! as frames. Video files and audio are rejected (later milestones).
+//! as frames, with `"audio": <WAV url>` for its soundtrack (Qwen-Omni
+//! `use_audio_in_video`); audio as `input_audio` (`{"data": base64,
+//! "format": "wav"}`) or vLLM's `audio_url`. Video files and non-WAV audio
+//! are rejected.
 
 use std::sync::Arc;
 
@@ -214,13 +217,34 @@ fn content_part(p: &Value, media: &mut Vec<MediaRef>) -> ApiResult<Value> {
                 None | Some(Value::Null) => DEFAULT_FRAME_FPS,
                 Some(v) => v.as_f64().ok_or_else(|| ApiError::invalid("video fps must be a number"))?,
             };
-            media.push(MediaRef::Frames { frames, fps });
+            let audio = match p.get("audio") {
+                None | Some(Value::Null) => None,
+                a => Some(Source::Url(url_of(a).ok_or_else(|| ApiError::invalid("video audio must be a url"))?)),
+            };
+            media.push(MediaRef::Frames { frames, fps, audio });
             Ok(json!({"type": "video"}))
         }
         Some("video_url") => Err(ApiError::unsupported(
             "video files; send frames as {\"type\": \"video\", \"video\": [urls], \"fps\": 2.0}",
         )),
-        Some("input_audio" | "audio_url") => Err(ApiError::unsupported("audio input")),
+        Some("input_audio") => {
+            let a = p.get("input_audio");
+            let data = a
+                .and_then(|a| a.get("data"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::invalid("input_audio part without `data`"))?;
+            match a.and_then(|a| a.get("format")).and_then(Value::as_str) {
+                Some("wav") => {}
+                other => return Err(ApiError::unsupported(format!("audio format {other:?} (only \"wav\")"))),
+            }
+            media.push(MediaRef::Audio(Source::Base64(data.to_string())));
+            Ok(json!({"type": "audio"}))
+        }
+        Some("audio_url") => {
+            let url = url_of(p.get("audio_url")).ok_or_else(|| ApiError::invalid("audio_url part without a url"))?;
+            media.push(MediaRef::Audio(Source::Url(url)));
+            Ok(json!({"type": "audio"}))
+        }
         other => Err(ApiError::invalid(format!("content part type {other:?}"))),
     }
 }
@@ -686,6 +710,9 @@ mod tests {
             json!({"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
                 {"type": "video", "video": ["/a.png", {"url": "/b.png"}]},
+                {"type": "video", "video": ["/c.png"], "fps": 1, "audio": {"url": "/c.wav"}},
+                {"type": "input_audio", "input_audio": {"data": "UklG", "format": "wav"}},
+                {"type": "audio_url", "audio_url": {"url": "/d.wav"}},
                 {"type": "text", "text": "hi"},
             ]}),
             json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}),
@@ -693,14 +720,35 @@ mod tests {
         ];
         let (out, media) = conversation(&msgs).unwrap();
         assert_eq!(out[0], json!({"role": "system", "content": [{"type": "text", "text": "sys"}]}));
-        assert_eq!(out[1]["content"], json!([{"type": "image"}, {"type": "video"}, {"type": "text", "text": "hi"}]));
+        assert_eq!(
+            out[1]["content"],
+            json!([
+                {"type": "image"},
+                {"type": "video"},
+                {"type": "video"},
+                {"type": "audio"},
+                {"type": "audio"},
+                {"type": "text", "text": "hi"}
+            ])
+        );
         assert_eq!(out[2]["content"], json!(""));
         assert_eq!(out[3], msgs[3]);
         assert_eq!(
             media,
             vec![
                 MediaRef::Image(Source::Url("data:image/png;base64,AA==".into())),
-                MediaRef::Frames { frames: vec![Source::Url("/a.png".into()), Source::Url("/b.png".into())], fps: 2.0 },
+                MediaRef::Frames {
+                    frames: vec![Source::Url("/a.png".into()), Source::Url("/b.png".into())],
+                    fps: 2.0,
+                    audio: None
+                },
+                MediaRef::Frames {
+                    frames: vec![Source::Url("/c.png".into())],
+                    fps: 1.0,
+                    audio: Some(Source::Url("/c.wav".into()))
+                },
+                MediaRef::Audio(Source::Base64("UklG".into())),
+                MediaRef::Audio(Source::Url("/d.wav".into())),
             ]
         );
     }
@@ -709,6 +757,8 @@ mod tests {
     fn unsupported_inputs_fail_closed() {
         let bad = [
             json!({"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}),
+            json!({"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "AA==", "format": "mp3"}}]}),
+            json!({"role": "user", "content": [{"type": "video", "video": ["/a.png"], "audio": 3}]}),
             json!({"role": "user", "content": [{"type": "video_url", "video_url": {"url": "/v.mp4"}}]}),
             json!({"role": "user", "content": [{"type": "refusal", "refusal": "x"}]}),
             json!({"role": "user", "content": 3}),

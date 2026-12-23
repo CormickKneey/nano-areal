@@ -1,0 +1,2343 @@
+{
+  "model": "Qwen/Qwen2.5-Omni-3B",
+  "adapter": "bench/results/m5/omni-grpo-t07/adapter",
+  "temperature": 0.0,
+  "eval": {
+    "version": 30,
+    "n": 384,
+    "reward": 0.421875,
+    "info": {
+      "correct": 0.421875,
+      "count/correct": 0.5859375,
+      "count/formatted": 1.0,
+      "count/pick_A": 0.4140625,
+      "count/pick_B": 0.2578125,
+      "count/pick_C": 0.234375,
+      "count/pick_D": 0.09375,
+      "formatted": 1.0,
+      "pick_A": 0.5052083333333333,
+      "pick_B": 0.24739583333333331,
+      "pick_C": 0.18229166666666666,
+      "pick_D": 0.06510416666666666,
+      "pitch/correct": 0.34375,
+      "pitch/formatted": 1.0,
+      "pitch/pick_A": 0.5546875,
+      "pitch/pick_B": 0.25,
+      "pitch/pick_C": 0.1171875,
+      "pitch/pick_D": 0.078125,
+      "sync/correct": 0.3359375,
+      "sync/formatted": 1.0,
+      "sync/pick_A": 0.546875,
+      "sync/pick_B": 0.234375,
+      "sync/pick_C": 0.1953125,
+      "sync/pick_D": 0.0234375
+    },
+    "seconds": 105.623139125,
+    "examples": [
+      {
+        "task": "count-1000000",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000001",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000002",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000003",
+        "answer": "D",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000004",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000005",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000006",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000007",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000008",
+        "answer": "A",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000009",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000010",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000011",
+        "answer": "A",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000012",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000013",
+        "answer": "D",
+        "text": "I hear a beep sound in the audio. <answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000014",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000015",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000016",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000017",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000018",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000019",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000020",
+        "answer": "D",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000021",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000022",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000023",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000024",
+        "answer": "D",
+        "text": "I hear a beep sound in the audio. <answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000025",
+        "answer": "A",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000026",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000027",
+        "answer": "A",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000028",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000029",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000030",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000031",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000032",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000033",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000034",
+        "answer": "A",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000035",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000036",
+        "answer": "A",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000037",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000038",
+        "answer": "D",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000039",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000040",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000041",
+        "answer": "A",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000042",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000043",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000044",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000045",
+        "answer": "A",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000046",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000047",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000048",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000049",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000050",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000051",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000052",
+        "answer": "D",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000053",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000054",
+        "answer": "D",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000055",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000056",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000057",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000058",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000059",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000060",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000061",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000062",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000063",
+        "answer": "A",
+        "text": "I hear a beep sound. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000064",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000065",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000066",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000067",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000068",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000069",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000070",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000071",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000072",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000073",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000074",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000075",
+        "answer": "D",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000076",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000077",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000078",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000079",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000080",
+        "answer": "A",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000081",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000082",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000083",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000084",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000085",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000086",
+        "answer": "A",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000087",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000088",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000089",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000090",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000091",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000092",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000093",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000094",
+        "answer": "D",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000095",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000096",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000097",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000098",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000099",
+        "answer": "D",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000100",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000101",
+        "answer": "D",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000102",
+        "answer": "A",
+        "text": "I hear a beep sound. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000103",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000104",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000105",
+        "answer": "D",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000106",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000107",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000108",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000109",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000110",
+        "answer": "A",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000111",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000112",
+        "answer": "D",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000113",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000114",
+        "answer": "A",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000115",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000116",
+        "answer": "D",
+        "text": "I hear a beep sound in the audio. <answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000117",
+        "answer": "D",
+        "text": "I hear a series of beeps in the audio. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000118",
+        "answer": "A",
+        "text": "I hear a series of beeps in the audio. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000119",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000120",
+        "answer": "B",
+        "text": "I hear a beep sound in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000121",
+        "answer": "D",
+        "text": "I hear a beep sound in the audio. <answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000122",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000123",
+        "answer": "A",
+        "text": "I hear a beep sound in the audio. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000124",
+        "answer": "B",
+        "text": "I hear a series of beeps in the audio. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "count-1000125",
+        "answer": "C",
+        "text": "I hear a beep sound in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000126",
+        "answer": "C",
+        "text": "I hear a series of beeps in the audio. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "count-1000127",
+        "answer": "D",
+        "text": "I hear a beep sound. <answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000000",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000001",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000002",
+        "answer": "C",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000003",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000004",
+        "answer": "B",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000005",
+        "answer": "B",
+        "text": "I hear three beeps, one after another. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000006",
+        "answer": "B",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000007",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000008",
+        "answer": "C",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000009",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000010",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000011",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000012",
+        "answer": "D",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000013",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000014",
+        "answer": "B",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000015",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000016",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000017",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000018",
+        "answer": "D",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000019",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000020",
+        "answer": "C",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000021",
+        "answer": "B",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000022",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000023",
+        "answer": "D",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000024",
+        "answer": "C",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000025",
+        "answer": "C",
+        "text": "I hear three tones, one after another. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000026",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000027",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000028",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000029",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000030",
+        "answer": "D",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000031",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000032",
+        "answer": "D",
+        "text": "I hear a beep sound. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000033",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000034",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000035",
+        "answer": "C",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000036",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000037",
+        "answer": "C",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000038",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000039",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000040",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000041",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000042",
+        "answer": "B",
+        "text": "I hear three beeps, one after another. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000043",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000044",
+        "answer": "C",
+        "text": "I hear three tones, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000045",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000046",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000047",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000048",
+        "answer": "D",
+        "text": "I hear three beeps, one after another. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000049",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000050",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000051",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000052",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000053",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000054",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000055",
+        "answer": "B",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000056",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000057",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000058",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000059",
+        "answer": "B",
+        "text": "I hear three beeps, one after another. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000060",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000061",
+        "answer": "C",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000062",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000063",
+        "answer": "D",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000064",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000065",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000066",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000067",
+        "answer": "B",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000068",
+        "answer": "C",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000069",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000070",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000071",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000072",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000073",
+        "answer": "C",
+        "text": "I hear three tones, one after another. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000074",
+        "answer": "D",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000075",
+        "answer": "C",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000076",
+        "answer": "C",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000077",
+        "answer": "C",
+        "text": "I hear three tones, one after another. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000078",
+        "answer": "B",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000079",
+        "answer": "D",
+        "text": "I hear three beeps, one after another. <answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000080",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000081",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000082",
+        "answer": "C",
+        "text": "I hear three beeps, each with a different pitch. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000083",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000084",
+        "answer": "C",
+        "text": "I hear three tones, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000085",
+        "answer": "C",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000086",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000087",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000088",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000089",
+        "answer": "B",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000090",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000091",
+        "answer": "C",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000092",
+        "answer": "C",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000093",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000094",
+        "answer": "C",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000095",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000096",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000097",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000098",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000099",
+        "answer": "B",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000100",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000101",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000102",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000103",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000104",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000105",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000106",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000107",
+        "answer": "C",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000108",
+        "answer": "B",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000109",
+        "answer": "C",
+        "text": "I hear three tones, one after another. <answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000110",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000111",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000112",
+        "answer": "C",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000113",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000114",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000115",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000116",
+        "answer": "D",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000117",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000118",
+        "answer": "D",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000119",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000120",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000121",
+        "answer": "D",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000122",
+        "answer": "A",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000123",
+        "answer": "B",
+        "text": "I hear three beeps, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000124",
+        "answer": "C",
+        "text": "I hear three tones, one after another. <answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "pitch-1000125",
+        "answer": "A",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000126",
+        "answer": "B",
+        "text": "I hear three beeps, one after another. <answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "pitch-1000127",
+        "answer": "B",
+        "text": "I hear three tones, one after another. <answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000000",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000001",
+        "answer": "A",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000002",
+        "answer": "D",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000003",
+        "answer": "A",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000004",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000005",
+        "answer": "C",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000006",
+        "answer": "B",
+        "text": "<answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000007",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000008",
+        "answer": "C",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000009",
+        "answer": "C",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000010",
+        "answer": "C",
+        "text": "<answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000011",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000012",
+        "answer": "A",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000013",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000014",
+        "answer": "A",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000015",
+        "answer": "A",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000016",
+        "answer": "D",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000017",
+        "answer": "D",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000018",
+        "answer": "D",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000019",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000020",
+        "answer": "A",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000021",
+        "answer": "A",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000022",
+        "answer": "D",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000023",
+        "answer": "B",
+        "text": "<answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000024",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000025",
+        "answer": "D",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000026",
+        "answer": "B",
+        "text": "<answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000027",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000028",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000029",
+        "answer": "A",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000030",
+        "answer": "C",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000031",
+        "answer": "C",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000032",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000033",
+        "answer": "D",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000034",
+        "answer": "C",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000035",
+        "answer": "C",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000036",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000037",
+        "answer": "D",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000038",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000039",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000040",
+        "answer": "D",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000041",
+        "answer": "D",
+        "text": "<answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000042",
+        "answer": "C",
+        "text": "<answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000043",
+        "answer": "D",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000044",
+        "answer": "A",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000045",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000046",
+        "answer": "C",
+        "text": "<answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000047",
+        "answer": "B",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000048",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000049",
+        "answer": "C",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000050",
+        "answer": "C",
+        "text": "<answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000051",
+        "answer": "C",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000052",
+        "answer": "B",
+        "text": "<answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000053",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000054",
+        "answer": "D",
+        "text": "<answer>D</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000055",
+        "answer": "C",
+        "text": "<answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000056",
+        "answer": "B",
+        "text": "<answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000057",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000058",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000059",
+        "answer": "B",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000060",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000061",
+        "answer": "D",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000062",
+        "answer": "D",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000063",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000064",
+        "answer": "B",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000065",
+        "answer": "C",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000066",
+        "answer": "C",
+        "text": "<answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000067",
+        "answer": "D",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000068",
+        "answer": "B",
+        "text": "<answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000069",
+        "answer": "D",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000070",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000071",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000072",
+        "answer": "B",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000073",
+        "answer": "A",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000074",
+        "answer": "C",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000075",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000076",
+        "answer": "C",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000077",
+        "answer": "D",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000078",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000079",
+        "answer": "A",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000080",
+        "answer": "D",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000081",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000082",
+        "answer": "D",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000083",
+        "answer": "C",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000084",
+        "answer": "C",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000085",
+        "answer": "B",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000086",
+        "answer": "C",
+        "text": "<answer>D</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000087",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000088",
+        "answer": "D",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000089",
+        "answer": "B",
+        "text": "<answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000090",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000091",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000092",
+        "answer": "D",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000093",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000094",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000095",
+        "answer": "B",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000096",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000097",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000098",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000099",
+        "answer": "D",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000100",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000101",
+        "answer": "A",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000102",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000103",
+        "answer": "B",
+        "text": "<answer>B</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000104",
+        "answer": "D",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000105",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000106",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000107",
+        "answer": "C",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000108",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000109",
+        "answer": "D",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000110",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000111",
+        "answer": "A",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000112",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000113",
+        "answer": "C",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000114",
+        "answer": "D",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000115",
+        "answer": "A",
+        "text": "<answer>A</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000116",
+        "answer": "B",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000117",
+        "answer": "D",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000118",
+        "answer": "C",
+        "text": "<answer>C</answer>",
+        "reward": 1.0
+      },
+      {
+        "task": "sync-1000119",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000120",
+        "answer": "D",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000121",
+        "answer": "D",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000122",
+        "answer": "C",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000123",
+        "answer": "B",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000124",
+        "answer": "C",
+        "text": "<answer>A</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000125",
+        "answer": "A",
+        "text": "<answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000126",
+        "answer": "C",
+        "text": "<description> The audio features a beep sound followed by a series of colors displayed on a screen. </description> <answer>B</answer>",
+        "reward": 0.0
+      },
+      {
+        "task": "sync-1000127",
+        "answer": "B",
+        "text": "<answer>C</answer>",
+        "reward": 0.0
+      }
+    ]
+  }
+}

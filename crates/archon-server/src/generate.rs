@@ -41,7 +41,7 @@ const LOGPROB_SLACK: f32 = 1e-3;
 #[derive(Clone, Debug, Default)]
 pub struct Conversation {
     /// Messages whose content is a string or a list of
-    /// `{"type": "text", "text"}` / `{"type": "image"}` / `{"type": "video"}`.
+    /// `{"type": "text", "text"}` / `{"type": "image"}` / `{"type": "video"}` / `{"type": "audio"}`.
     pub messages: Vec<Value>,
     /// The media of `messages`, in order.
     pub media: Vec<MediaRef>,

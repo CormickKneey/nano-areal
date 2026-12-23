@@ -33,6 +33,16 @@ fn reference_engine_suite_is_exact() {
     report.assert_ok();
 }
 
+/// The same with audio, video soundtracks (TMRoPE interleave) and the
+/// audio encoder's own budget.
+#[test]
+fn reference_engine_suite_is_exact_qwen2_5_omni() {
+    let report = engine::check_fixture::<Reference>(fixture_dir("tiny-qwen2.5-omni"), &engine::Settings::new(true))
+        .expect("engine run");
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
 #[test]
 fn reference_matches_hf_tiny_qwen3_vl() {
     let report = model::check_fixture::<Reference>(fixture_dir("tiny-qwen3-vl")).expect("fixture run");
@@ -76,6 +86,13 @@ fn reference_matches_hf_tiny_qwen3_vl_in_mlx_dialect() {
     let model =
         archon_models::load_source::<Reference>(&config, &converted, &LoadOptions { dtype: DType::F32 }).unwrap();
     let report = model::check_model(&dir, model.as_ref(), model::FixtureTol::F32).expect("fixture run");
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
+#[test]
+fn reference_matches_hf_tiny_qwen2_5_omni() {
+    let report = model::check_fixture::<Reference>(fixture_dir("tiny-qwen2.5-omni")).expect("fixture run");
     println!("{}", report.details());
     report.assert_ok();
 }

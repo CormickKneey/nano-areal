@@ -189,10 +189,12 @@ def write_fixture(
     checkpoint: Path,
     generator: dict,
     results: list[tuple[dict, dict[str, np.ndarray]]],
+    placeholder_tokens: dict | None = None,
 ) -> None:
     """`results`: (case from `build_cases` / `request_cases` with `decode`
     filled, output tensors) per case. Request cases record their chat and
-    `decode: greedy` (the decode tokens are the oracle's argmax)."""
+    `decode: greedy` (the decode tokens are the oracle's argmax).
+    `placeholder_tokens` defaults to the placeholder ids of a top-level (Qwen3-VL style) config."""
     out_dir.mkdir(parents=True, exist_ok=True)
     for old in out_dir.glob("case_*.safetensors"):
         old.unlink()
@@ -218,7 +220,7 @@ def write_fixture(
         seed=SEED,
         checkpoint=checkpoint_info(checkpoint),
         generator=dict(python=platform.python_version(), numpy=np.__version__, **generator),
-        tokens=tokens(cfg),
+        tokens=placeholder_tokens if placeholder_tokens is not None else tokens(cfg),
         cases=cases,
         sha256={p.name: sha256(p) for p in files},
     )

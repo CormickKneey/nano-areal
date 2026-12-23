@@ -50,6 +50,7 @@ libc = "0.2"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 minijinja = { version = "3.1", features = ["serde", "preserve_order", "loop_controls"] }
 minijinja-contrib = { version = "3.1", features = ["pycompat"] }
+rustfft = "6"
 
 [profile.dev]
 opt-level = 1

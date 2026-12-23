@@ -1,5 +1,6 @@
-//! End-to-end serving on the reference backend and the tiny Qwen3-VL fixture:
-//! a real HTTP server on 127.0.0.1, driven with reqwest.
+//! End-to-end serving on the reference backend and the tiny Qwen3-VL (and
+//! Qwen2.5-Omni, for audio) fixtures: a real HTTP server on 127.0.0.1, driven
+//! with reqwest.
 //!
 //! The proxy contract: prompt ids are exactly the template's ids, output ids
 //! are exactly the engine's (and carry its logprobs), usage agrees with both,
@@ -9,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use archon_core::{DType, Media, Model, Result};
+use archon_core::{Audio, DType, Media, Model, Result, Video};
 use archon_engine::{EngineConfig, EngineHandle, MediaItem, Request, SamplingParams};
 use archon_models::{LoadOptions, ProcessorOptions};
 use archon_reference::Reference;
@@ -19,12 +20,16 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-fn fixture() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tiny-qwen3-vl")
+fn fixture_dir(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures").join(name)
 }
 
-fn load() -> Result<Arc<dyn Model<Reference>>> {
-    archon_models::load::<Reference>(fixture(), &LoadOptions { dtype: DType::F32 }).map(Arc::from)
+fn fixture() -> PathBuf {
+    fixture_dir("tiny-qwen3-vl")
+}
+
+fn load_from(dir: PathBuf) -> Result<Arc<dyn Model<Reference>>> {
+    archon_models::load::<Reference>(dir, &LoadOptions { dtype: DType::F32 }).map(Arc::from)
 }
 
 fn engine_config() -> EngineConfig {
@@ -48,8 +53,18 @@ struct Server {
 }
 
 async fn start_with(config: ServerConfig, sink: Option<Arc<dyn InteractionSink>>) -> Server {
-    let engine = EngineHandle::spawn::<Reference, _>(engine_config(), load).unwrap();
-    let processor = Arc::new(archon_models::load_processor(fixture(), &ProcessorOptions::default()).unwrap());
+    start_on(fixture(), engine_config(), config, sink).await
+}
+
+async fn start_on(
+    dir: PathBuf,
+    engine: EngineConfig,
+    config: ServerConfig,
+    sink: Option<Arc<dyn InteractionSink>>,
+) -> Server {
+    let model_dir = dir.clone();
+    let engine = EngineHandle::spawn::<Reference, _>(engine, move || load_from(model_dir)).unwrap();
+    let processor = Arc::new(archon_models::load_processor(dir, &ProcessorOptions::default()).unwrap());
     let state = AppState::with_sink(engine, processor, config, sink).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -119,6 +134,17 @@ fn png(w: u32, h: u32, seed: u8) -> Vec<u8> {
 
 fn data_url(bytes: &[u8]) -> String {
     format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// A 16 kHz PCM16 WAV of a sine tone.
+fn wav(seconds: f64, hz: f32) -> Vec<u8> {
+    let n = (seconds * 16_000.0) as usize;
+    let samples = (0..n).map(|i| (i as f32 * hz * std::f32::consts::TAU / 16_000.0).sin() * 0.4).collect();
+    archon_media::audio::encode_wav_pcm16(&Audio::new(samples, 16_000).unwrap())
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 fn image_chat(extra: Value) -> Value {
@@ -387,6 +413,8 @@ async fn unsupported_requests_fail_closed() {
         json!({"n": 0}),
         json!({"add_generation_prompt": true, "continue_final_message": true}),
         json!({"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "", "format": "wav"}}]}]}),
+        // A valid clip, but Qwen3-VL has no audio tower: the processor refuses it.
+        json!({"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": b64(&wav(0.5, 440.0)), "format": "wav"}}]}]}),
         json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "http://127.0.0.1:9/x.png"}}]}]}),
         json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "/etc/hosts"}}]}]}),
         json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,!!"}}]}]}),
@@ -481,5 +509,59 @@ async fn every_generation_is_recorded() {
     assert_eq!(lps, got[0].choices[0].tokens.iter().map(|t| t.logprob).collect::<Vec<_>>());
     assert_eq!(got[1].dialect, archon_server::Dialect::Anthropic);
     assert_eq!(got[1].choices[0].tokens.len(), 3);
+    s.wait_idle().await;
+}
+
+/// Audio in, over HTTP: an `input_audio` clip and a frame-list video with a
+/// WAV soundtrack (Qwen2.5-Omni `use_audio_in_video`) give the processor's
+/// prompt ids and exactly the engine's tokens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn omni_serves_audio_and_video_with_soundtrack() {
+    let engine = EngineConfig { num_blocks: Some(256), max_batched_tokens: 256, ..engine_config() };
+    let config = ServerConfig { model_name: "tiny-omni".into(), ..ServerConfig::default() };
+    let s = start_on(fixture_dir("tiny-qwen2.5-omni"), engine, config, None).await;
+    let clip = wav(0.7, 440.0);
+    let track = wav(1.0, 880.0);
+    let frames = [png(56, 28, 1), png(56, 28, 2)];
+    let body = json!({
+        "model": "tiny-omni",
+        "messages": [{"role": "user", "content": [
+            {"type": "input_audio", "input_audio": {"data": b64(&clip), "format": "wav"}},
+            {"type": "video", "video": frames.iter().map(|f| data_url(f)).collect::<Vec<_>>(), "fps": 2.0,
+             "audio": format!("data:audio/wav;base64,{}", b64(&track))},
+            {"type": "text", "text": "what do you hear?"},
+        ]}],
+        "temperature": 0,
+        "max_tokens": 6,
+        "ignore_eos": true,
+        "return_token_ids": true,
+        "logprobs": true,
+    });
+    let (status, r) = s.post("/v1/chat/completions", &body).await;
+    assert_eq!(status, 200, "{r}");
+
+    let video = Video::new(frames.iter().map(|f| archon_media::decode_image(f).unwrap()).collect(), 2.0).unwrap();
+    let media = [
+        Media::Audio(archon_media::decode_wav(&clip).unwrap()),
+        Media::Video(video.with_audio(archon_media::decode_wav(&track).unwrap())),
+    ];
+    let messages = json!([{"role": "user", "content": [
+        {"type": "audio"}, {"type": "video"}, {"type": "text", "text": "what do you hear?"},
+    ]}]);
+    let render = RenderOptions { add_generation_prompt: true, ..Default::default() };
+    let prompt = s.state.processor.prepare(&messages, &render, &media).unwrap();
+    assert_eq!(prompt.media.len(), 3, "clip, video, soundtrack");
+    assert_eq!(ids(&r["prompt_token_ids"]), prompt.ids);
+
+    let media = prompt.media.into_iter().map(|m| MediaItem::new(m.input)).collect();
+    let sampling = SamplingParams { ignore_eos: true, ..SamplingParams::greedy(6) };
+    let direct = s.state.engine.submit(Request::new(prompt.ids.clone(), media, sampling)).collect().await.unwrap();
+    let choice = &r["choices"][0];
+    assert_eq!(ids(&choice["token_ids"]), direct.token_ids());
+    let lp = choice["logprobs"]["content"].as_array().unwrap();
+    for (e, t) in lp.iter().zip(&direct.tokens) {
+        assert_eq!(e["logprob"].as_f64().unwrap() as f32, t.logprob);
+    }
+    assert_eq!(r["usage"]["prompt_tokens"], json!(prompt.ids.len()));
     s.wait_idle().await;
 }

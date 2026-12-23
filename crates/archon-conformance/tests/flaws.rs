@@ -5,13 +5,15 @@ use archon_conformance::model::{FixtureTol, check_model};
 use archon_conformance::{Report, backend, engine, fixture_dir, kv, model, processor};
 use archon_core::attention::paged_attention_composed;
 use archon_core::{
-    AttnMask, Backend, BinaryOp, DType, HostData, Media, MediaInput, MediaMeta, MediaProcessor, Modality, PagedMeta,
-    PagedSeq, ProcessedMedia, QuantSpec, ReduceOp, Result, RgbImage, SafetensorsStore, UnaryOp,
+    AttnMask, Backend, BinaryOp, DType, HostData, HostTensor, Media, MediaInput, MediaMeta, MediaProcessor, Modality,
+    PagedMeta, PagedSeq, ProcessedMedia, QuantSpec, ReduceOp, Result, RgbImage, SafetensorsStore, UnaryOp,
 };
 use archon_engine::Flaw;
+use archon_media::WhisperFeatureExtractor;
 use archon_media::qwen_vl::{QwenVlProcessor, patchify};
 use archon_media::{Resampler, resize_bicubic};
 use archon_models::LoadOptions;
+use archon_models::flaws::{ModelFlaw, set_flaw as set_model_flaw};
 use archon_models::qwen3_vl::processor::{Expander, VIDEO_PAD, VISION_END, VISION_START};
 use archon_reference::{CpuTensor, Reference};
 use archon_tokenizer::minijinja::{Environment, Value as JValue};
@@ -303,7 +305,11 @@ fn fixture_suite_catches_missing_rotation() {
 
 /// Load the fixture checkpoint with an edited config.
 fn mutated(edit: impl FnOnce(&mut serde_json::Value)) -> Report {
-    let dir = fixture_dir("tiny-qwen3-vl");
+    mutated_in("tiny-qwen3-vl", edit)
+}
+
+fn mutated_in(fixture: &str, edit: impl FnOnce(&mut serde_json::Value)) -> Report {
+    let dir = fixture_dir(fixture);
     let mut cfg: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
     edit(&mut cfg);
@@ -336,6 +342,38 @@ fn fixture_suite_catches_wrong_rope_theta() {
     assert_caught(&report, "text: logits full");
 }
 
+// ---- Qwen2.5-Omni model flaws ----
+
+/// `archon_models::flaws` are per thread: the suite runs on this one.
+fn omni_fixture_with(flaw: ModelFlaw) -> Report {
+    set_model_flaw(flaw);
+    let report = model::check_fixture::<Reference>(fixture_dir("tiny-qwen2.5-omni"));
+    set_model_flaw(ModelFlaw::None);
+    report.expect("fixture run")
+}
+
+#[test]
+fn omni_fixture_suite_catches_window_attention_everywhere() {
+    let report =
+        mutated_in("tiny-qwen2.5-omni", |c| c["vision_config"]["fullatt_block_indexes"] = serde_json::json!([]));
+    assert_caught(&report, "image: media 0 embeds");
+    assert!(!report.has_failure("audio: media 0 embeds"), "{report}");
+}
+
+#[test]
+fn omni_fixture_suite_catches_unchunked_audio_attention() {
+    let report = omni_fixture_with(ModelFlaw::OmniAudioFullAttention);
+    assert_caught(&report, "audio: media 0 embeds");
+    assert!(!report.has_failure("image: media 0 embeds"), "{report}");
+}
+
+#[test]
+fn omni_fixture_suite_catches_sequential_tmrope() {
+    let report = omni_fixture_with(ModelFlaw::OmniSequentialTmrope);
+    assert_caught(&report, "video_audio: positions");
+    assert!(!report.has_failure("image_audio: positions"), "{report}");
+}
+
 // ---- processor flaws: one component replaced per run ----
 
 fn processor_suite(subject: &dyn processor::Subject) -> Report {
@@ -357,10 +395,7 @@ impl MediaProcessor for ImageResizeProcessor {
         let resized = (self.1)(p, img)?;
         let norm = p.backend.normalizer(p.image.mean, p.image.std, p.image.rescale_factor);
         let (data, grid) = patchify(&[&resized], p.image.patching, &norm)?;
-        Ok(ProcessedMedia {
-            input: MediaInput { meta: MediaMeta { modality: Modality::Image, grid }, data },
-            times: vec![],
-        })
+        Ok(ProcessedMedia::new(MediaInput { meta: MediaMeta { modality: Modality::Image, grid }, data }, vec![]))
     }
 }
 
@@ -550,4 +585,37 @@ fn rl_contracts_catch_flaws() {
         set_flaw(RlFlaw::None);
         assert!(report.has_failure(case), "{flaw:?} not caught by {case}:\n{}", report.details());
     }
+}
+
+/// Whisper log-mel without the dynamic-range clamp `max(x, max - 8)`.
+struct UnclampedLogMel(WhisperFeatureExtractor);
+
+impl MediaProcessor for UnclampedLogMel {
+    fn modalities(&self) -> &[Modality] {
+        &[Modality::Audio]
+    }
+
+    fn process(&self, media: &Media) -> Result<ProcessedMedia> {
+        let Media::Audio(audio) = media else { return self.0.process(media) };
+        let mel = self.0.log_mel(&audio.samples)?;
+        let data = mel.data.iter().map(|&x| ((x + 4.0) / 4.0) as f32).collect();
+        let data = HostTensor::new(vec![self.0.feature_size, mel.frames], data)?;
+        let meta = MediaMeta { modality: Modality::Audio, grid: [mel.frames, 1, 1] };
+        Ok(ProcessedMedia::new(MediaInput { meta, data }, vec![]))
+    }
+}
+
+struct LogMelFlaw;
+
+impl processor::Subject for LogMelFlaw {
+    fn audio(&self, fe: WhisperFeatureExtractor) -> Box<dyn MediaProcessor> {
+        Box::new(UnclampedLogMel(fe))
+    }
+}
+
+#[test]
+fn processor_suite_catches_unclamped_log_mel() {
+    let report = processor::check(&fixture_dir("processor/qwen2.5-omni"), &LogMelFlaw).expect("fixture run");
+    assert_caught(&report, "audio/long");
+    assert!(!report.has_failure("audio/short"), "{report}");
 }

@@ -1,0 +1,95 @@
+{
+  "architectures": [
+    "Qwen2_5OmniThinkerForConditionalGeneration"
+  ],
+  "audio_config": {
+    "activation_dropout": 0.0,
+    "activation_function": "gelu",
+    "attention_dropout": 0.0,
+    "d_model": 32,
+    "dropout": 0.0,
+    "encoder_attention_heads": 4,
+    "encoder_ffn_dim": 64,
+    "encoder_layers": 2,
+    "initializer_range": 0.02,
+    "max_source_positions": 1500,
+    "model_type": "qwen2_5_omni_audio_encoder",
+    "n_window": 8,
+    "num_mel_bins": 128,
+    "output_dim": 96,
+    "scale_embedding": false
+  },
+  "audio_end_token_id": 504,
+  "audio_start_token_id": 503,
+  "audio_token_index": 502,
+  "dtype": "float32",
+  "image_token_index": 500,
+  "initializer_range": 0.02,
+  "model_type": "qwen2_5_omni_thinker",
+  "position_id_per_seconds": 25,
+  "seconds_per_chunk": 2,
+  "text_config": {
+    "attention_dropout": 0.0,
+    "bos_token_id": null,
+    "eos_token_id": null,
+    "hidden_act": "silu",
+    "hidden_size": 96,
+    "initializer_range": 0.02,
+    "intermediate_size": 192,
+    "layer_types": [
+      "full_attention",
+      "full_attention",
+      "full_attention"
+    ],
+    "max_position_embeddings": 4096,
+    "max_window_layers": 28,
+    "model_type": "qwen2_5_omni_text",
+    "num_attention_heads": 4,
+    "num_hidden_layers": 3,
+    "num_key_value_heads": 2,
+    "pad_token_id": null,
+    "rms_norm_eps": 1e-06,
+    "rope_parameters": {
+      "mrope_section": [
+        2,
+        5,
+        5
+      ],
+      "rope_theta": 1000000.0,
+      "rope_type": "default"
+    },
+    "sliding_window": null,
+    "tie_word_embeddings": false,
+    "use_cache": true,
+    "use_sliding_window": false,
+    "vocab_size": 512
+  },
+  "tie_word_embeddings": false,
+  "transformers_version": "5.27.1",
+  "user_token_id": 872,
+  "video_token_index": 501,
+  "vision_config": {
+    "depth": 4,
+    "fullatt_block_indexes": [
+      2
+    ],
+    "hidden_act": "silu",
+    "hidden_size": 64,
+    "in_channels": 3,
+    "initializer_range": 0.02,
+    "intermediate_size": 128,
+    "model_type": "qwen2_5_omni_vision_encoder",
+    "num_heads": 4,
+    "out_hidden_size": 96,
+    "patch_size": 8,
+    "rope_parameters": {
+      "rope_theta": 10000.0,
+      "rope_type": "axial"
+    },
+    "spatial_merge_size": 2,
+    "temporal_patch_size": 2,
+    "window_size": 32
+  },
+  "vision_end_token_id": 499,
+  "vision_start_token_id": 498
+}

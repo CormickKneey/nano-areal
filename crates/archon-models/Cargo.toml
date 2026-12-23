@@ -14,5 +14,9 @@ archon-tokenizer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[features]
+# Deliberately broken variants (tests/flaws: the conformance suites must catch them).
+flaws = []
+
 [dev-dependencies]
 archon-reference.workspace = true

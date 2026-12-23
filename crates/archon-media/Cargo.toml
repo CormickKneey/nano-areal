@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 archon-core.workspace = true
 image.workspace = true
+rustfft.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

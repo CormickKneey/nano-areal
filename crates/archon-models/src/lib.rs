@@ -18,6 +18,9 @@ use serde_json::Value;
 
 pub mod checkpoint;
 pub mod family;
+#[cfg(feature = "flaws")]
+pub mod flaws;
+pub mod qwen2_5_omni;
 pub mod qwen3_vl;
 
 pub use checkpoint::GenerationConfig;
@@ -51,7 +54,7 @@ macro_rules! families {
     };
 }
 
-families!(qwen3_vl::Qwen3VlFamily);
+families!(qwen3_vl::Qwen3VlFamily, qwen2_5_omni::Qwen25OmniFamily);
 
 /// The family that loads `model_type`.
 pub fn family(model_type: &str) -> Option<FamilyInfo> {
@@ -134,6 +137,9 @@ mod tests {
     #[test]
     fn registry_resolves_model_types() {
         assert_eq!(family("qwen3_vl").map(|f| f.name), Some("qwen3_vl"));
+        for t in ["qwen2_5_omni", "qwen2_5_omni_thinker"] {
+            assert_eq!(family(t).map(|f| f.name), Some("qwen2_5_omni"));
+        }
         assert!(family("llama").is_none());
         assert!(
             FAMILIES.iter().all(|f| f.model_types.iter().all(|t| family(t) == Some(*f))),

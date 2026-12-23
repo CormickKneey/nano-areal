@@ -59,6 +59,14 @@ pub trait Tasks: Send + Sync + 'static {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// The `n` prompts of one advantage group on task `i`, each with its own
+    /// reference answer. Default: `n` copies of [`get`](Self::get). Override
+    /// to vary the presentation within a group, e.g. rotate multiple-choice
+    /// options so every letter is right equally often and a positional prior
+    /// earns no net advantage.
+    fn group(&self, i: usize, n: usize) -> Result<Vec<Task>> {
+        Ok(vec![self.get(i)?; n])
+    }
 }
 
 impl Tasks for Vec<Task> {
@@ -86,8 +94,19 @@ async fn load_task(tasks: &Arc<dyn Tasks>, i: usize) -> Result<Task> {
     tokio::task::spawn_blocking(move || tasks.get(i)).await.map_err(|e| Error::invalid(format!("task {i}: {e}")))?
 }
 
-/// `group_size` samples of one task per rollout; tasks are visited in a
-/// fresh seeded shuffle every epoch.
+async fn load_group(tasks: &Arc<dyn Tasks>, i: usize, n: usize) -> Result<Vec<Task>> {
+    let tasks = tasks.clone();
+    let group = tokio::task::spawn_blocking(move || tasks.group(i, n))
+        .await
+        .map_err(|e| Error::invalid(format!("task {i}: {e}")))??;
+    match group.len() == n {
+        true => Ok(group),
+        false => Err(Error::invalid(format!("task {i}: group of {} prompts, want {n}", group.len()))),
+    }
+}
+
+/// `group_size` samples of one task per rollout (the prompts of
+/// [`Tasks::group`]); tasks are visited in a fresh seeded shuffle every epoch.
 pub struct SingleTurn {
     pub tasks: Arc<dyn Tasks>,
     pub reward: Arc<dyn Reward>,
@@ -118,8 +137,8 @@ impl Environment for SingleTurn {
             if self.tasks.is_empty() || self.group_size == 0 {
                 return Err(Error::invalid("SingleTurn needs tasks and a group size"));
             }
-            let task = load_task(&self.tasks, self.task_index(ctx.seed, ctx.index)).await?;
-            let runs = (0..self.group_size).map(|j| {
+            let tasks = load_group(&self.tasks, self.task_index(ctx.seed, ctx.index), self.group_size).await?;
+            let runs = tasks.iter().enumerate().map(|(j, task)| {
                 let mut sampling = self.sampling.clone();
                 sampling.seed = Some(SplitMix::mix(ctx.seed, ctx.index, j as u64));
                 ctx.engine.submit(Request::new(task.prompt.clone(), task.media.clone(), sampling)).collect()
@@ -131,14 +150,15 @@ impl Environment for SingleTurn {
             let group = format!("g{}", ctx.index);
             let out = done
                 .into_iter()
+                .zip(tasks)
                 .enumerate()
-                .map(|(j, c)| {
+                .map(|(j, (c, task))| {
                     let mut t = Trajectory::sampled(
                         format!("{group}-{j}"),
                         task.id.clone(),
                         group.clone(),
-                        task.prompt.clone(),
-                        task.media.clone(),
+                        task.prompt,
+                        task.media,
                         &c.tokens,
                         c.finish.into(),
                     );

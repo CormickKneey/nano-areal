@@ -155,7 +155,7 @@ mod tests {
 
     fn item(modality: Modality, grid: [usize; 3], times: Vec<f64>) -> ProcessedMedia {
         let data = HostTensor::new(vec![0], vec![]).unwrap();
-        ProcessedMedia { input: MediaInput { meta: MediaMeta { modality, grid }, data }, times }
+        ProcessedMedia::new(MediaInput { meta: MediaMeta { modality, grid }, data }, times)
     }
 
     const E: Expander = Expander { image_merge: 2, video_merge: 2 };

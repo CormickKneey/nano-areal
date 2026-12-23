@@ -1,0 +1,34 @@
+[package]
+name = "omni-rl"
+description = "Full-modal RL on archon: synthetic, verifiable audio and audio-video multiple-choice tasks for Qwen2.5-Omni (GRPO on the thinker, rollouts and training in one process)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "omni_rl"
+
+[[bin]]
+name = "omni-rl"
+path = "src/main.rs"
+
+[dependencies]
+archon-core.workspace = true
+archon-engine.workspace = true
+archon-models.workspace = true
+archon-rl.workspace = true
+archon-tokenizer.workspace = true
+archon-train.workspace = true
+archon-reference.workspace = true
+archon-mlx.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+archon-conformance.workspace = true

@@ -11,13 +11,13 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use archon_core::{Media, RgbImage, Video};
+use archon_core::{Audio, Media, RgbImage, Video};
 use base64::Engine as _;
 use futures_util::future::try_join_all;
 
 use crate::error::{ApiError, ApiResult};
 
-/// Where the bytes of one image come from.
+/// Where the bytes of one image, frame or clip come from.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
     /// `data:`, `file://`, absolute path, or `http(s)://`.
@@ -30,11 +30,15 @@ pub enum Source {
 #[derive(Clone, Debug, PartialEq)]
 pub enum MediaRef {
     Image(Source),
-    /// A video given as its frames (sampled at `fps`).
+    /// A video given as its frames (sampled at `fps`), optionally with its
+    /// soundtrack (a WAV clip starting with the first frame).
     Frames {
         frames: Vec<Source>,
         fps: f64,
+        audio: Option<Source>,
     },
+    /// A WAV clip.
+    Audio(Source),
 }
 
 #[derive(Clone, Debug)]
@@ -94,7 +98,7 @@ impl MediaLoader {
     async fn load_one(&self, r: MediaRef) -> ApiResult<Media> {
         match r {
             MediaRef::Image(src) => Ok(Media::Image(self.image(src).await?)),
-            MediaRef::Frames { frames, fps } => {
+            MediaRef::Frames { frames, fps, audio } => {
                 if frames.is_empty() || frames.len() > self.policy.max_frames {
                     return Err(ApiError::invalid(format!(
                         "a video needs 1..={} frames, got {}",
@@ -102,10 +106,29 @@ impl MediaLoader {
                         frames.len()
                     )));
                 }
-                let frames = try_join_all(frames.into_iter().map(|s| self.image(s))).await?;
-                Ok(Media::Video(Video::new(frames, fps)?))
+                let (frames, audio) =
+                    tokio::try_join!(try_join_all(frames.into_iter().map(|s| self.image(s))), async {
+                        match audio {
+                            Some(src) => self.audio(src).await.map(Some),
+                            None => Ok(None),
+                        }
+                    })?;
+                let video = Video::new(frames, fps)?;
+                Ok(Media::Video(match audio {
+                    Some(a) => video.with_audio(a),
+                    None => video,
+                }))
             }
+            MediaRef::Audio(src) => Ok(Media::Audio(self.audio(src).await?)),
         }
+    }
+
+    async fn audio(&self, src: Source) -> ApiResult<Audio> {
+        let bytes = self.bytes(src).await?;
+        tokio::task::spawn_blocking(move || archon_media::decode_wav(&bytes))
+            .await
+            .map_err(|e| ApiError::internal(format!("audio decode task: {e}")))?
+            .map_err(|e| ApiError::invalid(format!("audio: {e}")))
     }
 
     async fn image(&self, src: Source) -> ApiResult<RgbImage> {
@@ -268,12 +291,45 @@ mod tests {
             assert!(open.load(vec![r]).await.unwrap_err().message.contains("not under"), "{p:?}");
         }
 
-        let frames = MediaRef::Frames { frames: vec![Source::Url(data_url(&img)); 3], fps: 2.0 };
+        let frames = MediaRef::Frames { frames: vec![Source::Url(data_url(&img)); 3], fps: 2.0, audio: None };
         let got = open.load(vec![frames]).await.unwrap();
-        assert!(matches!(&got[0], Media::Video(v) if v.frames.len() == 3 && v.fps == 2.0));
-        let mixed =
-            MediaRef::Frames { frames: vec![Source::Url(data_url(&img)), Source::Url(data_url(&png(4, 4)))], fps: 2.0 };
+        assert!(matches!(&got[0], Media::Video(v) if v.frames.len() == 3 && v.fps == 2.0 && v.audio.is_none()));
+        let mixed = MediaRef::Frames {
+            frames: vec![Source::Url(data_url(&img)), Source::Url(data_url(&png(4, 4)))],
+            fps: 2.0,
+            audio: None,
+        };
         assert!(open.load(vec![mixed]).await.is_err());
+
+        // Audio: WAV only, the same source policy.
+        let clip = Audio::new((0..8000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect(), 16_000).unwrap();
+        let wav = archon_media::audio::encode_wav_pcm16(&clip);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+        std::fs::write(dir.join("a.wav"), &wav).unwrap();
+        let got = open
+            .load(vec![
+                MediaRef::Audio(Source::Base64(b64.clone())),
+                MediaRef::Audio(Source::Url(dir.join("a.wav").display().to_string())),
+                MediaRef::Frames {
+                    frames: vec![Source::Url(data_url(&img)); 2],
+                    fps: 2.0,
+                    audio: Some(Source::Url(format!("data:audio/wav;base64,{b64}"))),
+                },
+            ])
+            .await
+            .unwrap();
+        for m in &got {
+            let a = match m {
+                Media::Audio(a) => a,
+                Media::Video(v) => v.audio.as_ref().unwrap(),
+                _ => panic!("{m:?}"),
+            };
+            assert_eq!((a.samples.len(), a.sample_rate), (8000, 16_000));
+        }
+        let wav_local = MediaRef::Audio(Source::Url(dir.join("a.wav").display().to_string()));
+        assert!(closed.load(vec![wav_local]).await.unwrap_err().message.contains("--allowed-local-media-path"));
+        let not_wav = MediaRef::Audio(Source::Url(data_url(&img)));
+        assert!(open.load(vec![not_wav]).await.unwrap_err().message.starts_with("audio:"));
 
         let small = MediaLoader::new(MediaPolicy { max_bytes: 16, ..MediaPolicy::default() }).unwrap();
         let err = small.load(vec![MediaRef::Image(Source::Url(data_url(&img)))]).await.unwrap_err();

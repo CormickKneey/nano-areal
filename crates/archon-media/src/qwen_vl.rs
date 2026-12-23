@@ -3,9 +3,10 @@
 //! * Images: `Qwen2VLImageProcessor` (torchvision) / `Qwen2VLImageProcessorPil`,
 //!   shared by Qwen2-VL, Qwen2.5-VL, Qwen3-VL and the Qwen Omni models (only
 //!   config values differ: patch size, mean/std, pixel budget).
-//! * Videos: [`VideoKind`] selects the frame sampling / resize algorithm.
-//!   `Qwen3Vl` (`Qwen3VLVideoProcessor`) is implemented; HF has no PIL video
-//!   backend, so videos always use the torchvision arithmetic.
+//! * Videos: [`VideoKind`] selects the frame sampling / resize algorithm:
+//!   `Qwen3Vl` (`Qwen3VLVideoProcessor`) and `Qwen2Vl`
+//!   (`Qwen2VLVideoProcessor`, used by Qwen2/2.5-VL and Qwen2.5-Omni). HF has
+//!   no PIL video backend, so videos always use the torchvision arithmetic.
 //!
 //! Pipeline per item: decode (caller) -> [sample frames] -> `smart_resize`
 //! -> bicubic resize -> rescale+normalize LUT -> patchify into rows ordered
@@ -65,6 +66,18 @@ impl PixelConfig {
             patching: Patching { patch_size: 14, temporal_patch_size: 2, merge_size: 2 },
             min_pixels: 56 * 56,
             max_pixels: 28 * 28 * 1280,
+            mean: OPENAI_CLIP_MEAN,
+            std: OPENAI_CLIP_STD,
+            rescale_factor: 1.0 / 255.0,
+        }
+    }
+
+    /// `Qwen2VLVideoProcessor` class defaults.
+    pub fn qwen2_vl_video() -> Self {
+        Self {
+            patching: Patching { patch_size: 14, temporal_patch_size: 2, merge_size: 2 },
+            min_pixels: 128 * 28 * 28,
+            max_pixels: 768 * 28 * 28,
             mean: OPENAI_CLIP_MEAN,
             std: OPENAI_CLIP_STD,
             rescale_factor: 1.0 / 255.0,
@@ -148,12 +161,17 @@ pub enum VideoKind {
     /// `Qwen3VLVideoProcessor`: fps-driven uniform sampling, frame-aware
     /// `smart_resize`, per-step timestamps.
     Qwen3Vl,
+    /// `Qwen2VLVideoProcessor`: frames used as given unless
+    /// `do_sample_frames` (then `torch.arange` stepping), per-frame image
+    /// `smart_resize`, no timestamps.
+    Qwen2Vl,
 }
 
 impl VideoKind {
     pub fn hf_class(self) -> &'static str {
         match self {
             VideoKind::Qwen3Vl => "Qwen3VLVideoProcessor",
+            VideoKind::Qwen2Vl => "Qwen2VLVideoProcessor",
         }
     }
 }
@@ -186,6 +204,16 @@ impl VideoConfig {
                 cap_pixels_per_frame: false,
                 max_video_tokens: 768,
             },
+            VideoKind::Qwen2Vl => Self {
+                kind,
+                pixels: PixelConfig::qwen2_vl_video(),
+                fps: 2.0,
+                min_frames: 4,
+                max_frames: 768,
+                sample_frames: false,
+                cap_pixels_per_frame: false,
+                max_video_tokens: 128000,
+            },
         }
     }
 
@@ -198,7 +226,7 @@ impl VideoConfig {
             return Err(Error::unsupported("video processor num_frames (fps sampling only)"));
         }
         let mut c = Self::defaults(kind);
-        c.pixels = c.pixels.overlay(v, false)?;
+        c.pixels = c.pixels.overlay(v, kind == VideoKind::Qwen2Vl)?;
         if let Some(fps) = v.get("fps").and_then(Value::as_f64) {
             c.fps = fps;
         }
@@ -220,16 +248,37 @@ impl VideoConfig {
         Ok(c)
     }
 
-    /// Source frame indices to keep (HF `sample_frames`): `n = trunc(total /
-    /// src_fps * fps)` clamped to `[min_frames, max_frames]` and `total`, then
-    /// `np.linspace(0, total - 1, n).round()` (half to even).
+    /// Source frame indices to keep (HF `sample_frames`).
+    ///
+    /// * `Qwen3Vl`: `n = trunc(total / src_fps * fps)` clamped to
+    ///   `[min_frames, max_frames]` and `total`, then
+    ///   `np.linspace(0, total - 1, n).round()` (half to even).
+    /// * `Qwen2Vl`: `n = total / src_fps * fps` clamped likewise (`max_frames`
+    ///   first floored to a multiple of `Tp`), floored to a multiple of `Tp`,
+    ///   then `torch.arange(0, total, total / n).int()` (f32 values).
     pub fn frame_indices(&self, total: usize, src_fps: f64) -> Vec<usize> {
         if !self.sample_frames {
             return (0..total).collect();
         }
-        let n = (total as f64 / src_fps * self.fps) as usize;
-        let n = n.max(self.min_frames).min(self.max_frames).min(total);
-        linspace_round(total - 1, n)
+        match self.kind {
+            VideoKind::Qwen3Vl => {
+                let n = (total as f64 / src_fps * self.fps) as usize;
+                let n = n.max(self.min_frames).min(self.max_frames).min(total);
+                linspace_round(total - 1, n)
+            }
+            VideoKind::Qwen2Vl => {
+                let tp = self.pixels.patching.temporal_patch_size;
+                let max_frames = (self.max_frames.min(total) / tp * tp) as f64;
+                let n = (total as f64 / src_fps * self.fps).max(self.min_frames as f64).min(max_frames);
+                let n = (n.min(total as f64) / tp as f64).floor() as usize * tp;
+                if n == 0 {
+                    return vec![];
+                }
+                let step = total as f64 / n as f64;
+                let len = (total as f64 / step).ceil() as usize;
+                (0..len).map(|i| (i as f64 * step) as f32 as usize).collect()
+            }
+        }
     }
 
     /// Resized `(height, width)` of `num_frames` sampled frames of size `h x w`.
@@ -237,12 +286,25 @@ impl VideoConfig {
         let px = &self.pixels;
         let factor = px.patching.factor();
         let mut max_pixels = px.max_pixels;
-        if self.cap_pixels_per_frame {
-            let frame_cap = self.max_video_tokens * factor * factor;
-            let per_frame = frame_cap.min(px.max_pixels / num_frames).max((px.min_pixels as f64 * 1.05) as usize);
-            max_pixels = per_frame * num_frames;
+        let floor = (px.min_pixels as f64 * 1.05) as usize;
+        match self.kind {
+            VideoKind::Qwen3Vl => {
+                if self.cap_pixels_per_frame {
+                    let frame_cap = self.max_video_tokens * factor * factor;
+                    let per_frame = frame_cap.min(px.max_pixels / num_frames).max(floor);
+                    max_pixels = per_frame * num_frames;
+                }
+                smart_resize_video(num_frames, h, w, px.patching.temporal_patch_size, factor, px.min_pixels, max_pixels)
+            }
+            VideoKind::Qwen2Vl => {
+                if self.cap_pixels_per_frame {
+                    let total = (self.max_video_tokens as f64 * (factor * factor) as f64 * 0.9) as usize;
+                    let per_frame = total * px.patching.temporal_patch_size / num_frames.max(1);
+                    max_pixels = max_pixels.min(per_frame).max(floor);
+                }
+                smart_resize_image(h, w, factor, px.min_pixels, max_pixels)
+            }
         }
-        smart_resize_video(num_frames, h, w, px.patching.temporal_patch_size, factor, px.min_pixels, max_pixels)
     }
 }
 
@@ -409,6 +471,8 @@ impl QwenVlProcessor {
             None => None,
             Some(kind) => {
                 let path = dir.join("video_preprocessor_config.json");
+                // HF falls back to `preprocessor_config.json` (e.g. its
+                // `min_pixels`/`max_pixels`) when there is no video config.
                 let json = if path.exists() { read_json(&path)? } else { image_json.clone() };
                 Some(VideoConfig::from_json(kind, &json)?)
             }
@@ -429,10 +493,7 @@ impl QwenVlProcessor {
     pub fn process_image(&self, img: &RgbImage) -> Result<ProcessedMedia> {
         let resized = self.resize_image(img)?;
         let (data, grid) = patchify(&[&resized], self.image.patching, &self.image_norm)?;
-        Ok(ProcessedMedia {
-            input: MediaInput { meta: MediaMeta { modality: Modality::Image, grid }, data },
-            times: vec![],
-        })
+        Ok(ProcessedMedia::new(MediaInput { meta: MediaMeta { modality: Modality::Image, grid }, data }, vec![]))
     }
 
     fn video_config(&self) -> Result<(&VideoConfig, &Normalizer)> {
@@ -455,14 +516,19 @@ impl QwenVlProcessor {
         Ok((indices, frames))
     }
 
+    /// Process the frames of `video` (its soundtrack, if any, is the
+    /// caller's: see [`MediaProcessor::process`]).
     pub fn process_video(&self, video: &Video) -> Result<ProcessedMedia> {
         let (cfg, norm) = self.video_config()?;
         let (indices, frames) = self.resize_video(video)?;
         let refs: Vec<&RgbImage> = frames.iter().collect();
         let (data, grid) = patchify(&refs, cfg.pixels.patching, norm)?;
-        let times = timestamps(&indices, video.fps, cfg.pixels.patching.temporal_patch_size);
-        debug_assert_eq!(times.len(), grid[0]);
-        Ok(ProcessedMedia { input: MediaInput { meta: MediaMeta { modality: Modality::Video, grid }, data }, times })
+        let times = match cfg.kind {
+            VideoKind::Qwen3Vl => timestamps(&indices, video.fps, cfg.pixels.patching.temporal_patch_size),
+            VideoKind::Qwen2Vl => vec![],
+        };
+        debug_assert!(times.is_empty() || times.len() == grid[0]);
+        Ok(ProcessedMedia::new(MediaInput { meta: MediaMeta { modality: Modality::Video, grid }, data }, times))
     }
 }
 
@@ -474,7 +540,9 @@ impl MediaProcessor for QwenVlProcessor {
     fn process(&self, media: &Media) -> Result<ProcessedMedia> {
         match media {
             Media::Image(img) => self.process_image(img),
+            Media::Video(v) if v.audio.is_some() => Err(Error::unsupported("video soundtracks in this model family")),
             Media::Video(v) => self.process_video(v),
+            Media::Audio(_) => Err(Error::unsupported("audio input in this model family")),
         }
     }
 }

@@ -9,7 +9,7 @@
 //! * `GET /health`, `GET /metrics` (Prometheus text), `GET /version`.
 //!
 //! Requests are fail-closed: sampling features the engine does not implement
-//! (penalties, structured output, forced tool choice, audio) are rejected
+//! (penalties, structured output, forced tool choice, audio output) are rejected
 //! with 400 instead of being ignored, and the token accounting contract of
 //! [`generate`] turns any engine/server disagreement into a 500.
 //!

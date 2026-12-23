@@ -5,8 +5,12 @@
 //! time so a failure names its stage:
 //! * `image/<case>/<backend>`, `video/<case>`: [`MediaProcessor`] patch grid,
 //!   pixel values (sha256 of the f32 bytes) and video timestamps;
+//! * `audio/<case>` (Qwen2.5-Omni): WAV decode + Whisper log-mel features,
+//!   frame count exact, values within [`LOG_MEL`] of HF (`audio.safetensors`);
 //! * `chat/<case>/rendered`: [`ChatTemplate`] text;
-//! * `chat/<case>/expanded`: [`PromptExpander`] on HF's rendered text;
+//! * `chat/<case>/expanded`: [`PromptExpander`] on HF's rendered text (media
+//!   refs `video:<v>+audio:<a>` are a video with its soundtrack,
+//!   `use_audio_in_video`);
 //! * `chat/<case>/ids`: tokenizer on HF's expanded text.
 //!
 //! When the fixture checkpoint is available locally (its `tokenizer.json`),
@@ -16,22 +20,29 @@
 //! * `chat/<case>/prepared`: `Processor::prepare` (raw messages + media ->
 //!   ids) with the family's `chat_format` on the checkpoint.
 //!
+//! The fixture's `MANIFEST.json` names the family (`qwen3_vl` or
+//! `qwen2_5_omni`), which picks the components.
+//!
 //! Intermediate media stages (resize kernels, decode, resized frames, frame
 //! indices) are covered by `archon-media`'s own tests. [`Subject`] swaps
 //! components, which is how `tests/flaws.rs` proves the checks have teeth.
 
 use std::path::{Path, PathBuf};
 
-use archon_core::{Error, HostTensor, Media, MediaProcessor, Modality, ProcessedMedia, Result, RgbImage, Video};
-use archon_media::ImageBackend;
+use archon_core::{
+    Audio, Error, HostTensor, Media, MediaProcessor, Modality, ProcessedMedia, Result, RgbImage, SafetensorsStore,
+    Video,
+};
 use archon_media::qwen_vl::{QwenVlProcessor, VideoKind};
+use archon_media::{ImageBackend, WhisperFeatureExtractor};
+use archon_models::qwen2_5_omni::{self as omni, processor::OmniMedia};
 use archon_models::qwen3_vl::processor::{self as qwen3_vl, Expander};
 use archon_models::{Processor, ProcessorOptions};
 use archon_tokenizer::{ChatTemplate, PromptExpander, RenderOptions, Tokenizer};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::model::CheckpointRef;
+use crate::model::{CheckpointRef, read_f32};
 use crate::{Report, Tol};
 
 /// The components under test, built per case from the fixture's processor
@@ -48,6 +59,16 @@ pub trait Subject {
     fn expander(&self, p: &QwenVlProcessor) -> Box<dyn PromptExpander> {
         Box::new(Expander::new(p))
     }
+
+    /// Audio features (Qwen2.5-Omni).
+    fn audio(&self, fe: WhisperFeatureExtractor) -> Box<dyn MediaProcessor> {
+        Box::new(fe)
+    }
+
+    /// Qwen2.5-Omni placeholder expansion.
+    fn omni_expander(&self, e: omni::processor::Expander) -> Box<dyn PromptExpander> {
+        Box::new(e)
+    }
 }
 
 /// archon's own processor.
@@ -61,25 +82,37 @@ pub fn check_fixture(dir: impl AsRef<Path>) -> Result<Report> {
 
 const EXACT: Tol = Tol::new(0.0, 0.0);
 
+/// Log-mel features: HF computes the STFT in f32 torch, archon in f64.
+pub const LOG_MEL: Tol = Tol::new(1e-4, 0.0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    Qwen3Vl,
+    Qwen25Omni,
+}
+
 pub fn check(dir: &Path, subject: &dyn Subject) -> Result<Report> {
     let manifest = read_json(&dir.join("MANIFEST.json"))?;
     let family = manifest["family"].as_str().unwrap_or_default();
-    if family != "qwen3_vl" {
-        return Err(Error::unsupported(format!("processor fixture family {family:?}")));
-    }
+    let (kind, modalities) = match family {
+        "qwen3_vl" => (Family::Qwen3Vl, &[Modality::Image, Modality::Video][..]),
+        "qwen2_5_omni" => (Family::Qwen25Omni, &[Modality::Image, Modality::Video, Modality::Audio][..]),
+        _ => return Err(Error::unsupported(format!("processor fixture family {family:?}"))),
+    };
     let checkpoint: Option<CheckpointRef> = serde_json::from_value(manifest["checkpoint"].clone()).ok();
     let ckpt = checkpoint.and_then(|c| c.locate("tokenizer.json"));
     let ckpt = ckpt.map(|dir| Tokenizer::from_dir(&dir).map(|tok| (dir, tok))).transpose()?;
     let name = dir.file_name().unwrap_or_default().to_string_lossy();
     let skipped = if ckpt.is_some() { "" } else { " (ids skipped: checkpoint tokenizer.json not found)" };
     let mut report = Report::new(format!("processor {name}{skipped}"));
-    let f = Fixture { dir: dir.to_path_buf(), cases: read_json(&dir.join("cases.json"))? };
+    let f = Fixture::open(dir, kind)?;
     f.images(subject, &mut report)?;
     f.videos(subject, &mut report)?;
+    f.audios(subject, &mut report)?;
     if let Some((ckpt, _)) = &ckpt {
         let loaded = archon_models::load_processor(ckpt, &ProcessorOptions::default());
         let why = match loaded {
-            Ok(p) if p.media().modalities() == [Modality::Image, Modality::Video] => None,
+            Ok(p) if p.media().modalities() == modalities => None,
             Ok(p) => Some(format!("modalities {:?}", p.media().modalities())),
             Err(e) => Some(e.to_string()),
         };
@@ -96,9 +129,22 @@ pub fn check(dir: &Path, subject: &dyn Subject) -> Result<Report> {
 struct Fixture {
     dir: PathBuf,
     cases: Value,
+    family: Family,
+    /// Qwen2.5-Omni: `processor/config.json` (interleave parameters).
+    omni: Option<omni::Config>,
 }
 
 impl Fixture {
+    fn open(dir: &Path, family: Family) -> Result<Self> {
+        let omni = match family {
+            Family::Qwen3Vl => None,
+            Family::Qwen25Omni => {
+                Some(omni::Config::parse(&std::fs::read_to_string(dir.join("processor/config.json"))?)?)
+            }
+        };
+        Ok(Self { dir: dir.to_path_buf(), cases: read_json(&dir.join("cases.json"))?, family, omni })
+    }
+
     fn list(&self, kind: &str) -> &[Value] {
         self.cases[kind].as_array().map_or(&[], Vec::as_slice)
     }
@@ -108,8 +154,37 @@ impl Fixture {
         found.ok_or_else(|| Error::config(format!("no {kind} case {name:?}")))
     }
 
+    /// A chat's `kind:name` media ref. Chats run HF's default (torchvision)
+    /// image backend.
+    fn find_ref<'a>(&'a self, r: &'a str) -> Result<(&'a str, &'a Value)> {
+        let (kind, id) = r.split_once(':').ok_or_else(|| Error::config(format!("media ref {r}")))?;
+        let found = self
+            .list(&format!("{kind}s"))
+            .iter()
+            .find(|c| c["name"] == id && c["backend"].as_str().is_none_or(|b| b == "torchvision"));
+        Ok((kind, found.ok_or_else(|| Error::config(format!("no {kind} case {id:?}")))?))
+    }
+
     fn processor(&self, backend: ImageBackend) -> Result<QwenVlProcessor> {
-        QwenVlProcessor::from_dir(self.dir.join("processor"), Some(VideoKind::Qwen3Vl), backend)
+        let dir = self.dir.join("processor");
+        match self.family {
+            Family::Qwen3Vl => QwenVlProcessor::from_dir(dir, Some(VideoKind::Qwen3Vl), backend),
+            Family::Qwen25Omni => omni::processor::vision_processor(&dir, backend),
+        }
+    }
+
+    /// The case's audio features: the fixture's extractor with the case's
+    /// `max_length` (HF `truncation=True` to that many samples).
+    fn audio_processor(&self, case: &Value) -> Result<WhisperFeatureExtractor> {
+        let mut fe = omni::processor::audio_processor(&self.dir.join("processor"))?;
+        if let Some(n) = case["kwargs"].get("max_length") {
+            fe.n_samples = usize(n)?;
+        }
+        Ok(fe)
+    }
+
+    fn audio(&self, case: &Value) -> Result<Audio> {
+        archon_media::load_wav(self.dir.join("media").join(str(&case["wav"])?))
     }
 
     fn image(&self, file: &Value) -> Result<RgbImage> {
@@ -147,7 +222,7 @@ impl Fixture {
     fn videos(&self, subject: &dyn Subject, report: &mut Report) -> Result<()> {
         for case in self.list("videos") {
             let mut p = self.processor(ImageBackend::Torchvision)?;
-            let cfg = p.video.as_mut().expect("qwen3_vl has a video config");
+            let cfg = p.video.as_mut().ok_or_else(|| Error::config("processor without a video config"))?;
             cfg.sample_frames = case["sample"].as_bool().unwrap_or(true);
             if let Some(cap) = case["kwargs"].get("cap_pixels_per_frame") {
                 cfg.cap_pixels_per_frame = cap.as_bool().unwrap_or(false);
@@ -157,6 +232,21 @@ impl Fixture {
             }
             let out = subject.media(p).process(&Media::Video(self.video(case)?));
             check_media(report, &format!("video/{}", str(&case["name"])?), out, case, true);
+        }
+        Ok(())
+    }
+
+    fn audios(&self, subject: &dyn Subject, report: &mut Report) -> Result<()> {
+        let cases = self.list("audios");
+        if cases.is_empty() {
+            return Ok(());
+        }
+        let store = SafetensorsStore::open(self.dir.join("audio.safetensors"))?;
+        for case in cases {
+            let name = str(&case["name"])?;
+            let out = subject.audio(self.audio_processor(case)?).process(&Media::Audio(self.audio(case)?));
+            let (_, want) = read_f32(&store, name)?;
+            check_audio(report, &format!("audio/{name}"), out, case, &want);
         }
         Ok(())
     }
@@ -173,24 +263,38 @@ impl Fixture {
             let mut sample = None;
             let mut items = vec![];
             for r in case["media"].as_array().map_or(&[][..], Vec::as_slice) {
-                let (kind, id) = str(r)?.split_once(':').ok_or_else(|| Error::config(format!("media ref {r}")))?;
-                let c = self.find(&format!("{kind}s"), id)?;
-                items.push(if kind == "image" {
-                    Media::Image(self.image(&c["input"])?)
-                } else {
-                    sample = c["sample"].as_bool();
-                    Media::Video(self.video(c)?)
+                let (video, track) = match str(r)?.split_once('+') {
+                    Some((v, a)) => (v, Some(a)),
+                    None => (str(r)?, None),
+                };
+                let (kind, c) = self.find_ref(video)?;
+                items.push(match kind {
+                    "image" => Media::Image(self.image(&c["input"])?),
+                    "audio" => Media::Audio(self.audio(c)?),
+                    _ => {
+                        sample = c["sample"].as_bool();
+                        let v = self.video(c)?;
+                        match track.map(|a| self.find_ref(a)) {
+                            None => Media::Video(v),
+                            Some(Ok(("audio", a))) => Media::Video(v.with_audio(self.audio(a)?)),
+                            Some(_) => return Err(Error::config(format!("media ref {r}: soundtrack is not audio"))),
+                        }
+                    }
                 });
             }
             let mut p = self.processor(ImageBackend::Torchvision)?;
             if let (Some(s), Some(v)) = (sample, p.video.as_mut()) {
                 v.sample_frames = s;
             }
-            let expander = subject.expander(&p);
-            let expanded = subject
-                .media(p.clone())
-                .process_all(&items)
-                .and_then(|media| expander.expand(str(&case["rendered"])?, &media));
+            let (media, expander): (Box<dyn MediaProcessor>, Box<dyn PromptExpander>) = match &self.omni {
+                None => (subject.media(p.clone()), subject.expander(&p)),
+                Some(cfg) => {
+                    let audio = subject.audio(omni::processor::audio_processor(&self.dir.join("processor"))?);
+                    let media = Box::new(OmniMedia::new(subject.media(p.clone()), audio));
+                    (media, subject.omni_expander(omni::processor::Expander::new(cfg)))
+                }
+            };
+            let expanded = media.process_all(&items).and_then(|media| expander.expand(str(&case["rendered"])?, &media));
             check_text(report, &format!("{name}/expanded"), expanded, str(&case["expanded"])?);
 
             if let Some((dir, tok)) = ckpt {
@@ -202,8 +306,13 @@ impl Fixture {
                     .map(|x| x as u32)
                     .collect();
                 check_ids(report, &format!("{name}/ids"), tok.encode(str(&case["expanded"])?), &want);
-                let prepared = qwen3_vl::chat_format(dir, &p)
-                    .and_then(|chat| Processor::new(p, chat).prepare(&case["messages"], &opts, &items));
+                let prepared = match self.family {
+                    Family::Qwen3Vl => qwen3_vl::chat_format(dir, &p)
+                        .and_then(|chat| Processor::new(p, chat).prepare(&case["messages"], &opts, &items)),
+                    // The checkpoint's own processor: production frame sampling (`AutoSample`).
+                    Family::Qwen25Omni => archon_models::load_processor(dir, &ProcessorOptions::default())
+                        .and_then(|proc| proc.prepare(&case["messages"], &opts, &items)),
+                };
                 check_ids(report, &format!("{name}/prepared"), prepared.map(|p| p.ids), &want);
             }
         }
@@ -232,6 +341,24 @@ fn check_media(report: &mut Report, name: &str, out: Result<ProcessedMedia>, cas
         return report.pass(name, 0.0, EXACT);
     };
     report.fail(name, f32::INFINITY, EXACT, why)
+}
+
+fn check_audio(report: &mut Report, name: &str, out: Result<ProcessedMedia>, case: &Value, want: &[f32]) {
+    let out = match out {
+        Ok(out) => out,
+        Err(e) => return report.fail(name, f32::INFINITY, LOG_MEL, e.to_string()),
+    };
+    let grid = out.input.meta.grid.to_vec();
+    let why = if out.input.meta.modality != Modality::Audio {
+        format!("modality {:?}", out.input.meta.modality)
+    } else if Some(grid.clone()) != usizes(&case["grid"]) {
+        format!("grid {grid:?} vs {}", case["grid"])
+    } else if Some(out.input.data.shape.clone()) != usizes(&case["pixel_values_shape"]) {
+        format!("features shape {:?} vs {}", out.input.data.shape, case["pixel_values_shape"])
+    } else {
+        return report.compare(name, &out.input.data.data, want, LOG_MEL);
+    };
+    report.fail(name, f32::INFINITY, LOG_MEL, why)
 }
 
 fn check_ids(report: &mut Report, name: &str, got: Result<Vec<u32>>, want: &[u32]) {
@@ -278,23 +405,27 @@ pub struct RequestInputs {
     pub media: Vec<([usize; 3], String)>,
 }
 
+/// A video with a soundtrack (`video:<v>+audio:<a>`) is two items, the
+/// video then its audio.
 pub fn request_inputs(dir: &Path, chat: &str) -> Result<RequestInputs> {
-    let f = Fixture { dir: dir.to_path_buf(), cases: read_json(&dir.join("cases.json"))? };
+    let f = Fixture {
+        dir: dir.to_path_buf(),
+        cases: read_json(&dir.join("cases.json"))?,
+        family: Family::Qwen3Vl,
+        omni: None,
+    };
     let case = f.find("chats", chat)?;
     let ids = case["input_ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(|x| x as u32).collect();
     let mut media = vec![];
     for r in case["media"].as_array().map_or(&[][..], Vec::as_slice) {
-        let (kind, id) = str(r)?.split_once(':').ok_or_else(|| Error::config(format!("media ref {r}")))?;
-        // Chats run HF's default (torchvision) image backend.
-        let found = f
-            .list(&format!("{kind}s"))
-            .iter()
-            .find(|c| c["name"] == id && c["backend"].as_str().is_none_or(|b| b == "torchvision"));
-        let c = found.ok_or_else(|| Error::config(format!("no {kind} case {id:?}")))?;
-        let grid = usizes(&c["grid"])
-            .and_then(|g| <[usize; 3]>::try_from(g).ok())
-            .ok_or_else(|| Error::config(format!("{id}: grid")))?;
-        media.push((grid, str(&c["pixel_values_sha256"])?.to_string()));
+        for r in str(r)?.split('+') {
+            let (_, c) = f.find_ref(r)?;
+            let id = &c["name"];
+            let grid = usizes(&c["grid"])
+                .and_then(|g| <[usize; 3]>::try_from(g).ok())
+                .ok_or_else(|| Error::config(format!("{id}: grid")))?;
+            media.push((grid, str(&c["pixel_values_sha256"])?.to_string()));
+        }
     }
     Ok(RequestInputs { ids, media })
 }
@@ -341,7 +472,7 @@ mod tests {
     fn request_inputs_use_chat_backend() {
         let dir = crate::fixture_dir("processor/qwen3-vl");
         let req = request_inputs(&dir, "image").unwrap();
-        let f = Fixture { cases: read_json(&dir.join("cases.json")).unwrap(), dir };
+        let f = Fixture::open(&dir, Family::Qwen3Vl).unwrap();
         let sha = |backend: &str| {
             let c = f.list("images").iter().find(|c| c["name"] == "a" && c["backend"] == backend).unwrap();
             c["pixel_values_sha256"].as_str().unwrap().to_string()
@@ -349,5 +480,13 @@ mod tests {
         assert_eq!(req.ids.len(), 84);
         assert_eq!(req.media, vec![([1, 14, 20], sha("torchvision"))]);
         assert_ne!(sha("torchvision"), sha("pil"));
+    }
+
+    #[test]
+    fn request_inputs_split_soundtrack() {
+        let dir = crate::fixture_dir("processor/qwen2.5-omni");
+        let req = request_inputs(&dir, "video_audio").unwrap();
+        let grids: Vec<[usize; 3]> = req.media.iter().map(|m| m.0).collect();
+        assert_eq!(grids, [[3, 20, 28], [1200, 1, 1]]);
     }
 }

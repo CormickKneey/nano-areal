@@ -36,6 +36,23 @@ fn reference_train_suite_is_exact() {
     report.assert_ok();
 }
 
+/// Audio and interleaved video+audio prompts: LoRA gradients and on-policy
+/// exactness through the Omni towers.
+#[test]
+fn grad_reference_lora_gradients_qwen2_5_omni() {
+    let report = grad::check_model::<Reference>(fixture_dir("tiny-qwen2.5-omni")).expect("grad run");
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
+#[test]
+fn reference_train_suite_is_exact_qwen2_5_omni() {
+    let report = train::check_fixture::<Reference>(fixture_dir("tiny-qwen2.5-omni"), &train::Settings::new(true))
+        .expect("train run");
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
 /// A job typed for another backend than the engine's is dropped, not run.
 #[test]
 fn engine_job_for_another_backend_fails() {

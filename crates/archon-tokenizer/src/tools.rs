@@ -34,6 +34,20 @@ pub trait ToolParser: Send + Sync {
     }
 }
 
+/// For templates without tool support: the generation is all content.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoToolParser;
+
+impl ToolParser for NoToolParser {
+    fn name(&self) -> &'static str {
+        "none"
+    }
+
+    fn parse(&self, text: &str) -> ParsedOutput {
+        ParsedOutput { content: text.to_string(), tool_calls: vec![] }
+    }
+}
+
 /// Hermes/Qwen format: `<tool_call>\n{"name": ..., "arguments": {...}}\n</tool_call>`
 /// blocks; content is the text before the first block (trimmed).
 #[derive(Clone, Copy, Debug, Default)]

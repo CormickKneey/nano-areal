@@ -1,6 +1,7 @@
 //! The MLX backend against `archon-reference` (operator suite), its paged KV
 //! store against the dense one (kv suite), and against the HF golden fixtures
-//! (model suite).
+//! (model suite). Fixture-level suites run on `tiny-qwen3-vl` and
+//! `tiny-qwen2.5-omni`.
 
 use archon_conformance::backend::{self, Case, Input, Mask, Op, tol_for};
 use archon_conformance::{Rng, engine, fixture_dir, kv, model};
@@ -56,6 +57,13 @@ fn mlx_matches_hf_tiny_qwen3_vl() {
     report.assert_ok();
 }
 
+#[test]
+fn mlx_matches_hf_tiny_qwen2_5_omni() {
+    let report = model::check_fixture::<Mlx>(fixture_dir("tiny-qwen2.5-omni")).expect("fixture run");
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
 /// MLX picks kernels by batch shape, so the engine matches the solo oracle
 /// within the fixture's logits tolerance (near-ties may flip) rather than
 /// bit for bit.
@@ -63,6 +71,14 @@ fn mlx_matches_hf_tiny_qwen3_vl() {
 fn mlx_engine_suite() {
     let report =
         engine::check_fixture::<Mlx>(fixture_dir("tiny-qwen3-vl"), &engine::Settings::new(false)).expect("engine run");
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
+#[test]
+fn mlx_engine_suite_qwen2_5_omni() {
+    let report = engine::check_fixture::<Mlx>(fixture_dir("tiny-qwen2.5-omni"), &engine::Settings::new(false))
+        .expect("engine run");
     println!("{}", report.details());
     report.assert_ok();
 }
@@ -90,6 +106,13 @@ fn grad_mlx_lora_gradients() {
     report.assert_ok();
 }
 
+#[test]
+fn grad_mlx_lora_gradients_qwen2_5_omni() {
+    let report = archon_conformance::grad::check_model::<Mlx>(fixture_dir("tiny-qwen2.5-omni")).expect("grad run");
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
 /// Trainer logprobs match the engine's within tolerance (MLX picks kernels by
 /// shape, so not bit for bit).
 #[test]
@@ -101,12 +124,30 @@ fn mlx_train_suite() {
     report.assert_ok();
 }
 
+#[test]
+fn mlx_train_suite_qwen2_5_omni() {
+    let settings = archon_conformance::train::Settings::new(false);
+    let report = archon_conformance::train::check_fixture::<Mlx>(fixture_dir("tiny-qwen2.5-omni"), &settings)
+        .expect("train run");
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
 /// The RL runtime on MLX: on-policy within tolerance, bounded staleness,
 /// learning (not bit-reproducible: MLX picks kernels by shape).
 #[test]
 fn mlx_rl_suite() {
     let settings = archon_conformance::rl::Settings::new(false);
     let report = archon_conformance::rl::check_fixture::<Mlx>(fixture_dir("tiny-qwen3-vl"), &settings).expect("rl run");
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
+#[test]
+fn mlx_rl_suite_qwen2_5_omni() {
+    let settings = archon_conformance::rl::Settings::new(false);
+    let report =
+        archon_conformance::rl::check_fixture::<Mlx>(fixture_dir("tiny-qwen2.5-omni"), &settings).expect("rl run");
     println!("{}", report.details());
     report.assert_ok();
 }

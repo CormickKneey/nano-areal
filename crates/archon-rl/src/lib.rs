@@ -31,7 +31,7 @@ pub use env::{
     BoxFuture, Detokenize, Environment, Eval, Evaluator, RolloutCtx, SingleTurn, SingleTurnEval, Task, Tasks,
 };
 pub use episode::{EpisodeBuilder, EpisodeRecorder};
-pub use reward::{ChoiceMatch, NumberMatch, Reward, Scored, answer_tag};
+pub use reward::{ChoiceMatch, NumberMatch, Reward, Scored, answer_tag, choice_letter};
 pub use runner::{RunConfig, RunSummary, StepMetrics, run};
 pub use store::{MediaDir, TrajectoryLog, load_trajectories};
 pub use trajectory::{Finish, Record, Trajectory, Truncation};

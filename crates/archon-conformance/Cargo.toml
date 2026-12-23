@@ -23,6 +23,7 @@ tokio.workspace = true
 
 [dev-dependencies]
 archon-engine = { workspace = true, features = ["flaws"] }
+archon-models = { workspace = true, features = ["flaws"] }
 archon-train = { workspace = true, features = ["flaws"] }
 archon-rl = { workspace = true, features = ["flaws"] }
 serde_json.workspace = true

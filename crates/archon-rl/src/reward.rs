@@ -75,7 +75,8 @@ impl Reward for NumberMatch {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChoiceMatch;
 
-fn choice_letter(s: &str) -> Option<char> {
+/// The option letter `s` names (`A`, `(b)`, `C. text`), uppercased.
+pub fn choice_letter(s: &str) -> Option<char> {
     let s = s.trim().trim_start_matches(['(', '[']);
     let c = s.chars().next()?.to_ascii_uppercase();
     let next = s.chars().nth(1);

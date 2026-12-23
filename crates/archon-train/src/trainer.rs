@@ -251,7 +251,11 @@ impl<B: Backend> Trainer<B> {
         self.model.layered().expect("checked in new")
     }
 
-    /// Validate `samples` and lay them out.
+    /// Validate `samples` and lay them out: the prompt by the model, the
+    /// completion as text from the prompt's `next_position`, exactly as the
+    /// engine placed the tokens it sampled (some layouts, e.g. Qwen2.5-Omni
+    /// after an interleaved video+audio, continue the prompt's own trailing
+    /// text below `next_position`).
     fn prepare(&self, samples: &[Sample]) -> Result<Vec<SequenceLayout>> {
         samples
             .iter()
@@ -270,7 +274,9 @@ impl<B: Backend> Trainer<B> {
                     )));
                 }
                 let metas: Vec<MediaMeta> = s.media.iter().map(|m| m.input.meta).collect();
-                self.model.layout(&s.tokens, &metas)
+                let mut layout = self.model.layout(&s.tokens[..s.prompt_len], &metas)?;
+                layout.push_text(c);
+                Ok(layout)
             })
             .collect()
     }

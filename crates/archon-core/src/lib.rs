@@ -37,7 +37,7 @@ pub use backend::{AttnMask, Backend, BinaryOp, ReduceOp, UnaryOp};
 pub use dtype::DType;
 pub use error::{Error, Result};
 pub use host::{HostData, HostTensor};
-pub use media::{Media, MediaProcessor, ProcessedMedia, RgbImage, Video};
+pub use media::{Audio, Media, MediaProcessor, ProcessedMedia, RgbImage, Video};
 pub use model::{
     LogitsRows, MediaEmbedding, MediaInput, MediaMeta, MediaSpan, Modality, Model, ModelSpec, SeqChunk, SequenceLayout,
     SpecialTokens, forward_step,

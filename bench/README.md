@@ -112,7 +112,7 @@ q_len 1；36 次调用一起 eval、取 5 轮平均（GPU 先预热）。复现�
 split-KV 留给 M1.6。
 
 
-## M1 验收：archon（M1.6，2026-12-24）
+## M1 验收：archon（M1.6，2026-12-23）
 
 同一台机器（M5 Pro 24 GB，共享）、同一语料与命令（上文协议），`archon serve --max-num-seqs 8`
 （默认 `--kv-cache-gib 2 --max-batched-tokens 2048 --max-encoder-tokens 2048 --mlx-cache-gib 1`）。
@@ -166,7 +166,7 @@ HF_HUB_OFFLINE=1 ./target/release/archon bench engine --model mlx-community/Qwen
   --concurrency 1,4,8 --max-tokens 256 --temperature 0
 ```
 
-## M2 验收：一次训练 update（2026-12-25）
+## M2 验收：一次训练 update（2026-12-23）
 
 `archon bench train`：在 `Grad<Mlx>` 上对同一份 4bit 基座做 QLoRA（rank 16，q/k/v/o/gate/up/down，
 33.0M 参数，f32 因子 + AdamW），GRPO 损失 + KL 0.01（参考 = 不挂 adapter 的同一基座前向），
@@ -214,7 +214,7 @@ HF_HUB_OFFLINE=1 ./target/release/archon bench train --model mlx-community/Qwen3
 # 分规则剖析：--sequences 6 --steps 1 --profile
 ```
 
-## M3 验收：CLEVR-count GRPO（2026-12-26）
+## M3 验收：CLEVR-count GRPO（2026-12-23）
 
 `archon rl`：真实 `mlx-community/Qwen3-VL-4B-Instruct-4bit`，训练集
 `BUAADreamer/clevr_count_70k` 的 `train-00000-of-00021.parquet`（前 1024 行），held-out =
@@ -255,7 +255,7 @@ HF_HUB_OFFLINE=1 ./target/release/archon rl --model mlx-community/Qwen3-VL-4B-In
   --out bench/results/m3/clevr
 ```
 
-## M4 验收：mini-skydive 在线 RL（2026-12-27）
+## M4 验收：mini-skydive 在线 RL（2026-12-23）
 
 `mini-skydive train`：真实 `mlx-community/Qwen3-VL-4B-Instruct-4bit`，确定性模拟器（8 人、3 回合，7 个
 seed 决定的 bot），prompt = v0.2 系统提示 + 448x256 合成关键帧（112 个视觉 token）+ 状态/合法动作菜单（平均约 500 token，
@@ -329,3 +329,75 @@ lr 2e-5、温度 1.0、`max_tokens` 96、η = 1。评测 = 固定 seed 1000000..
 注：本机 EDR 会拦截新编译的 release 二进制（启动即 SIGKILL），M4 全部用 dev 构建跑。MLX 固定按 Release
 编译、依赖 crate 为 opt-level 3，只有 workspace 自身是 opt-level 1（预处理、模板渲染、调度），所以上面的
 延迟略偏保守。
+
+## M5 验收：omni-rl 全模态 GRPO（2026-12-23）
+
+`omni-rl train`：真实 `Qwen/Qwen2.5-Omni-3B`（bf16，只加载 thinker），确定性合成的 AV-QA 四选一（`count` / `pitch`
+音频，`sync` 视频 + 音轨；随机水平 0.25），prompt 由 checkpoint 自己的处理器渲染（count/pitch 89–139 token，
+sync ~995 token）。QLoRA rank 16、GRPO、η = 1、`max_tokens` 192、截断给 0 奖励、`micro_batch_tokens` 4096。
+每 5 版在测试 seed 上 greedy 评测 96 题（每题型 32），末版再评测 384 题（每题型 128）。
+原始结果：`bench/results/m5/omni-grpo{,-t07,-rot}/`（`run.json`、`config.json`、`metrics.jsonl`、`evals.jsonl`；
+轨迹与 adapter 不入库，下面的训练选项统计来自本地 `trajectories.jsonl`）、`bench/results/m5/eval-{base,grpo-v20,t07-v30,rot-v30}-384.json`。
+
+| run | 配置 | 步数 | 96 题 held-out v0 → 末版（峰值） | 384 题末版 | 墙钟 | 每步 (s) | backward (s) | 峰值 |
+|---|---|---:|---|---:|---:|---:|---:|---:|
+| 1 | 8 组 × 8、T 1.0、lr 4e-5、无 KL、选项固定 | 20 | 0.312 → 0.375（v15 0.406） | 0.354 | 1742 s | 68–86 | 43–57 | 19.3 GB |
+| 2 | 同上，T 0.7 | 30 | 0.302 → 0.385（v5/v25 0.396） | 0.422 | 2538 s | 55–101 | 37–66 | 19.6 GB |
+| 3（默认） | 16 组 × 4、T 0.7、lr 2e-5、KL 0.02、**组内选项轮换** | 30 | 0.302 → **0.396**（逐版不降） | 0.380 | 2155 s | 54–78 | 29–43 | 20.2 GB |
+
+基座 384 题 0.333。每步与 backward 是 5 步平均的范围；run 3 已用 M6 的融合注意力反向（见 M6 节），
+且多了 KL 参考前向，与 run 1/2 的耗时不能直接比。三次运行训练都从不等数据（wait 0），没有组被丢弃；
+behavior vs 训练端 MAE 0.019–0.032，ratio 0.996–1.005。
+
+384 题逐题型（括号里是减去“只靠位置”的随机水平 Σ p(选 X)·p(答案 = X) 后剩下的，位置偏好拿不到它）：
+
+| | count | pitch | sync | sync 格式率 | count 选 A/B/C/D | pitch 选 A/B/C/D | sync 选 A/B/C/D |
+|---|---|---|---|---:|---|---|---|
+| 标准答案 | | | | | 28/38/32/30 | 44/32/24/28 | 40/33/27/28 |
+| 基座 | 0.539（+0.29） | 0.336（+0.08） | 0.125（−0.01） | 0.60 | 58/39/23/8 | 32/27/19/50 | 2/7/33/35 |
+| run 1 v20 | 0.406（+0.17） | 0.336（−0.01） | 0.320（+0.01） | 1.00 | 94/22/8/4 | **126/2/0/0** | **124/2/1/1** |
+| run 2 v30 | 0.586（+0.34） | 0.344（+0.05） | 0.336（+0.06） | 1.00 | 53/33/30/12 | 71/32/15/10 | 70/30/25/3 |
+| run 3 v30 | 0.547（+0.30） | 0.289（+0.04） | 0.305（+0.03） | 1.00 | 58/29/28/13 | 27/26/8/67 | 69/18/17/24 |
+
+训练 rollout 的所选字母（每 10 步合计，A/B/C/D/未作答）：
+
+| | 步 1–10 | 步 11–20 | 步 21–30 |
+|---|---|---|---|
+| run 2 pitch（选项固定） | 67/30/14/37/12 | 131/35/12/38/0 | 103/40/21/28/0 |
+| run 2 sync（选项固定） | 70/38/44/42/30 | 109/51/66/58/12 | 72/59/30/39/0 |
+| run 3 pitch（轮换） | 59/42/18/44/25 | 56/70/20/36/6 | 96/55/31/63/3 |
+| run 3 sync（轮换） | 52/51/49/54/54 | 60/60/41/51/20 | 47/50/47/45/3 |
+
+**“reward 越训越低”是什么**：run 1/2 的 held-out 在 v5 之后就平了，之后的起伏都在噪声内（96 题标准误约 0.05），
+训练奖励按 5 步看是 0.31 / 0.30 / 0.38 / 0.25 / 0.44 / 0.35，同样是噪声。真正的问题是策略先学会格式
+（sync 格式率 0.50 → 0.97，早期提升主要来自这里），然后塌到字母 `A`。原因在 GRPO 的组：一旦多数样本都答
+`A`，答案不是 `A` 的组全错、优势全 0，没有任何梯度压低 `A`；答案是 `A` 的组却一直奖励它。run 2 训练 rollout 里
+pitch 答 `A` 的比例从 42%（步 1–10）升到 61%（步 11–20），输出从 35 token 缩到 18 token。run 1 v20 的 pitch / sync
+正确率（43/128、41/128）约等于测试集里答案是 `A` 的题数（44、40），并且把 count 从 0.539 拖到 0.406。框架本身
+没问题：ratio 0.996–1.005、MAE 0.02–0.03，选项打乱是正确的 Fisher–Yates。
+
+**修复**：`Tasks::group` 让一个优势组里的样本各自带 prompt 与答案，AV-QA 用它做组内选项轮换（sample `j` 的选项
+左移 `j mod 4`，媒体共享）。同组 4 条里正确答案在每个字母下各一次，固定答一个字母的优势之和为 0。同时把组改小、
+组数加倍（16 × 4），加 KL 0.02，lr 减半。run 3 训练 rollout 的 sync 选项分布始终均匀；pitch 在步 21–30 有 39%
+答 `A`：轮换让固定字母拿不到净优势，但也不惩罚基座带来的位置偏好，它可以随采样噪声漂移。count 不再退化，held-out
+96 题单调不降，到 0.396。注意 4 条一组时全对 / 全错的组更多（run 3 有 140/480 个组优势全 0，run 2 是 55/240），
+这本身不是塌缩信号。
+
+**还没解决的**：pitch / sync 的训练奖励在随机水平附近（0.24–0.32 / 0.20–0.30），超出位置随机水平的部分只有
+0.03–0.06（1 个标准误内）。30 步、每步 64 条，3B 模型没有学到音高比较与音画对齐。held-out 的提升是格式 +
+greedy 下的字母偏好（模型分不出时 argmax 落在固定位置），不是感知。下一步的方向是课程学习（更大的音程、更长的段）、
+更多步数或更大的组、换 7B。
+
+```sh
+HF_HUB_OFFLINE=1 ./target/debug/omni-rl eval --eval-per-kind 128 --out bench/results/m5/eval-base-384.json
+HF_HUB_OFFLINE=1 ./target/debug/omni-rl train --fixed-options --group-size 8 --groups-per-step 8 --lr 4e-5 \
+  --kl-coef 0 --temperature 1.0 --steps 20 --out bench/results/m5/omni-grpo                 # run 1
+HF_HUB_OFFLINE=1 ./target/debug/omni-rl train --fixed-options --group-size 8 --groups-per-step 8 --lr 4e-5 \
+  --kl-coef 0 --out bench/results/m5/omni-grpo-t07                                          # run 2
+HF_HUB_OFFLINE=1 ./target/debug/omni-rl train --out bench/results/m5/omni-grpo-rot         # run 3（默认）
+HF_HUB_OFFLINE=1 ./target/debug/omni-rl eval --eval-per-kind 128 --adapter bench/results/m5/omni-grpo-rot/adapter \
+  --out bench/results/m5/eval-rot-v30-384.json
+```
+
+注：run 1/2 只保留最后一次存的 adapter（run 1 = v20，run 2 = v30）。release 构建的 `omni-rl` 被本机 EDR 拦截，
+同 M4 用 dev 构建（MLX 与依赖 crate 是优化构建）。

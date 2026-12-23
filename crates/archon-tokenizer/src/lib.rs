@@ -25,7 +25,7 @@ pub use format::{ChatFormat, Prompt};
 pub use minijinja;
 pub use stream::{Detokenizer, StopMatcher, ToolCallSplitter};
 pub use tokenizer::Tokenizer;
-pub use tools::{HermesToolParser, ParsedOutput, ToolCall, ToolParser};
+pub use tools::{HermesToolParser, NoToolParser, ParsedOutput, ToolCall, ToolParser};
 
 /// Expands media placeholders of a rendered prompt.
 ///

@@ -1,0 +1,36 @@
+{
+  "model": "Qwen/Qwen2.5-Omni-3B",
+  "backend": "Mlx",
+  "device": "Apple M5 Pro (applegpu_g17s)",
+  "kinds": [
+    "count",
+    "pitch",
+    "sync"
+  ],
+  "train_tasks": 4096,
+  "eval_per_kind": 32,
+  "synth": {
+    "segment_seconds": 2.0,
+    "fps": 2.0,
+    "frame": [
+      448,
+      224
+    ],
+    "noise": 0.019999999552965164
+  },
+  "prompt": {
+    "system": null,
+    "instruction": "First describe what you hear and see, then answer with the option's letter in <answer> </answer> tags."
+  },
+  "max_tokens": 192,
+  "group_size": 8,
+  "groups_per_step": 8,
+  "temperature": 0.699999988079071,
+  "max_offpolicyness": 1,
+  "loss": "Grpo",
+  "lr": 0.00004,
+  "kl_coef": 0.0,
+  "rank": 16,
+  "micro_batch_tokens": 4096,
+  "seed": 0
+}

@@ -8,17 +8,22 @@
 //! * [`ImageBackend`]: which HF image backend to reproduce (resampler +
 //!   rescale/normalize arithmetic) as a per-channel lookup table.
 //! * [`qwen_vl`]: the Qwen2-VL processor family (`Qwen2VLImageProcessor`,
-//!   `Qwen3VLVideoProcessor`) used by Qwen2/2.5/3-VL and the Omni models.
+//!   `Qwen2VLVideoProcessor`, `Qwen3VLVideoProcessor`) used by Qwen2/2.5/3-VL
+//!   and the Omni models.
+//! * [`audio`]: WAV decoding, resampling and the `WhisperFeatureExtractor`
+//!   log-mel front end (Qwen2-Audio, Qwen2.5-Omni).
 //!
 //! A family whose HF processor follows a different algorithm adds a module
 //! here implementing [`archon_core::MediaProcessor`]; shared steps (decode,
 //! resize, normalize) are reused as is.
 
+pub mod audio;
 pub mod decode;
 pub mod qwen_vl;
 pub mod resize;
 
-pub use archon_core::{Media, MediaProcessor, ProcessedMedia, RgbImage, Video};
+pub use archon_core::{Audio, Media, MediaProcessor, ProcessedMedia, RgbImage, Video};
+pub use audio::{WhisperFeatureExtractor, decode_wav, load_wav, resample};
 pub use decode::{decode_image, load_image};
 pub use resize::{Resampler, resize_bicubic};
 

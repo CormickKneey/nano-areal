@@ -117,6 +117,29 @@ batch`) and once on a `PagedStore` with block size 5 and a shuffled free list
 Measured on tiny-qwen3-vl (M5 Pro): reference 1.1e-5, MLX 1.7e-5,
 MLX primitives-only 1.5e-5 max |logit error|.
 
+**Qwen2.5-Omni thinker** (`qwen2_5_omni`, text + image + video + audio in,
+text out; talker / token2wav not loaded). Media items are images, videos
+(grid `[t, h, w]` patches) and audio clips (grid `[mel_frames, 1, 1]`,
+`(128, frames)` log-mel input; `media_tokens` = HF
+`_get_feat_extract_output_lengths`). A video with its soundtrack
+(`use_audio_in_video`) is two items, the video then its audio, and the
+prompt says so (`<|vision_bos|><|audio_bos|><|VIDEO|>...`). Towers: Qwen2.5-VL
+ViT (window attention, full attention at `fullatt_block_indexes`, window
+permutation applied host-side), Whisper-style audio encoder attending within
+`2 * n_window`-frame chunks, Qwen2 decoder with contiguous-section M-RoPE.
+`layout` = HF `get_rope_index` (TMRoPE: video `t` and audio frames on one
+`position_id_per_seconds` axis; video and soundtrack interleaved in
+`seconds_per_chunk` chunks, every chunk starting from the shared video
+start). HF quirk kept for parity: text after an interleaved video continues
+from the max of the *last chunk* (often audio), which can be below the
+sequence max, while generation (`rope_deltas`) continues from the sequence
+max + 1 = `next_position`. The engine and the trainer therefore lay out the
+prompt and append completions from `next_position` (§2f), which is HF
+`generate`. Fixture `tiny-qwen2.5-omni`: text, image, audio, video,
+video+audio (three chunkings, incl. a soundtrack longer than the video),
+image+audio — 105 checks; reference logits 4.6e-6 / media 2.3e-6, MLX
+6.7e-6 / 2.4e-6, positions exact.
+
 **Real-checkpoint fixtures** (`fixtures/hf/`, gitignored, regenerated
 locally) carry `MANIFEST.checkpoint` and reference a local HF snapshot instead
 of copying weights; the fixture's `config.json` may truncate the text tower.
@@ -155,6 +178,17 @@ greedy decode. Two extra checks per request case:
 | 4-bit vs mlx-vlm, 4 text layers | 1.3e-3 | synthetic `image` | ≤ 6.7e-5 | 32/32 |
 | 4-bit vs mlx-vlm, all 36 layers | 1.3e-2 | `request_two_images` | ≤ 4.7e-4 | 32/32 |
 
+Qwen2.5-Omni-3B (`gen_omni_fixtures.py --checkpoint <snapshot> --layers 4
+--out fixtures/hf/qwen2.5-omni-3b-l4`; full vision and audio towers, f32 HF
+eager): 5 synthetic cases + the processor fixture's image / audio /
+video-with-soundtrack chats (747 prompt tokens, 12 s of audio), 120 checks
+on MLX: media 4.0e-3 (`request_video_audio`, both towers), logits 1.3e-2
+(same case; synthetic cases ≤ 9.0e-4), prefill-last / decode / packed
+≤ 2.8e-4, greedy 24/24. That media error is the oracle's own: against the
+same towers run in float64, HF f32 eager is off by 5.2e-3 (video) / 3.7e-3
+(audio, one 2 s chunk; the others ≤ 7e-4) and MLX by 1.2e-3 / 2.9e-4. HF
+eager vs HF sdpa alone differ by 7.7e-4 (media) / 1.8e-3 (logits).
+
 The worst rows are always media-placeholder rows (whose logits are never
 sampled), as isolated outliers: on the 36-layer two-image request one row
 reaches 1.3e-2 and the next worst 4.5e-3, while every non-media row stays
@@ -175,7 +209,9 @@ needs no config). `archon_models::check_quantization` rejects
 `quant_method` (AWQ/GPTQ) and non-affine `mode` at load. Qwen3-VL detects the
 mlx-community dialect (`language_model.model.*`, `vision_tower.*`,
 channels-last patch conv); `tests/reference.rs` loads the tiny fixture
-rewritten into that dialect and must pass §2 unchanged.
+rewritten into that dialect and must pass §2 unchanged. Qwen2.5-Omni reads
+the thinker under `thinker.` in full checkpoints (unprefixed in thinker-only
+ones) and never touches `talker.*` / `token2wav.*`.
 
 ## 2b. Request processor contract (`archon_models::Processor`)
 
@@ -211,6 +247,26 @@ transformers 5.27) — no tolerance:
   `grid.prod() / merge²` `<|image_pad|>`. archon **fails closed** where HF is
   lenient: a placeholder count, order or modality that does not match the
   media is an error (HF leaves unmatched placeholders as text).
+- **Audio** (Qwen2.5-Omni, `archon_media::audio`): WAV decode (PCM 8/16/24/32,
+  IEEE float 32/64, `WAVE_FORMAT_EXTENSIBLE`; channels averaged to mono),
+  clips at another rate resampled to 16 kHz (`torchaudio` windowed-sinc
+  defaults; fixtures are 16 kHz so parity does not depend on it), then HF
+  `WhisperFeatureExtractor`: truncate/pad to `n_samples`, periodic Hann,
+  reflect-padded centered STFT (`n_fft` 400, hop 160), power spectrum,
+  Slaney mel filters (`norm="slaney"`), `log10(max(x, 1e-10))`,
+  `max(x, max - 8)` with the max over the whole padded window, `(x + 4) / 4`,
+  frames `ceil(len / hop)`. archon computes in f64, HF's torch path in f32:
+  values within **1e-4** (measured 2.6e-5), frame count exact.
+- **Videos** (Qwen2.5-Omni): the Qwen2-VL path — no timestamps, frame pixel
+  range `128..768 * 28²` (the Omni processor's call-time `size`), 2 seconds
+  per temporal patch (HF's default `fps = 2`). Frames above 2 fps are sampled
+  to 2 fps, others kept (the `qwen-omni-utils` reader feeding HF).
+- **Expansion** (Qwen2.5-Omni): `<|IMAGE|>` / `<|VIDEO|>` → `t*h*w / merge²`
+  copies, `<|AUDIO|>` → one per encoder frame; a video followed by its
+  soundtrack item → `<|audio_bos|>` + per chunk the video's then the audio's
+  placeholders + `<|audio_eos|>` (HF `use_audio_in_video`). Media are matched
+  in prompt order and fail closed. The template has no tool calls
+  (`NoToolParser`).
 - **Ids**: `tokenizers` 1.0 on the expanded text without added specials ==
   HF `input_ids`. At load, the placeholder/vision token ids in `config.json`
   must equal the tokenizer's (`load_processor` fails otherwise).
@@ -226,6 +282,12 @@ previous output), and with the checkpoint present `registry/<family>`
 rounding-tie and max-pixel sizes, EXIF, RGBA, grayscale, JPEG, both backends;
 sampled and unsampled video, odd frame counts, per-frame pixel caps), 9 chats (system/list content, vision ids, tools, tool
 images, multi-turn, special-token text) — 55 checks, all exact.
+Qwen2.5-Omni-3B (`fixtures/processor/qwen2.5-omni`,
+`gen_omni_fixtures.py --processor`; deterministic sine sweeps + noise stored
+as WAV): 6 image + 3 video + 7 audio cases (< 1 s, non-multiple of hop,
+stereo float, PCM24, silence, truncation, 12 s) and 7 chats (system, image,
+audio, video, video with soundtrack, mixed with vision/audio ids,
+multi-turn) — 45 checks, `audio/<case>` checks within 1e-4, the rest exact.
 
 ## 2c. KV stores (`archon_core::{AttentionStore, KvStore}`, `archon_nn::kv`)
 
@@ -388,9 +450,17 @@ pipeline (`generate.rs`), so they agree token for token.
 - **Rejected with 400, never ignored**: presence/frequency/repetition
   penalties, non-text `response_format`, guided decoding, forced tool choice
   (`required`, a named function, Anthropic `any`/`tool`), server tools,
-  `best_of`/beam search, `echo`, audio input/output, video files (frames are
-  accepted: `{"type": "video", "video": [urls], "fps"}`), `top_logprobs`
-  without `logprobs`, `max_tokens` beyond the model length.
+  `best_of`/beam search, `echo`, audio output, non-WAV audio, video files
+  (frames are accepted: `{"type": "video", "video": [urls], "fps"}`),
+  `top_logprobs` without `logprobs`, `max_tokens` beyond the model length.
+  Media a model has no tower for (audio on Qwen3-VL) fail in the processor
+  (§2b), also 400.
+- **Audio** (OpenAI dialect): `{"type": "input_audio", "input_audio":
+  {"data": base64, "format": "wav"}}` or vLLM's `{"type": "audio_url",
+  "audio_url": {"url"}}`; a frame-list video takes its soundtrack as
+  `"audio": <WAV url>` (Qwen2.5-Omni `use_audio_in_video`: the video item
+  carries the clip, the processor interleaves it, §2b). WAV decoding is
+  `archon_media::decode_wav` (§2b).
 - **Media policy**: `data:` URLs always; local paths only under
   `--allowed-local-media-path` (after resolving symlinks); http(s) only with
   `--allow-remote-media`; every item size-capped (32 MiB) and decoded off the
@@ -407,8 +477,11 @@ backend, tiny fixture): prompt ids == processor ids and output ids /
 logprobs == a direct engine run; stream == non-stream (`n` = 2, sampled);
 seeded choices reproducible and choice `i` == the single request with
 `seed + i`; stop ids / strings (both modes); Anthropic stream and non-stream
-== the OpenAI form; 15 fail-closed cases; auth; disconnect frees the engine;
-the sink sees exactly the served tokens and logprobs.
+== the OpenAI form; 16 fail-closed cases (incl. a valid WAV sent to
+Qwen3-VL); auth; disconnect frees the engine; the sink sees exactly the
+served tokens and logprobs; on tiny-qwen2.5-omni, an `input_audio` clip plus
+a frame-list video with a WAV soundtrack give the processor's ids (three
+media items) and exactly the engine's tokens and logprobs.
 
 ## 2f. Training (`archon_train`)
 
@@ -434,6 +507,10 @@ fuses the LM head with the loss in `head_rows` chunks.
   directions, `<= 1e-2 * scale + 1e-5`; packing invariance — one sequence per
   micro-batch and 3-row head chunks give the same gradients within
   `1e-6 + 1e-4 * max|g|` and the same loss within `1e-6` relative.
+- **Layout**: the trainer lays out the prompt with the model and appends the
+  completion as text from the prompt's `next_position`, exactly where the
+  engine sampled it (they differ from a full-sequence layout after a
+  Qwen2.5-Omni interleaved video, §2).
 - **On-policy exactness** (`train::check_fixture`): for the same adapter and
   policy version, the trainer's temperature-scaled full-vocabulary logprob of
   each sampled token equals the engine's behavior logprob — **bit for bit** on
@@ -479,6 +556,12 @@ flight across a swap continue under the new version (partial rollout).
 - **Rewards** are computed in-process from the decoded completion
   (`NumberMatch`, `ChoiceMatch` on the last `<answer>` tag); an agent never
   reports its own reward.
+- **Group prompts** (`Tasks::group(i, n)`): the `n` prompts of one
+  advantage group, each with its own reference answer; default `n` copies
+  of `get(i)`. `SingleTurn` samples, rewards and stores each with its own
+  prompt, media and answer; a group of the wrong size is an error. Tasks
+  override it to vary the presentation within a group (multiple-choice
+  option rotation, §2i).
 - **Multi-turn** (`EpisodeBuilder`, `EpisodeRecorder` as the server's
   `InteractionSink`): a turn whose prompt extends the previous turn's prompt +
   completion continues the same sequence (the extension is environment
@@ -539,6 +622,49 @@ executor geometry) does not depend on archon; the agent drives a
   decision. The pointer executor stops a batch when the user moves the
   mouse; `--dry-run` records commands only. See `docs/THREAT_MODEL.md`.
 
+## 2i. Full-modal tasks (`examples/omni-rl`)
+
+AV-QA multiple choice for Qwen2.5-Omni; the task is a pure function of
+`(kind, seed, SynthConfig)` (SplitMix64, no files, no network).
+
+- **Families**: `count` — 1–5 beeps of one pitch in noise (audio);
+  `pitch` — three 0.4 s tones, distinct pitches ≥ 4 semitones apart, one
+  clip in six repeats one pitch ("all three are the same"; audio); `sync` —
+  a video of three solid colors in `segment_seconds` (2 s) segments at
+  2 fps with one 0.3 s beep on its soundtrack, clear of segment edges:
+  which color is on screen at the beep. Four options in seeded order; the
+  `sync` distractor set includes a color that is never shown.
+- **Modalities**: `sync` needs both streams in time — each segment is one
+  TMRoPE chunk (448x224 = the Omni video minimum, 128 tokens per temporal
+  patch), so the beep's audio tokens sit next to its color's video tokens.
+- **Labels are re-derived**: `tests/tasks.rs` recovers every answer from
+  the signal alone (burst count of the envelope, per-tone frequency, the
+  beep's segment) and checks it against the generated letter for 240 seeds
+  per family, along with determinism, distinct options, answer-letter
+  balance and the one never-shown `sync` color.
+- **Splits**: train seeds count from 0, test seeds from 1 000 000; task `i`
+  is `kinds[i % kinds.len()]`.
+- **Prompts**: rendered by the checkpoint's own processor (§2b; a video's
+  soundtrack is interleaved, `use_audio_in_video`), so engine prompts equal
+  the served ones for the same messages.
+- **Reward**: `ChoiceMatch` — 1 when the last `<answer>X</answer>` names
+  the correct letter, else 0; truncated completions get 0. Computed in
+  process; per-family eval reports `<kind>/correct`, `<kind>/formatted`
+  and the letter distribution `<kind>/pick_A..D` (`ChoiceWithPicks`).
+- **Option rotation** (training default; `--fixed-options` turns it off):
+  `AvQaTasks::group` gives sample `j` of a group the options rotated left
+  by `j mod 4` with the answer letter recomputed, sharing one rendering of
+  the media (same content hashes, so the encode cache dedupes them). With
+  4 samples per group every letter is correct exactly once, so a policy
+  that always answers one letter is right once per group and the
+  advantages its letter collects sum to zero: a positional prior earns no
+  net gradient, only choices that follow the option text do. Eval and `gen`
+  use the seeded order. Without it, GRPO on this task first learned the
+  format and then collapsed onto `A`: once most samples say `A`, a group
+  whose answer is not `A` is all wrong and has zero advantage (no push
+  against `A`), while a group whose answer is `A` keeps rewarding it
+  (bench `M5`).
+
 ## 3. MLX precision policy
 
 MLX ≥ 0.33 runs float32 matmuls in TF32 on Neural-Accelerator (NAX) GPUs by
@@ -564,9 +690,13 @@ first, top-left instead of bottom-right paged causal mask, `scatter_rows`
 off by one row, batch-size-dependent paged numerics — caught by the kv
 suite's `batch invariant` check although `paged == dense` stays in
 tolerance), the model (collapsed M-RoPE, no DeepStack, cross-frame vision
-attention, ...), the processor through `processor::Subject` (Pillow kernel
+attention, ...; Qwen2.5-Omni: window attention in every vision block, and
+through `archon_models::flaws::ModelFlaw` (feature `flaws`) an audio encoder
+without the chunk mask and TMRoPE chunks laid out sequentially instead of
+interleaved), the processor through `processor::Subject` (Pillow kernel
 on torchvision cases, resize without antialias, half-up `smart_resize`,
-first-frame video timestamps, compact `tojson`, unexpanded video wrapper) and
+first-frame video timestamps, compact `tojson`, unexpanded video wrapper,
+log-mel without the `max - 8` clamp) and
 the engine through `EngineConfig::flaw` (feature `flaws`: block hashes that
 skip media content, a sampler stream keyed by batch slot, preemption that
 leaks its blocks) plus a batch-variant backend served in exact mode, and the
@@ -582,3 +712,8 @@ check that names it.
 
 - **Exact mode on MLX (M6)**: batch-invariant matmul / attention kernels so
   the §2f on-policy equality holds bit for bit on MLX too (today: reference).
+- **Qwen3-Omni-30B-A3B (stretch)**: MoE thinker (`gather_qmm` routing,
+  AuT audio encoder at 12.5 Hz). Not implemented: 4-bit weights alone are
+  ~17 GB, so on the 24 GB development machine it is inference-only at best;
+  it would be a new `archon-models` family behind the same `Family` /
+  `Processor` interfaces and §2 fixtures.

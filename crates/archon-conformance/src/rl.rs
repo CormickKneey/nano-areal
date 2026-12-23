@@ -132,8 +132,9 @@ fn env(f: &Fixture, max_new: usize) -> Arc<dyn Environment> {
     })
 }
 
-fn run_dir(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("archon-rl-{}-{name}", std::process::id()))
+/// Per process, family and backend, so suites in one test binary run in parallel.
+fn run_dir<B: Backend>(family: &str, name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("archon-rl-{}-{family}-{}-{name}", std::process::id(), B::NAME))
 }
 
 /// One run of `steps` updates on a fresh engine.
@@ -197,7 +198,7 @@ pub fn check_fixture<B: Backend>(dir: impl AsRef<Path>, settings: &Settings) -> 
     let tol = if settings.exact { EXACT } else { Tol::new(2e-3, 0.0) };
 
     // Sync.
-    let a = run_dir("sync-a");
+    let a = run_dir::<B>(&manifest.family, "sync-a");
     let sync = run::<B>(&f, settings, 0, 2, &a)?;
     let log = load_trajectories(&a)?;
     let want = settings.steps as usize * 2 * GROUP;
@@ -228,7 +229,7 @@ pub fn check_fixture<B: Backend>(dir: impl AsRef<Path>, settings: &Settings) -> 
 
     // Reproducible.
     if settings.exact {
-        let b = run_dir("sync-b");
+        let b = run_dir::<B>(&manifest.family, "sync-b");
         run::<B>(&f, settings, 0, 2, &b)?;
         // Metrics carry timings; the log, media and adapter must not differ.
         for (name, sub, only) in
@@ -245,7 +246,7 @@ pub fn check_fixture<B: Backend>(dir: impl AsRef<Path>, settings: &Settings) -> 
     let _ = std::fs::remove_dir_all(&a);
 
     // Async.
-    let c = run_dir("async");
+    let c = run_dir::<B>(&manifest.family, "async");
     let eta = 1;
     let asynch = run::<B>(&f, settings, eta, 2, &c)?;
     let log = load_trajectories(&c)?;
