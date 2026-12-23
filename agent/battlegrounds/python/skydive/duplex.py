@@ -19,15 +19,23 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import io
 import logging
 import math
+import os
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -100,6 +108,17 @@ BG_INTRO_GO_COORDS: tuple[float, float] = (0.70, 0.90)
 # (measured blue 开始 center (0.7206, 0.7956) -> 16:9 (0.7554, 0.7956)).
 # Always projected dynamically via `project_reference_coords` for fallbacks.
 BG_LOBBY_PLAY_COORDS: tuple[float, float] = (0.755, 0.795)
+# Calibrated 16:9 reference ROI `(x0, y0, x1, y1)` tightly enclosing the dark
+# Battlegrounds rating box (等级 / Rating digits) directly above 开始:
+# measured digits center (0.7175, 0.2167) on 1920x933 -> 16:9 (0.7518, 0.2167).
+BG_LOBBY_RATING_BOX_REF: tuple[float, float, float, float] = (
+    0.690,
+    0.180,
+    0.820,
+    0.255,
+)
+BG_RATING_MIN: int = 0
+BG_RATING_MAX: int = 30000
 HERO_CONFIRM_COORDS: tuple[float, float] = (0.50, 0.77)
 GAME_OVER_CONTINUE_COORDS: tuple[float, float] = (0.20, 0.50)
 POPUP_DISMISS_COORDS: tuple[float, float] = (0.50, 0.12)
@@ -120,7 +139,9 @@ VISUAL_UI_SYSTEM_PROMPT = (
     "large glowing round blue 开始 / Play button on the lower-right. IMPORTANT: "
     "Whenever the glowing blue 开始 / Play button or 等级 / 赛季奖励 is visible, "
     "ALWAYS output BG_LOBBY and CLICK the center of the blue 开始 button — NEVER "
-    "classify this screen as GAME_OVER or BG_INTRO.\n"
+    "classify this screen as GAME_OVER or BG_INTRO. When the integer rating in "
+    "the 等级 / Rating box is readable, also include <rating>INT</rating> "
+    "(digits only, e.g. <rating>572</rating>).\n"
     "- BG_INTRO: First-time Bartender Bob (鲍勃) welcome splash with a button "
     "labeled 出发！ / Let's Go! (no 等级 rating box, no 赛季奖励, no 开始 button).\n"
     "- MAIN_MENU: Hearthstone wooden box main menu with vertical mode buttons "
@@ -197,10 +218,338 @@ def extract_placement_from_text(text: str) -> int | None:
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 _THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
 _SCREEN_RE = re.compile(r"<screen>(.*?)</screen>", re.DOTALL | re.IGNORECASE)
+_RATING_RE = re.compile(r"<rating>(.*?)</rating>", re.DOTALL | re.IGNORECASE)
+_STRICT_RATING_RE = re.compile(r"^\s*([0-9][0-9,\s]{0,6})\s*$")
 _UI_ACTION_RE = re.compile(r"<ui_action>(.*?)</ui_action>", re.DOTALL | re.IGNORECASE)
-_FIRST_UI_TAG_RE = re.compile(r"<(?:screen|ui_action)\b", re.IGNORECASE)
+_FIRST_UI_TAG_RE = re.compile(r"<(?:screen|rating|ui_action)\b", re.IGNORECASE)
 _UI_ACTION_START_RE = re.compile(r"<ui_action\b", re.IGNORECASE)
 _NUM_SEP_RE = re.compile(r"[\s,]+")
+
+
+def parse_rating_int(raw: str | int | None) -> int | None:
+    """Strictly parse a Battlegrounds integer rating in `[0, 30000]`.
+
+    Rejects booleans, negative/signed deltas (`+95`, `-22`), leading-zero noise
+    (`007`), and out-of-range values while cleanly preserving `0` for brand-new
+    accounts vs `None` when unreadable.
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if BG_RATING_MIN <= raw <= BG_RATING_MAX else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    match = _STRICT_RATING_RE.match(text)
+    if not match:
+        return None
+    digits = re.sub(r"[,\s]+", "", match.group(1))
+    if not digits or not digits.isdigit() or len(digits) > 5:
+        return None
+    if len(digits) > 1 and digits.startswith("0"):
+        return None
+    value = int(digits)
+    if BG_RATING_MIN <= value <= BG_RATING_MAX:
+        return value
+    return None
+
+
+def extract_rating_from_text(text: str) -> int | None:
+    """Extract an integer Battlegrounds rating from a `<rating>INT</rating>` tag."""
+    if not text:
+        return None
+    matches = _RATING_RE.findall(text)
+    for raw in reversed(matches):
+        parsed = parse_rating_int(raw)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def project_bg_lobby_rating_box(
+    geometry: BoardGeometry | None = None,
+) -> tuple[float, float, float, float]:
+    """Project `BG_LOBBY_RATING_BOX_REF` (16:9) onto the live window aspect ratio."""
+    rx0, ry0, rx1, ry1 = BG_LOBBY_RATING_BOX_REF
+    x0, y0 = project_reference_coords(rx0, ry0, geometry)
+    x1, y1 = project_reference_coords(rx1, ry1, geometry)
+    if x1 < x0:
+        x0, x1 = x1, x0
+    if y1 < y0:
+        y0, y1 = y1, y0
+    return (x0, y0, x1, y1)
+
+
+_VISION_OCR_OBJC_SRC = r"""
+#import <Foundation/Foundation.h>
+#import <Vision/Vision.h>
+
+int main(int argc, const char * argv[]) {
+    @autoreleasepool {
+        NSData *data = [[NSFileHandle fileHandleWithStandardInput] readDataToEndOfFile];
+        if (!data || data.length == 0) {
+            return 2;
+        }
+        VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
+        req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+        req.usesLanguageCorrection = NO;
+        req.recognitionLanguages = @[@"en-US"];
+
+        NSError *err = nil;
+        VNImageRequestHandler *handler =
+            [[VNImageRequestHandler alloc] initWithData:data options:@{}];
+        BOOL ok = [handler performRequests:@[req] error:&err];
+        if (!ok || err) {
+            return 3;
+        }
+        for (VNRecognizedTextObservation *obs in req.results) {
+            NSArray<VNRecognizedText *> *cands = [obs topCandidates:1];
+            if (cands.count > 0) {
+                VNRecognizedText *top = cands[0];
+                NSString *s1 =
+                    [top.string stringByReplacingOccurrencesOfString:@"\n"
+                                                          withString:@" "];
+                NSString *clean =
+                    [s1 stringByReplacingOccurrencesOfString:@"\t"
+                                                  withString:@" "];
+                printf("%.4f\t%s\n", top.confidence, [clean UTF8String]);
+            }
+        }
+        return 0;
+    }
+}
+""".strip() + "\n"
+
+_VISION_HELPER_LOCK = threading.Lock()
+_VISION_HELPER_PATH: Path | None = None
+_VISION_HELPER_FAILED: bool = False
+
+
+def _ensure_macos_vision_helper() -> Path | None:
+    """Compile and cache the tiny zero-dep Objective-C Vision OCR helper on macOS."""
+    global _VISION_HELPER_PATH, _VISION_HELPER_FAILED
+    if sys.platform != "darwin":
+        return None
+    with _VISION_HELPER_LOCK:
+        if _VISION_HELPER_PATH is not None and _VISION_HELPER_PATH.is_file():
+            return _VISION_HELPER_PATH
+        if _VISION_HELPER_FAILED:
+            return None
+        digest = hashlib.sha256(_VISION_OCR_OBJC_SRC.encode("utf-8")).hexdigest()[:12]
+        cache_dir = Path.home() / ".cache" / "nano-areal"
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            cache_dir = Path(tempfile.gettempdir())
+        target_bin = cache_dir / f"skydive-vision-ocr-{digest}"
+        if target_bin.is_file() and os.access(target_bin, os.X_OK):
+            _VISION_HELPER_PATH = target_bin
+            return target_bin
+        clang = shutil.which("clang")
+        if not clang:
+            _VISION_HELPER_FAILED = True
+            return None
+        tmp_src: Path | None = None
+        tmp_bin: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                suffix=".m",
+                dir=str(cache_dir),
+                delete=False,
+            ) as sf:
+                sf.write(_VISION_OCR_OBJC_SRC)
+                tmp_src = Path(sf.name)
+            tmp_bin = cache_dir / (
+                f"skydive-vision-ocr-{digest}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            proc = subprocess.run(
+                [
+                    clang,
+                    "-O2",
+                    "-fobjc-arc",
+                    "-framework",
+                    "Foundation",
+                    "-framework",
+                    "Vision",
+                    str(tmp_src),
+                    "-o",
+                    str(tmp_bin),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
+            if proc.returncode != 0 or not tmp_bin.is_file():
+                logger.warning(
+                    "Failed to compile macOS Vision OCR helper (rc=%d): %s",
+                    proc.returncode,
+                    (proc.stderr or "").strip()[:240],
+                )
+                _VISION_HELPER_FAILED = True
+                return None
+            os.chmod(tmp_bin, 0o755)
+            os.replace(tmp_bin, target_bin)
+            tmp_bin = None
+            _VISION_HELPER_PATH = target_bin
+            return target_bin
+        except Exception as exc:
+            logger.warning(
+                "macOS Vision OCR helper build error: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            _VISION_HELPER_FAILED = True
+            return None
+        finally:
+            for p in (tmp_src, tmp_bin):
+                if p is not None:
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+
+def _ocr_png_bytes_pyobjc(png_bytes: bytes) -> list[tuple[str, float]] | None:
+    """Run macOS Vision OCR in-process via PyObjC if `Vision` is installed."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import Vision  # type: ignore
+        from Foundation import NSData  # type: ignore
+    except ImportError:
+        return None
+    try:
+        ns_data = NSData.dataWithBytes_length_(png_bytes, len(png_bytes))
+        req = Vision.VNRecognizeTextRequest.alloc().init()
+        req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+        req.setUsesLanguageCorrection_(False)
+        req.setRecognitionLanguages_(["en-US"])
+        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(
+            ns_data, {}
+        )
+        ok, err = handler.performRequests_error_([req], None)
+        if not ok or err is not None:
+            return None
+        results: list[tuple[str, float]] = []
+        for obs in req.results() or ():
+            cands = obs.topCandidates_(1)
+            if cands:
+                top = cands[0]
+                results.append((str(top.string()), float(top.confidence())))
+        return results
+    except Exception:
+        return None
+
+
+def _ocr_pil_image_macos_vision(pil_img: Any) -> list[tuple[str, float]] | None:
+    """Run native macOS Vision OCR on a PIL image (PyObjC or cached ObjC helper)."""
+    if sys.platform != "darwin":
+        return None
+    buf = io.BytesIO()
+    pil_img.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    pyobjc_res = _ocr_png_bytes_pyobjc(png_bytes)
+    if pyobjc_res is not None:
+        return pyobjc_res
+
+    helper = _ensure_macos_vision_helper()
+    if helper is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [str(helper)],
+            input=png_bytes,
+            capture_output=True,
+            timeout=5.0,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    results: list[tuple[str, float]] = []
+    for raw_line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+        if "\t" not in raw_line:
+            continue
+        conf_s, text = raw_line.split("\t", 1)
+        try:
+            conf = float(conf_s)
+        except ValueError:
+            continue
+        results.append((text.strip(), conf))
+    return results
+
+
+def extract_bg_lobby_rating(
+    frame_bytes: bytes,
+    geometry: BoardGeometry | None = None,
+    *,
+    screen: str | None = None,
+    min_confidence: float = 0.5,
+    ocr_fn: Callable[[Any], list[tuple[str, float]] | None] | None = None,
+) -> int | None:
+    """Extract the integer Battlegrounds rating from a `BG_LOBBY` screenshot.
+
+    Gated by `screen == "BG_LOBBY"` or `detect_bg_lobby_play_button(frame_bytes,
+    geometry) is not None`. Crops the aspect-projected `BG_LOBBY_RATING_BOX_REF`
+    ROI, upscales small crops cleanly for reliable digit recognition, runs
+    macOS Vision OCR (or `ocr_fn` when provided), and validates `[0, 30000]`.
+    """
+    if not frame_bytes:
+        return None
+    norm_screen = screen.strip().upper() if isinstance(screen, str) else None
+    if norm_screen != "BG_LOBBY":
+        if detect_bg_lobby_play_button(frame_bytes, geometry) is None:
+            return None
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(frame_bytes)) as img:
+            rgb = img.convert("RGB")
+            w, h = rgb.size
+            if w < 64 or h < 36:
+                return None
+            nx0, ny0, nx1, ny1 = project_bg_lobby_rating_box(geometry)
+            x0 = max(0, int(math.floor(nx0 * w)))
+            x1 = min(w, int(math.ceil(nx1 * w)))
+            y0 = max(0, int(math.floor(ny0 * h)))
+            y1 = min(h, int(math.ceil(ny1 * h)))
+            if x1 <= x0 + 4 or y1 <= y0 + 4:
+                return None
+            crop = rgb.crop((x0, y0, x1, y1))
+            if crop.height < 64:
+                scale = max(2, int(math.ceil(72.0 / float(crop.height))))
+                resampling = getattr(Image, "Resampling", Image).BICUBIC
+                crop = crop.resize(
+                    (crop.width * scale, crop.height * scale),
+                    resample=resampling,
+                )
+    except Exception:
+        return None
+
+    runner = ocr_fn if ocr_fn is not None else _ocr_pil_image_macos_vision
+    try:
+        ocr_items = runner(crop)
+    except Exception:
+        return None
+    if not ocr_items:
+        return None
+
+    candidates: list[tuple[float, int, int]] = []
+    for raw_text, conf in ocr_items:
+        if conf < min_confidence:
+            continue
+        parsed = parse_rating_int(raw_text)
+        if parsed is not None:
+            candidates.append((float(conf), len(str(parsed)), parsed))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2]
 
 
 def _utc_now() -> str:
@@ -389,6 +738,7 @@ class ParsedUIAction:
     screen: str | None = None
     guardrail_applied: bool = False
     label_override: str | None = None
+    rating: int | None = None
 
     @property
     def label(self) -> str:
@@ -451,6 +801,7 @@ def _extract_ui_think(
     action_start = _UI_ACTION_START_RE.search(text)
     if action_start is not None:
         between = _SCREEN_RE.sub("", text[: action_start.start()])
+        between = _RATING_RE.sub("", between)
         between = _THINK_TAG_RE.sub("", between).strip()
         if between:
             return between[:400]
@@ -463,9 +814,10 @@ def _extract_ui_think(
 
 
 def parse_ui_action(response_text: str) -> ParsedUIAction:
-    """Strictly parse `<think>`, `<screen>`, and `<ui_action>` tags."""
+    """Strictly parse `<think>`, `<screen>`, `<rating>`, and `<ui_action>` tags."""
     text = response_text or ""
     screen = _parse_screen_tag(text)
+    rating = extract_rating_from_text(text)
 
     matches = _UI_ACTION_RE.findall(text)
     if not matches:
@@ -480,6 +832,7 @@ def parse_ui_action(response_text: str) -> ParsedUIAction:
             valid=False,
             error="Missing <ui_action>...</ui_action> tag",
             screen=screen,
+            rating=rating,
         )
 
     raw = matches[-1].strip()
@@ -497,6 +850,7 @@ def parse_ui_action(response_text: str) -> ParsedUIAction:
             raw_action=raw,
             error="Empty <ui_action> body",
             screen=screen,
+            rating=rating,
         )
 
     verb = tokens[0].upper()
@@ -514,6 +868,7 @@ def parse_ui_action(response_text: str) -> ParsedUIAction:
                 raw_action=raw,
                 error="WAIT takes no arguments",
                 screen=screen,
+                rating=rating,
             )
         think_text = _extract_ui_think(text, fallback_label="UI WAIT", screen=screen)
         return ParsedUIAction(
@@ -522,6 +877,7 @@ def parse_ui_action(response_text: str) -> ParsedUIAction:
             valid=True,
             raw_action=raw,
             screen=screen,
+            rating=rating,
         )
 
     if verb == "CLICK":
@@ -538,6 +894,7 @@ def parse_ui_action(response_text: str) -> ParsedUIAction:
                 raw_action=raw,
                 error="CLICK requires exactly 2 normalized coordinates (x y)",
                 screen=screen,
+                rating=rating,
             )
         x1 = _parse_unit_float(tokens[1])
         y1 = _parse_unit_float(tokens[2])
@@ -554,6 +911,7 @@ def parse_ui_action(response_text: str) -> ParsedUIAction:
                 raw_action=raw,
                 error="CLICK coordinates must be finite floats in [0.0, 1.0]",
                 screen=screen,
+                rating=rating,
             )
         think_text = _extract_ui_think(
             text,
@@ -570,6 +928,7 @@ def parse_ui_action(response_text: str) -> ParsedUIAction:
             valid=True,
             raw_action=raw,
             screen=screen,
+            rating=rating,
         )
 
     if verb == "DRAG":
@@ -586,6 +945,7 @@ def parse_ui_action(response_text: str) -> ParsedUIAction:
                 raw_action=raw,
                 error="DRAG requires exactly 4 normalized coordinates (x1 y1 x2 y2)",
                 screen=screen,
+                rating=rating,
             )
         coords = [_parse_unit_float(tok) for tok in tokens[1:5]]
         if any(c is None for c in coords):
@@ -601,6 +961,7 @@ def parse_ui_action(response_text: str) -> ParsedUIAction:
                 raw_action=raw,
                 error="DRAG coordinates must be finite floats in [0.0, 1.0]",
                 screen=screen,
+                rating=rating,
             )
         x1, y1, x2, y2 = coords
         assert x1 is not None and y1 is not None and x2 is not None and y2 is not None
@@ -619,6 +980,7 @@ def parse_ui_action(response_text: str) -> ParsedUIAction:
             valid=True,
             raw_action=raw,
             screen=screen,
+            rating=rating,
         )
 
     think_text = _extract_ui_think(
@@ -633,6 +995,7 @@ def parse_ui_action(response_text: str) -> ParsedUIAction:
         raw_action=raw,
         error=f"Unsupported UI action verb: {verb!r}",
         screen=screen,
+        rating=rating,
     )
 
 
@@ -1998,6 +2361,7 @@ class DuplexStreamController:
                 "overlay": None,
                 "think_text": self.last_think,
                 "screen": None,
+                "rating": None,
                 "guardrail_applied": False,
                 "stuck_recovery": False,
                 "needs_force_restart": False,
@@ -2010,6 +2374,7 @@ class DuplexStreamController:
                 "ok": False,
                 "error": "No frame available for visual UI grounding",
                 "frame_error": True,
+                "rating": None,
                 "needs_force_restart": False,
                 "consecutive_stuck_recoveries": self.consecutive_stuck_recoveries,
             }
@@ -2055,6 +2420,7 @@ class DuplexStreamController:
                 "overlay": None,
                 "think_text": self.last_think,
                 "screen": None,
+                "rating": None,
                 "guardrail_applied": False,
                 "stuck_recovery": False,
                 "needs_force_restart": False,
@@ -2065,8 +2431,10 @@ class DuplexStreamController:
         latency_ms = (time.monotonic() - t0) * 1000.0
         content = response.choices[0].message.content or ""
         geom = self.executor.geometry
+        raw_parsed = parse_ui_action(content)
+        vlm_rating = raw_parsed.rating
         parsed = apply_lobby_safety_guardrail(
-            parse_ui_action(content), phase=phase, geometry=geom
+            raw_parsed, phase=phase, geometry=geom
         )
         # Secondary deterministic guard: if the glowing blue 开始 Play button is
         # unmistakably present on a lobby/game_over frame while the VLM tagged
@@ -2101,7 +2469,19 @@ class DuplexStreamController:
                     screen="BG_LOBBY",
                     guardrail_applied=True,
                     label_override="VISUAL GUARD BG_LOBBY -> Play (开始)",
+                    rating=vlm_rating,
                 )
+
+        rating: int | None = None
+        if parsed.screen == "BG_LOBBY":
+            rating = await asyncio.to_thread(
+                extract_bg_lobby_rating,
+                buffered.frame.jpeg_bytes,
+                geom,
+                screen=parsed.screen,
+            )
+            if rating is None:
+                rating = vlm_rating
 
         stuck_recovery = False
         needs_force_restart = False
@@ -2116,6 +2496,7 @@ class DuplexStreamController:
                 "overlay": overlay,
                 "think_text": parsed.think_text,
                 "screen": parsed.screen,
+                "rating": rating,
                 "guardrail_applied": parsed.guardrail_applied,
                 "stuck_recovery": False,
                 "needs_force_restart": False,
@@ -2176,6 +2557,7 @@ class DuplexStreamController:
             "overlay": overlay,
             "think_text": parsed.think_text,
             "screen": parsed.screen,
+            "rating": rating,
             "guardrail_applied": parsed.guardrail_applied,
             "stuck_recovery": stuck_recovery,
             "needs_force_restart": needs_force_restart,
