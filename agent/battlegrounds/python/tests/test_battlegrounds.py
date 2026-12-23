@@ -10113,3 +10113,476 @@ def test_base_model_ui_grounding_headers_and_bg_lobby_gameover_guard():
     assert 0.7111 <= first_recovery.y1 <= 0.8800
     assert abs(first_recovery.x1 - 0.7203) < 0.001
 
+
+def test_bg_lobby_rating_box_projection_and_ocr_and_vlm_fallback(monkeypatch):
+    """Aspect-projected rating ROI, macOS Vision OCR on real frame, and VLM fallback."""
+    import io
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from openai.types.chat import ChatCompletion
+    from PIL import Image
+
+    from skydive.duplex import (
+        BG_LOBBY_RATING_BOX_REF,
+        DuplexStreamController,
+        FrameDiffGate,
+        extract_bg_lobby_rating,
+        extract_rating_from_text,
+        parse_rating_int,
+        parse_ui_action,
+        project_bg_lobby_rating_box,
+    )
+    from skydive.executor import BoardGeometry, DryRunExecutor
+
+    # 1. Aspect-projected BG_LOBBY_RATING_BOX_REF on 16:9, 1920x933, 16:10, 4:3
+    assert project_bg_lobby_rating_box(None) == BG_LOBBY_RATING_BOX_REF
+    assert (
+        project_bg_lobby_rating_box(BoardGeometry(1920.0, 1080.0))
+        == BG_LOBBY_RATING_BOX_REF
+    )
+    box_live = project_bg_lobby_rating_box(BoardGeometry(1920.0, 933.0))
+    assert abs(box_live[0] - 0.6641) < 0.001
+    assert box_live[1] == 0.18
+    assert abs(box_live[2] - 0.7764) < 0.001
+    assert box_live[3] == 0.255
+
+    box_1610 = project_bg_lobby_rating_box(BoardGeometry(1920.0, 1200.0))
+    assert box_1610[0] > BG_LOBBY_RATING_BOX_REF[0]
+    assert box_1610[2] > BG_LOBBY_RATING_BOX_REF[2]
+
+    # 2. Strict rating integer validation & <rating> tag parsing
+    assert parse_rating_int(0) == 0
+    assert parse_rating_int("0") == 0
+    assert parse_rating_int("572") == 572
+    assert parse_rating_int("6,420") == 6420
+    assert parse_rating_int("30000") == 30000
+    assert parse_rating_int("") is None
+    assert parse_rating_int(None) is None
+    assert parse_rating_int(True) is None
+    assert parse_rating_int(-10) is None
+    assert parse_rating_int("+95") is None
+    assert parse_rating_int("-22") is None
+    assert parse_rating_int("007") is None
+    assert parse_rating_int("30001") is None
+    assert parse_rating_int("等级 572") is None
+
+    assert extract_rating_from_text("<rating>572</rating>") == 572
+    assert extract_rating_from_text("<think>Clicked 0.72</think>") is None
+    parsed = parse_ui_action(
+        "<think>Lobby ready.</think>\n"
+        "<screen>BG_LOBBY</screen>\n"
+        "<rating>572</rating>\n"
+        "<ui_action>CLICK 0.721 0.795</ui_action>"
+    )
+    assert parsed.valid is True
+    assert parsed.screen == "BG_LOBBY"
+    assert parsed.rating == 572
+
+    # 3. Real macOS Vision OCR on live_stuck_check.jpg (800x450 and 640x360)
+    geom_live = BoardGeometry(1920.0, 933.0)
+    live_jpg_path = Path(
+        "/Users/bear/Library/Application Support/orca/agy-sessions/"
+        "4277c71461daaf8a76c64c27e94ecc80/brain/"
+        "e62879dd-2cb2-4218-b43b-0048cfc9c027/scratch/live_stuck_check.jpg"
+    )
+    if sys.platform == "darwin" and live_jpg_path.is_file():
+        live_bytes = live_jpg_path.read_bytes()
+        assert extract_bg_lobby_rating(live_bytes, geom_live) == 572
+        # Verify downscaled duplex 640x360 JPEG q=70 also reads exact 572
+        with Image.open(io.BytesIO(live_bytes)) as img:
+            buf640 = io.BytesIO()
+            img.convert("RGB").resize((640, 360)).save(
+                buf640, format="JPEG", quality=70
+            )
+        assert extract_bg_lobby_rating(buf640.getvalue(), geom_live) == 572
+
+    # 4. Synthetic lobby frame with mocked OCR + VLM <rating> fallback + VisualGuard
+    def _make_lobby_jpg() -> bytes:
+        img = Image.new("RGB", (640, 360), (62, 42, 24))
+        px = img.load()
+        assert px is not None
+        for y in range(256, 317):
+            for x in range(435, 487):
+                if ((x - 461) / 26.0) ** 2 + ((y - 286) / 30.0) ** 2 <= 1.0:
+                    px[x, y] = (35, 175, 255)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    lobby_jpg = _make_lobby_jpg()
+    assert (
+        extract_bg_lobby_rating(
+            lobby_jpg,
+            geom_live,
+            ocr_fn=lambda _crop: [("572", 0.99)],
+        )
+        == 572
+    )
+    # Non-BG_LOBBY frame without blue play button is gated out without calling OCR
+    solid_dark = io.BytesIO()
+    Image.new("RGB", (640, 360), (20, 20, 20)).save(solid_dark, format="JPEG")
+    called = {"n": 0}
+
+    def _fail_if_called(_crop: Any) -> list[tuple[str, float]]:
+        called["n"] += 1
+        return [("572", 1.0)]
+
+    assert (
+        extract_bg_lobby_rating(
+            solid_dark.getvalue(), geom_live, ocr_fn=_fail_if_called
+        )
+        is None
+    )
+    assert called["n"] == 0
+
+    async def _run_grounding() -> None:
+        # Case A: VisualGuard rescues GAME_OVER -> BG_LOBBY and OCR extracts rating
+        monkeypatch.setattr(
+            "skydive.duplex._ocr_pil_image_macos_vision",
+            lambda _crop: [("572", 0.98)],
+        )
+        client_guard = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=AsyncMock(
+                        return_value=ChatCompletion.model_validate(
+                            {
+                                "id": "ui-guard",
+                                "object": "chat.completion",
+                                "created": 0,
+                                "model": "test",
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "message": {
+                                            "role": "assistant",
+                                            "content": (
+                                                "<think>End screen.</think>\n"
+                                                "<screen>GAME_OVER</screen>\n"
+                                                "<ui_action>CLICK 0.20 0.50</ui_action>"
+                                            ),
+                                        },
+                                        "finish_reason": "stop",
+                                    }
+                                ],
+                            }
+                        )
+                    )
+                )
+            )
+        )
+        ex = DryRunExecutor(
+            geometry=geom_live,
+            frame_provider=lambda _w, _h, _q, _s: lobby_jpg,
+        )
+        ctrl = DuplexStreamController(
+            ex, diff_gate=FrameDiffGate(max_idle_interval_s=0.0)
+        )
+        res_guard = await ctrl.step_visual_ui_grounding(
+            client_guard, "default", phase="lobby", force=True
+        )
+        assert res_guard["ok"] is True
+        assert res_guard["screen"] == "BG_LOBBY"
+        assert res_guard["rating"] == 572
+
+        # Case B: OCR unavailable -> falls back to VLM <rating>572</rating>
+        monkeypatch.setattr(
+            "skydive.duplex._ocr_pil_image_macos_vision",
+            lambda _crop: None,
+        )
+        vlm_content = (
+            "<think>Lobby with 572.</think>\n"
+            "<screen>BG_LOBBY</screen>\n"
+            "<rating>572</rating>\n"
+            "<ui_action>CLICK 0.721 0.795</ui_action>"
+        )
+        client_vlm = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=AsyncMock(
+                        return_value=ChatCompletion.model_validate(
+                            {
+                                "id": "ui-vlm",
+                                "object": "chat.completion",
+                                "created": 0,
+                                "model": "test",
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "message": {
+                                            "role": "assistant",
+                                            "content": vlm_content,
+                                        },
+                                        "finish_reason": "stop",
+                                    }
+                                ],
+                            }
+                        )
+                    )
+                )
+            )
+        )
+        res_vlm = await ctrl.step_visual_ui_grounding(
+            client_vlm, "default", phase="lobby", force=True
+        )
+        assert res_vlm["ok"] is True
+        assert res_vlm["screen"] == "BG_LOBBY"
+        assert res_vlm["rating"] == 572
+
+    asyncio.run(_run_grounding())
+
+
+def test_telemetry_mmr_non_clobber_and_match_backfill(tmp_path: Path):
+    """upsert_agent_status preserves MMR when mmr=None; update_match_mmr patches."""
+    requests_seen: list[tuple[str, str, str, Any]] = []
+
+    def _mock_transport(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        query = request.url.query.decode("utf-8") if request.url.query else ""
+        body = (
+            json.loads(request.content.decode("utf-8")) if request.content else None
+        )
+        requests_seen.append((request.method, path, query, body))
+        if request.method == "GET" and path.endswith("/bg_agent_status"):
+            return httpx.Response(200, json=[{"mmr": 715}])
+        return httpx.Response(201)
+
+    async def _run() -> None:
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(_mock_transport))
+        client = SupabaseTelemetryClient(
+            tmp_path / "mmr_telemetry.sqlite3",
+            supabase_url="https://example.supabase.co",
+            service_role_key="test-key",
+            http_client=mock_http,
+        )
+        try:
+            # 1. Fresh DB: latest_mmr() is None, fetch_latest_mmr() falls back to remote
+            assert client.latest_mmr() is None
+            assert await client.fetch_latest_mmr() == 715
+
+            # 2. Fresh DB upsert with mmr=None still defaults to 0
+            s0 = await client.upsert_agent_status(
+                phase="matching",
+                is_live=True,
+                mmr=None,
+                policy_version="v0",
+                training_step=0,
+                uptime_seconds=1.0,
+                executor_mode="vm",
+            )
+            assert s0["mmr"] == 0
+
+            # 3. Write positive mmr=572, then upsert with mmr=None -> must NOT clobber!
+            s1 = await client.upsert_agent_status(
+                phase="matching",
+                is_live=True,
+                mmr=572,
+                policy_version="v0",
+                training_step=0,
+                uptime_seconds=5.0,
+                executor_mode="vm",
+            )
+            assert s1["mmr"] == 572
+            assert client.latest_mmr() == 572
+
+            s2 = await client.upsert_agent_status(
+                phase="recruiting",
+                is_live=True,
+                mmr=None,
+                policy_version="v0",
+                training_step=0,
+                uptime_seconds=10.0,
+                executor_mode="vm",
+            )
+            assert s2["mmr"] == 572
+            assert client.read_table("bg_agent_status")[0]["mmr"] == 572
+
+            # 4. Upsert match with mmr_before=572, then backfill mmr_after=640
+            await client.upsert_match(
+                match_id="bg-mmr-1",
+                started_at="2026-12-23T12:00:00+00:00",
+                ended_at="2026-12-23T12:20:00+00:00",
+                hero_name="Patchwerk",
+                placement=2,
+                mmr_before=572,
+                mmr_after=None,
+                turns_played=11,
+            )
+            updated = await client.update_match_mmr(
+                match_id="bg-mmr-1",
+                mmr_before=None,
+                mmr_after=640,
+            )
+            assert updated == {
+                "id": "bg-mmr-1",
+                "mmr_before": 572,
+                "mmr_after": 640,
+                "mmr_delta": 68,
+            }
+            rows = client.read_table("bg_matches")
+            assert len(rows) == 1
+            assert rows[0]["mmr_before"] == 572
+            assert rows[0]["mmr_after"] == 640
+            assert rows[0]["mmr_delta"] == 68
+
+            patch_reqs = [
+                r
+                for r in requests_seen
+                if r[0] == "PATCH" and r[1].endswith("/bg_matches")
+            ]
+            assert len(patch_reqs) == 1
+            assert patch_reqs[0][2] == "id=eq.bg-mmr-1"
+            assert patch_reqs[0][3] == {
+                "mmr_before": 572,
+                "mmr_after": 640,
+                "mmr_delta": 68,
+            }
+        finally:
+            await client.aclose()
+            await mock_http.aclose()
+
+    asyncio.run(_run())
+
+
+def test_agent_cross_match_mmr_stamping_and_bg_lobby_backfill(tmp_path: Path):
+    """BG_LOBBY MMR stamps match mmr_before and backfills mmr_after on next lobby."""
+    from skydive.power_log import BattlegroundsState, HeroState
+
+    patch_calls: list[tuple[str, dict[str, Any]]] = []
+    status_mmrs: list[int] = []
+
+    def _mock_transport(request: httpx.Request) -> httpx.Response:
+        body = (
+            json.loads(request.content.decode("utf-8")) if request.content else {}
+        )
+        if request.method == "PATCH" and request.url.path.endswith("/bg_matches"):
+            query = request.url.query.decode("utf-8") if request.url.query else ""
+            patch_calls.append((query, body))
+        elif request.method == "POST" and request.url.path.endswith("/bg_agent_status"):
+            status_mmrs.append(int(body["mmr"]))
+        return httpx.Response(201)
+
+    async def _run() -> None:
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(_mock_transport))
+        telemetry = SupabaseTelemetryClient(
+            tmp_path / "cross_match_mmr.sqlite3",
+            supabase_url="https://example.supabase.co",
+            service_role_key="test-key",
+            http_client=mock_http,
+        )
+        agent = BattlegroundsAgent(
+            executor=DryRunExecutor(),
+            telemetry=telemetry,
+            model_name="test-model",
+            policy_version="v1",
+            duplex_enabled=False,
+        )
+        try:
+            # 1. Pre-match BG_LOBBY observes 572
+            await agent._record_observed_mmr(572)
+            assert agent.current_mmr == 572
+
+            # 2. Match 1 starts and finalizes before returning to BG_LOBBY
+            m1_state = BattlegroundsState(
+                game_id="bg-live-1",
+                turn=10,
+                phase="game_over",
+                hero=HeroState(
+                    entity_id=1,
+                    card_id="TB_BaconShop_HERO_34",
+                    name="帕奇维克",
+                    health=0,
+                    max_health=60,
+                ),
+                placement=2,
+            )
+            await agent._upsert_match_start(
+                match_id="bg-live-1",
+                started_at="2026-12-23T12:00:00+00:00",
+                state=m1_state,
+            )
+            await agent._finalize_match(
+                match_id="bg-live-1",
+                started_at="2026-12-23T12:00:00+00:00",
+                final_state=m1_state,
+                steps=[],
+                turn_records=[],
+                turn_combat_deltas={},
+                active_rule_ids=[],
+            )
+            assert agent._pending_mmr_match_id == "bg-live-1"
+            assert agent._pending_mmr_before == 572
+            assert status_mmrs[-1] == 572
+
+            rows_mid = {r["id"]: r for r in telemetry.read_table("bg_matches")}
+            assert rows_mid["bg-live-1"]["mmr_before"] == 572
+            assert rows_mid["bg-live-1"]["mmr_after"] is None
+            assert rows_mid["bg-live-1"]["mmr_delta"] is None
+
+            # 3. Post-match BG_LOBBY observes 640 -> backfills Match 1 & seeds Match 2
+            await agent._record_observed_mmr(640)
+            await telemetry.upsert_agent_status(
+                phase="matching",
+                is_live=True,
+                mmr=agent.current_mmr,
+                policy_version=agent.policy_version,
+                training_step=agent.training_step,
+                uptime_seconds=60.0,
+                executor_mode="dry-run",
+            )
+            assert agent.current_mmr == 640
+            assert status_mmrs[-1] == 640
+            assert agent._pending_mmr_match_id is None
+            assert len(patch_calls) == 1
+            assert patch_calls[0] == (
+                "id=eq.bg-live-1",
+                {"mmr_before": 572, "mmr_after": 640, "mmr_delta": 68},
+            )
+
+            # Second identical BG_LOBBY frame must not send duplicate PATCH
+            await agent._record_observed_mmr(640)
+            assert len(patch_calls) == 1
+
+            # 4. Match 2 starts with mmr_before=640
+            m2_state = BattlegroundsState(
+                game_id="bg-live-2",
+                turn=1,
+                phase="recruiting",
+                hero=HeroState(
+                    entity_id=2,
+                    card_id="TB_BaconShop_HERO_08",
+                    name="伊利丹",
+                    health=30,
+                    max_health=30,
+                ),
+            )
+            await agent._upsert_match_start(
+                match_id="bg-live-2",
+                started_at="2026-12-23T12:25:00+00:00",
+                state=m2_state,
+            )
+
+            rows_after = {r["id"]: r for r in telemetry.read_table("bg_matches")}
+            assert rows_after["bg-live-1"]["mmr_before"] == 572
+            assert rows_after["bg-live-1"]["mmr_after"] == 640
+            assert rows_after["bg-live-1"]["mmr_delta"] == 68
+            assert rows_after["bg-live-2"]["mmr_before"] == 640
+
+            # 5. Restarted BattlegroundsAgent seeds current_mmr from SQLite latest_mmr()
+            restarted = BattlegroundsAgent(
+                executor=DryRunExecutor(),
+                telemetry=telemetry,
+                model_name="test-model",
+                policy_version="v1",
+                duplex_enabled=False,
+            )
+            assert restarted.current_mmr == 640
+        finally:
+            await telemetry.aclose()
+            await mock_http.aclose()
+
+    asyncio.run(_run())
+
+

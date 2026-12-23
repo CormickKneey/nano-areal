@@ -562,6 +562,11 @@ class BattlegroundsAgent(AgentBase):
         )
         self._last_relaunch_ts: float = 0.0
         self._last_think: str = ""
+        self.current_mmr: int | None = (
+            self.telemetry.latest_mmr() if self.telemetry is not None else None
+        )
+        self._pending_mmr_match_id: str | None = None
+        self._pending_mmr_before: int | None = None
         self.last_match_summary: MatchSummary | None = None
         # Recorded policy requests of the current run(); ids missing from
         # `last_match_summary.response_ids` (failed steps) are never rewarded.
@@ -915,22 +920,66 @@ class BattlegroundsAgent(AgentBase):
         }
         return outcome, chosen, turn_record
 
+    async def _record_observed_mmr(self, rating: int | None) -> None:
+        """Record a BG_LOBBY rating observation and backfill any pending match."""
+        if rating is None or isinstance(rating, bool):
+            return
+        value = int(rating)
+        if value < 0:
+            return
+        prev_mmr = self.current_mmr
+        self.current_mmr = value
+        if prev_mmr != value:
+            logger.info(
+                "Observed Battlegrounds rating: %d (prev=%s)", value, prev_mmr
+            )
+        if self._pending_mmr_match_id is not None:
+            pending_mid = self._pending_mmr_match_id
+            pending_before = self._pending_mmr_before
+            self._pending_mmr_match_id = None
+            self._pending_mmr_before = None
+            if self.telemetry is not None:
+                updated = await self.telemetry.update_match_mmr(
+                    match_id=pending_mid,
+                    mmr_before=pending_before,
+                    mmr_after=value,
+                )
+                logger.info(
+                    "Backfilled bg_matches MMR: match_id=%s before=%s after=%s "
+                    "delta=%s",
+                    pending_mid,
+                    updated.get("mmr_before"),
+                    updated.get("mmr_after"),
+                    updated.get("mmr_delta"),
+                )
+
     async def _upsert_match_start(
         self,
         *,
         match_id: str,
         started_at: str,
         state: BattlegroundsState,
+        mmr_before: int | None = None,
     ) -> None:
         if self.telemetry is None:
             return
         hero_name = (state.hero.name if state.hero else None) or "Unknown Hero"
         hero_card_id = state.hero.card_id if state.hero else None
+        resolved_before = (
+            mmr_before
+            if mmr_before is not None
+            else (
+                state.mmr_before
+                if state.mmr_before is not None
+                else self.current_mmr
+            )
+        )
         await self.telemetry.upsert_match(
             match_id=match_id,
             started_at=started_at,
             hero_name=hero_name,
             hero_card_id=hero_card_id,
+            mmr_before=resolved_before,
             policy_version=self.policy_version,
         )
 
@@ -1071,6 +1120,7 @@ class BattlegroundsAgent(AgentBase):
                         phase=status_phase,
                         is_live=True,
                         stream_youtube_id=self.stream_youtube_id,
+                        mmr=self.current_mmr,
                         policy_version=self.policy_version,
                         training_step=self.training_step,
                         uptime_seconds=time.monotonic() - self._start_monotonic,
@@ -1111,6 +1161,9 @@ class BattlegroundsAgent(AgentBase):
         steps_in_turn = 0
         last_turn = -1
 
+        if self.current_mmr is None and self.telemetry is not None:
+            self.current_mmr = await self.telemetry.fetch_latest_mmr()
+
         # Drain any stale game_over lines accumulated during a training pause
         if config.get("drain_stale_log") or (
             self.tailer.from_end and self.tailer._active_file is not None
@@ -1132,10 +1185,15 @@ class BattlegroundsAgent(AgentBase):
         )
         registered_match_ids: set[str] = set()
         match_hero_keys: dict[str, str] = {}
+        match_mmr_before: int | None = self.current_mmr if match_active else None
+        match_mmr_after: int | None = None
 
         async def _sync_match_row(
             mid: str, st: BattlegroundsState, *, force: bool = False
         ) -> None:
+            nonlocal match_mmr_before
+            if match_mmr_before is None and self.current_mmr is not None:
+                match_mmr_before = self.current_mmr
             hero = st.hero
             if mid not in registered_match_ids:
                 if not force and not _is_match_ready_to_register(st):
@@ -1144,6 +1202,7 @@ class BattlegroundsAgent(AgentBase):
                     match_id=mid,
                     started_at=started_at,
                     state=st,
+                    mmr_before=match_mmr_before,
                 )
                 registered_match_ids.add(mid)
                 if hero is not None and not _is_placeholder_hero(
@@ -1166,6 +1225,7 @@ class BattlegroundsAgent(AgentBase):
                         match_id=mid,
                         started_at=started_at,
                         state=st,
+                        mmr_before=match_mmr_before,
                     )
                     match_hero_keys[mid] = hkey
                     logger.info(
@@ -1472,6 +1532,7 @@ class BattlegroundsAgent(AgentBase):
                                     phase=state.phase,
                                     is_live=True,
                                     stream_youtube_id=self.stream_youtube_id,
+                                    mmr=self.current_mmr,
                                     policy_version=self.policy_version,
                                     training_step=self.training_step,
                                     uptime_seconds=time.monotonic()
@@ -1617,6 +1678,7 @@ class BattlegroundsAgent(AgentBase):
                                     phase=state.phase,
                                     is_live=True,
                                     stream_youtube_id=self.stream_youtube_id,
+                                    mmr=self.current_mmr,
                                     policy_version=self.policy_version,
                                     training_step=self.training_step,
                                     uptime_seconds=time.monotonic()
@@ -1721,6 +1783,12 @@ class BattlegroundsAgent(AgentBase):
                             )
                             self.tailer.parser._placement = placement
                             self.tailer.parser._phase = "game_over"
+                            if (
+                                idle_screen == "BG_LOBBY"
+                                and idle_res.get("rating") is not None
+                            ):
+                                match_mmr_after = int(idle_res["rating"])
+                                self.current_mmr = match_mmr_after
                             if idle_screen == "GAME_OVER":
                                 dismiss_delay = (
                                     0.02 if self.action_settle_s < 0.25 else 1.5
@@ -1931,6 +1999,12 @@ class BattlegroundsAgent(AgentBase):
                         )
                         if ui_think:
                             self._last_think = ui_think
+                        if (
+                            ui_res.get("ok")
+                            and ui_res.get("screen") == "BG_LOBBY"
+                            and ui_res.get("rating") is not None
+                        ):
+                            await self._record_observed_mmr(ui_res.get("rating"))
                         if self.telemetry is not None:
                             current_board = self._attach_duplex_snapshot(
                                 state.snapshot(),
@@ -1946,6 +2020,7 @@ class BattlegroundsAgent(AgentBase):
                                 phase="matching",
                                 is_live=True,
                                 stream_youtube_id=self.stream_youtube_id,
+                                mmr=self.current_mmr,
                                 policy_version=self.policy_version,
                                 training_step=self.training_step,
                                 uptime_seconds=time.monotonic() - self._start_monotonic,
@@ -2018,6 +2093,8 @@ class BattlegroundsAgent(AgentBase):
                 turn_combat_deltas=turn_combat_deltas,
                 active_rule_ids=active_rule_ids,
                 skip_match_upsert_if_empty=(match_id not in registered_match_ids),
+                mmr_before_override=match_mmr_before,
+                mmr_after_override=match_mmr_after,
             )
         finally:
             if started_controller and controller is not None:
@@ -2034,6 +2111,8 @@ class BattlegroundsAgent(AgentBase):
         turn_combat_deltas: dict[int, int],
         active_rule_ids: list[str],
         skip_match_upsert_if_empty: bool = False,
+        mmr_before_override: int | None = None,
+        mmr_after_override: int | None = None,
     ) -> dict[str, float]:
         ended_at = _utc_now()
         step_rewards = compute_step_rewards(
@@ -2072,6 +2151,28 @@ class BattlegroundsAgent(AgentBase):
                 adapter_path=self.adapter_path or None,
             )
 
+        resolved_mmr_before = (
+            mmr_before_override
+            if mmr_before_override is not None
+            else (
+                final_state.mmr_before
+                if final_state.mmr_before is not None
+                else self.current_mmr
+            )
+        )
+        resolved_mmr_after = (
+            mmr_after_override
+            if mmr_after_override is not None
+            else final_state.mmr_after
+        )
+        if resolved_mmr_after is not None:
+            self.current_mmr = int(resolved_mmr_after)
+
+        match_persisted = not (
+            skip_match_upsert_if_empty
+            and not steps
+            and final_state.turn == 0
+        )
         if self.telemetry is not None:
             for outcome, rec in zip(steps, turn_records):
                 delta = turn_combat_deltas.get(outcome.turn, 0)
@@ -2101,11 +2202,7 @@ class BattlegroundsAgent(AgentBase):
                         latency_ms=rec["latency_ms"],
                         policy_version=rec["policy_version"],
                     )
-            if not (
-                skip_match_upsert_if_empty
-                and not steps
-                and final_state.turn == 0
-            ):
+            if match_persisted:
                 await self.telemetry.upsert_match(
                     match_id=match_id,
                     started_at=started_at,
@@ -2113,8 +2210,8 @@ class BattlegroundsAgent(AgentBase):
                     hero_name=hero_name,
                     hero_card_id=hero_card_id,
                     placement=final_state.placement,
-                    mmr_before=final_state.mmr_before,
-                    mmr_after=final_state.mmr_after,
+                    mmr_before=resolved_mmr_before,
+                    mmr_after=resolved_mmr_after,
                     turns_played=final_state.turn,
                     total_reward=total_reward,
                     policy_version=self.policy_version,
@@ -2124,6 +2221,12 @@ class BattlegroundsAgent(AgentBase):
                         "1st place victory" if final_state.placement == 1 else None
                     ),
                 )
+        if match_persisted and resolved_mmr_after is None:
+            self._pending_mmr_match_id = match_id
+            self._pending_mmr_before = resolved_mmr_before
+        elif resolved_mmr_after is not None:
+            self._pending_mmr_match_id = None
+            self._pending_mmr_before = None
         logger.info(
             "Match finalized: match_id=%s hero=%s placement=%s turns=%d "
             "steps=%d total_reward=%.3f",
@@ -2162,7 +2265,7 @@ class BattlegroundsAgent(AgentBase):
                 phase="matching",
                 is_live=True,
                 stream_youtube_id=self.stream_youtube_id,
-                mmr=final_state.mmr_after,
+                mmr=self.current_mmr,
                 policy_version=self.policy_version,
                 training_step=self.training_step,
                 uptime_seconds=time.monotonic() - self._start_monotonic,
