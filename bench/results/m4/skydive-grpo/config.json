@@ -1,0 +1,15 @@
+{
+  "steps": 20,
+  "groups_per_step": 1,
+  "max_offpolicyness": 1,
+  "max_inflight": 2,
+  "train_max_wait_s": null,
+  "truncation": "keep",
+  "eval_every": 5,
+  "save_every": 10,
+  "seed": 0,
+  "out": "bench/results/m4/skydive-grpo",
+  "record_trajectories": true,
+  "record_media": false,
+  "log": true
+}

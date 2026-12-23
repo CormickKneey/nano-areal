@@ -506,6 +506,39 @@ shape-dependent kernels give behavior drift MAE 0.010–0.019 per step (max
 0.5–2.2 on rare low-probability tokens, flat over 30 CLEVR steps, ratio mean
 within 1 ± 1.2e-3) — bit-exactness on MLX is M6's exact mode.
 
+## 2h. Game agent (`examples/mini-skydive`)
+
+The game logic (Power.log parser, legal-action menu, rewards, simulator,
+executor geometry) does not depend on archon; the agent drives a
+`Game` (`observe` → `act` → `placement`) through the engine in process.
+
+- **Decision points**: `ReplayGame` and `LiveGame` share `DecisionPoints` —
+  stop when the parser is at block depth 0, the next line is not a
+  continuation (`tag=` / `Entities[i]=`), the state is actionable (recruit
+  phase with a hero, or a pending discover) and its `recruiting_state_key`
+  differs from the previous stop. A live game checks after the log has been
+  quiet for `quiet` (250 ms), so for the same log the live decisions equal
+  the replay's, however the writes are split (tested with bursts cut
+  mid-line).
+- **Decisions**: one sampled completion per decision, seed
+  `mix(match seed, i, 0)`; `<action>N</action>` naming a legal action id is
+  the only accepted output — anything else falls back to END_TURN and is
+  marked invalid (v0.2's penalty). Model output is parsed, never executed.
+- **Rewards** (v0.2 `reward.py`): placement reward +1 … −1, γ = 0.95
+  discounted step returns, combat HP deltas, wasted gold, invalid penalty;
+  computed in process from the game, never reported by the agent. Combat
+  results a live game learns after the step that ended the turn override
+  that step's delta.
+- **Groups**: one rollout = `games_per_group` matches of one seed; every
+  decision is a trajectory with group id = turn bucket
+  (`bg:early|mid|late`), so returns normalize within a bucket across the
+  update's matches (v0.2 `build_turn_group_ids`).
+- **Live**: a match whose log goes quiet for `deadman` (180 s) after it
+  started is abandoned (no placement, not trained). `live --train` uses
+  η = 0: the update runs between matches, so no training job delays a live
+  decision. The pointer executor stops a batch when the user moves the
+  mouse; `--dry-run` records commands only. See `docs/THREAT_MODEL.md`.
+
 ## 3. MLX precision policy
 
 MLX ≥ 0.33 runs float32 matmuls in TF32 on Neural-Accelerator (NAX) GPUs by

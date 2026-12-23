@@ -1,0 +1,35 @@
+[package]
+name = "mini-skydive"
+description = "The skydive Hearthstone Battlegrounds agent on archon: Power.log parser, legal actions and prompts, rewards, a deterministic simulator and replay, the model agent and its online RL environment, live capture and pointer control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "mini_skydive"
+
+[[bin]]
+name = "mini-skydive"
+path = "src/main.rs"
+
+[dependencies]
+archon-core.workspace = true
+archon-engine.workspace = true
+archon-models.workspace = true
+archon-rl.workspace = true
+archon-tokenizer.workspace = true
+archon-train.workspace = true
+archon-reference.workspace = true
+archon-mlx.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+archon-conformance.workspace = true

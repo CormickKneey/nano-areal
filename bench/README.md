@@ -254,3 +254,78 @@ HF_HUB_OFFLINE=1 ./target/release/archon rl --model mlx-community/Qwen3-VL-4B-In
   --steps 30 --groups-per-step 8 --group-size 8 --lr 4e-5 --eval-every 5 --save-every 10 \
   --out bench/results/m3/clevr
 ```
+
+## M4 验收：mini-skydive 在线 RL（2026-12-27）
+
+`mini-skydive train`：真实 `mlx-community/Qwen3-VL-4B-Instruct-4bit`，确定性模拟器（8 人、3 回合，7 个
+seed 决定的 bot），prompt = v0.2 系统提示 + 448x256 合成关键帧（112 个视觉 token）+ 状态/合法动作菜单（平均约 500 token，
+上限 `--max-prompt-tokens 1536`）。
+每步 1 组 = 同一 seed 的 4 局（并发），每个决策一条轨迹，奖励 = 折扣步回报（名次 +1…−1、γ = 0.95、
+战斗血量差、剩金、非法 −0.15），按回合桶（`bg:early|mid|late`）组内归一；GRPO（无 KL）、LoRA rank 16、
+lr 2e-5、温度 1.0、`max_tokens` 96、η = 1。评测 = 固定 seed 1000000.. 的 16 局 greedy。
+原始结果：`bench/results/m4/skydive-grpo/{run,config}.json`、`metrics.jsonl`、`evals.jsonl`；
+脚本基线与模型对局：`bench/results/m4/sim-model-{t0,t1,c1}.jsonl`。
+
+| policy 版本 | 0 | 5 | 10 | 15 | 20 |
+|---|---:|---:|---:|---:|---:|
+| 评测平均名次（越小越好） | 4.94 | 4.81 | 4.44 | 4.38 | **3.94** |
+| 评测前四率 | 0.38 | 0.50 | 0.62 | 0.62 | **0.69** |
+| 评测奖励 | −0.116 | −0.069 | 0.025 | 0.037 | 0.138 |
+
+| 训练步 | 1–5 | 6–10 | 11–15 | 16–20 |
+|---|---:|---:|---:|---:|
+| rollout 平均名次 | 5.80 | 5.86 | 4.38 | 4.33 |
+| rollout 奖励 | −0.340 | −0.346 | 0.004 | 0.034 |
+| 非法动作率 | 5.2% | 5.6% | 4.8% | **0** |
+| 平均输出长度 (token) | 23.6 | 19.3 | 16.3 | 8.9 |
+| 每步轨迹数 | 44.0 | 39.2 | 38.0 | 34.2 |
+| 每步 (s) | 67.0 | 63.7 | 60.2 | 51.6 |
+| 其中 backward (s) | 45.1 | 44.6 | 43.2 | 39.1 |
+
+对照（同 16 个评测 seed；脚本策略为 50 局）：
+
+| 策略 | 平均名次 | 前四率 | 非法率 |
+|---|---:|---:|---:|
+| 贪心脚本（买最强、全打出、升级） | 1.66（16 局 1.94） | — | — |
+| 随机脚本 | 7.06（16 局 6.88） | — | — |
+| 直接结束回合 | 7.80（16 局 7.88） | — | — |
+| 基座模型 greedy（v0；训练中同 seed 评测为 4.94，差别来自 MLX 非 batch-invariant 的 greedy 分歧） | 5.06 | 0.38 | 0 |
+| 基座模型 温度 1 | 6.38 | 0.12 | 6.4% |
+| **GRPO v20 greedy** | **3.94** | **0.69** | 0 |
+
+- 20 次 update 共 1354 s（含 5 次评测约 140 s），生成 11.6k token；训练等数据合计 20 s（第 1 步等首组 8 s，
+  第 13/14/19 步 1–8 s：评测与 rollout 同时占着引擎），版本差 ≤ 1，没有组被丢弃、没有组优势全 0。16 局评测名次的标准误约 0.5，v0 → v20 的 1.0 名提升
+  约 2 个标准误；rollout 每步只有 4 局、seed 各不相同，逐步噪声大，按 5 步平均看趋势。
+- 学到的行为：非法输出从 5% 降到 0，输出从 ~24 token（带解释）收敛到 `<action>N</action>`（~9 token），
+  名次从“随机水平附近”向贪心脚本靠拢；离贪心脚本（1.66）仍远 —— 20 步、每步 4 局的数据量很小。
+- behavior 与训练端 logprob：逐步 MAE 0.005–0.034、ratio 均值 1 ± 5e-3（同 M3：MLX 按形状选核的非
+  batch-invariant，逐位一致是 M6 exact 模式）。
+- update 耗时：每步约 20k token（每条轨迹 ~516 token，只有 ~18 个计分）、5–7 个 micro-batch，backward 占
+  ~80%（M6 FA2 反向内核；计分 token 这么少时，可只对最后一段做 backward 的前缀共享也在 M6 考虑）。
+
+决策延迟（从提交 prompt 到解析出动作，含媒体编码与 prefill）：
+
+| 场景 | 决策数 | p50 (s) | p95 (s) |
+|---|---:|---:|---:|
+| 单局（实机形态，c = 1，无训练） | 16 | 0.38 | 1.36（首个决策含预热） |
+| 8 局并发，无训练（`sim-model-t0`） | 153 | 1.15 | 1.98 |
+| 8 局并发，温度 1（`sim-model-t1`） | 173 | 0.99 | 3.71 |
+| 训练中评测（16 局评测 + 4 局 rollout 并发，训练 micro-batch 交错） | ~130–150 / 次 | 2.8–3.5 | 3.9–4.4 |
+
+延迟目标（本里程碑定）：实机决策 p50 ≤ 1.5 s、p95 ≤ 3 s（招募阶段 45 s 起、每回合 ≤ ~10 个决策，加上指针
+动画约 0.5 s/条）。实机只跑一局（c = 1），满足；`live --train` 用 η = 0，update 在两局之间进行（一局
+10+ 分钟，update ~50 s），训练 micro-batch（每个 ~9 s，占住引擎线程）不会插到实机决策之间。训练中的
+模拟器评测超标是 20 路并发 + 训练交错，不影响实机；M6 的 backward 提速与可抢占 micro-batch 会改善它。
+
+```sh
+# 模拟对局（脚本基线 / 基座模型）
+./target/debug/mini-skydive sim --policy greedy --games 50
+./target/debug/mini-skydive sim --policy model --games 16 --temperature 0 --out bench/results/m4/sim-model-t0.jsonl
+./target/debug/mini-skydive sim --policy model --games 16 --temperature 1 --out bench/results/m4/sim-model-t1.jsonl
+# 在线 RL
+./target/debug/mini-skydive train --steps 20 --eval-every 5 --save-every 10 --out bench/results/m4/skydive-grpo
+```
+
+注：本机 EDR 会拦截新编译的 release 二进制（启动即 SIGKILL），M4 全部用 dev 构建跑。MLX 固定按 Release
+编译、依赖 crate 为 opt-level 3，只有 workspace 自身是 opt-level 1（预处理、模板渲染、调度），所以上面的
+延迟略偏保守。

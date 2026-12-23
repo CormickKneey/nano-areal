@@ -33,3 +33,6 @@ codex-*-last.txt
 /bench/results/**/trajectories.jsonl
 /bench/results/**/media/
 /bench/results/**/adapter/
+
+# Recorded game logs are test fixtures (a global *.log ignore would drop them)
+!/examples/*/replay/*.log

@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/lang-Rust%201.94-orange" alt="Rust">
   <img src="https://img.shields.io/badge/compute-MLX%200.33%20+%20own%20FFI-blue" alt="MLX">
   <img src="https://img.shields.io/badge/models-Qwen3--VL%20·%20Qwen--Omni-green" alt="Qwen3-VL / Qwen-Omni">
-  <img src="https://img.shields.io/badge/status-M3-lightgrey" alt="M3">
+  <img src="https://img.shields.io/badge/status-M4-lightgrey" alt="M4">
 </p>
 
 </div>
@@ -31,7 +31,7 @@ v0.2 在一台 Mac 上跑异步智能体 RL 需要三个进程、两份权重（
 
 | 示例 | 内容 |
 |---|---|
-| **mini-skydive** | 炉石酒馆战棋在线 RL 智能体精简版：日志解析 + 关键帧 → 合法动作 → 点击执行，名次奖励，在线更新且不重启推理；附确定性回放环境 |
+| **[mini-skydive](examples/mini-skydive)** | 炉石酒馆战棋在线 RL 智能体精简版：日志解析 + 关键帧 → 合法动作 → 点击执行，名次奖励，在线更新且不重启推理；附确定性模拟器与回放环境 |
 | **omni-rl** | Qwen-Omni 全模态 RL（默认 Qwen2.5-Omni-3B，stretch Qwen3-Omni-30B-A3B）：音视频问答可验证奖励 GRPO；可选 skydive-omni（游戏画面 + 游戏音频） |
 
 ## 架构与扩展接口
@@ -83,6 +83,9 @@ cargo test --workspace
 ./target/release/archon rl --model mlx-community/Qwen3-VL-4B-Instruct-4bit \
   --train clevr_count_70k/train-00000-of-00021.parquet --test clevr_count_70k/test-00000-of-00001.parquet \
   --steps 30 --eval-every 5 --out runs/clevr
+
+# mini-skydive：模拟器上的在线 RL（实机 / 回放见 examples/mini-skydive）
+cargo run -p mini-skydive -- train --steps 20 --eval-every 5 --out runs/skydive
 ```
 
 `archon serve` 提供 `/v1/chat/completions`、`/v1/messages`（含 SSE 流式、tools、`return_token_ids` / logprobs）、`/tokenize`、`/metrics`。图像用 data URL；本地文件需 `--allowed-local-media-path <dir>`，远程 URL 需 `--allow-remote-media`；视频以帧列表传入 `{"type": "video", "video": [urls], "fps": 2}`。不支持的参数（惩罚项、结构化输出、强制 tool choice、音频）直接 400，不静默忽略。契约见 [docs/CONTRACTS.md §2e](docs/CONTRACTS.md)。
@@ -120,7 +123,7 @@ archon M1 引擎的目标是逐档不差于两者较优值。
 | M1 多模态引擎 | ViT + M-RoPE + DeepStack + 4bit 语言塔、paged KV、含媒体的连续批处理、前缀缓存、OpenAI/Anthropic SSE | 完成：M1.1 量化与真实权重完成；M1.2 完成——处理器（图像/视频/模板/token ids）对 HF 逐位一致，真实媒体请求端到端 logits/greedy 对 HF(bf16) 与 mlx-vlm(4bit) 一致；M1.3 完成——`AttentionStore`/`KvStore` 契约、PagedStore 与 dense 一致（reference 逐位、MLX 容差内、batch-invariant 逐位），MSL paged decode 内核比 gather + sdpa 快 3.2–4.4×；M1.4 完成——连续批处理引擎（含媒体分块 prefill、前缀/编码缓存、抢占、Philox 采样），批组成不改输出；M1.5 完成——`archon serve`（OpenAI + Anthropic），代理契约测试全过，真实 4bit 模型服务 skydive 式 prompt（2.5k token + 1280x720 帧 + tools）；M1.6 完成——融合 Metal kernel、split-KV、权重拼接、async eval，c=1 三项与 c=4/8 的 TTFT/吞吐达到 M0 目标，c≥4 单请求 decode 转 M6（见 `bench/README.md`） |
 | M2 训推一体 | QLoRA 共享基座、backward、4 种 loss、AdamW、adapter 热切换、exact 模式 | 完成：`Grad<B>` 自动微分后端（任意后端即可训练）、LoRA adapter 契约与引擎热切换（每 token 带 policy 版本）、可恢复 Trainer；reference 上训练端 logprob 与引擎 behavior logprob 逐位一致（MLX 6e-6）；S4 组一次 update 77.6 s（v0.2 1072 s，13.8×），峰值 7.2 GiB（v0.2 26.2 GB） |
 | M3 RL 运行时 | 轨迹存储、推理优先时分调度、off-policy、partial rollout | 完成：`archon-rl`（`Environment` / `Tasks` / `Reward` / `Evaluator` 接口，AReaL 式 staleness η + off-policy 过滤，生成与训练在同一引擎线程上交错，轨迹含媒体可回放，多轮 episode 录制）；`archon rl` 在真实 4bit Qwen3-VL-4B 上 CLEVR-count GRPO 30 步：held-out 正确率 0.60 → 0.78（v10 峰值）/ 0.74（v30），格式率 0.70 → 0.99，生成完全被训练掩盖（wait 0） |
-| M4 mini-skydive | Rust 智能体、回放环境、执行器、在线 RL 无重启 | |
+| M4 mini-skydive | Rust 智能体、回放环境、执行器、在线 RL 无重启 | 完成：`examples/mini-skydive`（v0.2 游戏逻辑逐模块移植 + `Game` / `GameFactory` 接口：确定性模拟器、Power.log 回放、实机 tail + 截屏 + CGEvent；进程内智能体 `SkydiveEnv` / `SkydiveEval`）；真实 4bit Qwen3-VL-4B 在模拟器上 20 次在线 update（每次 4 局，adapter 热切换不重启）：评测平均名次 4.94 → 3.94、前四率 0.38 → 0.69，非法输出 5% → 0；决策延迟单局 p50 0.38 s / p95 1.36 s；实机决策与回放逐条一致 |
 | M5 omni | 音频前端/编码器、TMRoPE、omni-rl | |
 | M6 性能 | metal-native 变体、Metal 4 TensorOps、batch-invariant 内核 | |
 
