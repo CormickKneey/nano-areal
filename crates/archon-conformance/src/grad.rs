@@ -75,6 +75,13 @@ fn extra_cases(r: &mut Rng) -> Vec<Case> {
             inputs: vec![f(r, &[1, 2, 300, 4]), f(r, &[1, 1, 310, 4]), f(r, &[1, 1, 310, 4])],
             tol,
         },
+        // Head dim 64 and more than 8 query rows: fused backends' kernels.
+        Case {
+            name: "sdpa causal gqa d64".into(),
+            op: Op::Sdpa { scale: 0.125, mask: crate::backend::Mask::Causal },
+            inputs: vec![f(r, &[1, 4, 16, 64]), f(r, &[1, 2, 20, 64]), f(r, &[1, 2, 20, 64])],
+            tol,
+        },
     ]
 }
 
@@ -93,7 +100,8 @@ fn all_f32(case: &Case) -> bool {
 fn differentiable(op: &Op, n: usize) -> Option<Vec<usize>> {
     use archon_core::{BinaryOp, ReduceOp, UnaryOp};
     Some(match op {
-        Op::Full { .. } => vec![],
+        // Backward kernels are checked against the reference, not differentiated.
+        Op::Full { .. } | Op::SdpaBackward { .. } => vec![],
         Op::Cast(_)
         | Op::Reshape(_)
         | Op::Permute(_)

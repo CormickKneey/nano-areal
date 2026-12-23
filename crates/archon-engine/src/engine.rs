@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use archon_core::{
-    Adapter, Backend, Error, KvStore, LogitsRows, MediaEmbedding, MediaInput, Modality, Model, Result, SeqChunk, SeqId,
-    SequenceLayout, forward_step,
+    Adapter, Backend, DType, Error, KvStore, LogitsRows, MediaEmbedding, MediaInput, Modality, Model, Result, SeqChunk,
+    SeqId, SequenceLayout, Tensor, forward_step,
 };
 use archon_nn::{BlockHash, PagedConfig, PagedStore, PrefixHit};
 
@@ -733,24 +733,30 @@ impl<B: Backend> Engine<B> {
         let t_eval = Instant::now();
         self.stats.time.build_us += (t_eval - t_build).as_micros() as u64;
 
-        // Lazy backends: materialize this step's KV writes with the logits.
-        let mut ts: Vec<&B::Tensor> = self.store.pools().map(|t| t.inner()).collect();
-        ts.extend(logits.iter().flatten().map(|t| t.inner()));
-        B::eval(&ts)?;
+        // Every sampled row as one f32 matrix, evaluated with this step's KV
+        // writes and read back in one copy (a per-row cast would cost lazy
+        // backends one more device round trip per request).
         let vocab = self.vocab;
-        let rows = logits
-            .into_iter()
-            .map(|l| {
-                let Some(t) = l else { return Ok(None) };
-                let row = t.to_vec_f32()?;
-                match row.len() == vocab {
-                    true => Ok(Some(row)),
-                    false => Err(Error::shape(format!("logits {:?} for vocab {vocab}", t.shape()))),
-                }
+        let picked = logits
+            .iter()
+            .flatten()
+            .map(|t| match t.numel() == vocab {
+                true => t.reshape(&[1, vocab]),
+                false => Err(Error::shape(format!("logits {:?} for vocab {vocab}", t.shape()))),
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
+        let host = match picked.is_empty() {
+            true => None,
+            false => Some(Tensor::concat(&picked.iter().collect::<Vec<_>>(), 0)?.cast(DType::F32)?),
+        };
+        let mut ts: Vec<&B::Tensor> = self.store.pools().map(|t| t.inner()).collect();
+        ts.extend(host.iter().map(|t| t.inner()));
+        B::eval(&ts)?;
+        let flat = host.map(|t| t.to_vec_f32()).transpose()?.unwrap_or_default();
+        let mut split = flat.chunks_exact(vocab);
+        let rows = logits.iter().map(|l| l.as_ref().and_then(|_| split.next()).map(<[f32]>::to_vec)).collect();
         self.stats.time.eval_us += t_eval.elapsed().as_micros() as u64;
-        rows
+        Ok(rows)
     }
 
     /// Commit a step's progress: cache full blocks, release media no longer

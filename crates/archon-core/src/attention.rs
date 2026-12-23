@@ -303,6 +303,141 @@ pub fn paged_attention_composed<B: Backend>(
     if outs.len() == 1 { Ok(outs.pop().expect("one sequence")) } else { B::concat(&outs.iter().collect::<Vec<_>>(), 0) }
 }
 
+/// f32 elements per `(B, Hq, rows, S)` score block of [`sdpa_backward_composed`].
+const SDPA_BLOCK: usize = 16 << 20;
+/// Query rows per block at most (finer blocks skip more of a causal mask).
+const SDPA_ROWS: usize = 256;
+
+/// Shapes of a [`Backend::sdpa_backward`] call: `(b, hq, hkv, l, s, d)`.
+pub fn check_sdpa_backward<B: Backend>(
+    q: &B::Tensor,
+    k: &B::Tensor,
+    v: &B::Tensor,
+    o: &B::Tensor,
+    g: &B::Tensor,
+    mask: AttnMask<'_>,
+) -> Result<(usize, usize, usize, usize, usize, usize)> {
+    let (qs, ks) = (B::shape(q), B::shape(k));
+    let (&[b, hq, l, d], &[bk, hkv, s, dk]) = (&qs[..], &ks[..]) else {
+        return Err(Error::shape(format!("sdpa backward q {qs:?} / k {ks:?} must be rank 4")));
+    };
+    let ok = bk == b
+        && dk == d
+        && B::shape(v) == ks
+        && B::shape(o) == qs
+        && B::shape(g) == qs
+        && hkv != 0
+        && hq % hkv == 0
+        && !(mask == AttnMask::Causal && s < l);
+    if !ok {
+        return Err(Error::shape(format!(
+            "sdpa backward q {qs:?} k {ks:?} v {:?} o {:?} g {:?} {mask:?}",
+            B::shape(v),
+            B::shape(o),
+            B::shape(g)
+        )));
+    }
+    Ok((b, hq, hkv, l, s, d))
+}
+
+/// The default [`Backend::sdpa_backward`]: recompute the probabilities in
+/// f32 query-row blocks and accumulate `(dq, dk, dv)` in f32. A causal block
+/// only multiplies the keys it can see, and its mask is zeros then one lower
+/// triangle (built once). As in FlashAttention-2, the softmax row term
+/// `rowsum(P * dP)` is taken as `rowsum(g * o)` from the forward output, and
+/// the scale rides on the (small) `q` side, so each score block sees as few
+/// elementwise passes as possible.
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_backward_composed<B: Backend>(
+    q: &B::Tensor,
+    k: &B::Tensor,
+    v: &B::Tensor,
+    o: &B::Tensor,
+    g: &B::Tensor,
+    scale: f32,
+    mask: AttnMask<'_>,
+) -> Result<[B::Tensor; 3]> {
+    type T<B> = Tensor<B>;
+    let (b, hq, hkv, l, s, d) = check_sdpa_backward::<B>(q, k, v, o, g, mask)?;
+    let f32 = |t: &B::Tensor| T::<B>::from_inner(t.clone()).cast(DType::F32);
+    let rep = hq / hkv;
+    let q5 = f32(q)?.mul_scalar(scale as f64)?.reshape(&[b, hkv, rep, l, d])?;
+    let k5 = f32(k)?.reshape(&[b, hkv, 1, s, d])?;
+    let v5 = f32(v)?.reshape(&[b, hkv, 1, s, d])?;
+    let g5 = f32(g)?.reshape(&[b, hkv, rep, l, d])?;
+    let rowsum = g5.mul(&f32(o)?.reshape(&[b, hkv, rep, l, d])?)?.sum(-1, true)?;
+    let rows = (SDPA_BLOCK / (b * hq * s).max(1)).clamp(1, SDPA_ROWS).min(l.max(1));
+    // Causal and bottom-right aligned: row i sees keys j <= i + off.
+    let causal = mask == AttnMask::Causal;
+    let off = s - l.min(s);
+    let tri = match causal {
+        true => {
+            let t: Vec<f32> =
+                (0..rows).flat_map(|i| (0..rows).map(move |j| if j <= i { 0.0 } else { f32::NEG_INFINITY })).collect();
+            Some(T::<B>::from_f32(&t, &[rows, rows])?)
+        }
+        false => None,
+    };
+    let pad = |part: T<B>, s1: usize| -> Result<T<B>> {
+        if s1 == s {
+            return Ok(part);
+        }
+        let zeros = T::<B>::zeros(&[b, hkv, s - s1, d], DType::F32)?;
+        T::concat(&[&part, &zeros], 2)
+    };
+    let (mut dqs, mut dk, mut dv) = (Vec::new(), None::<T<B>>, None::<T<B>>);
+    let mut l0 = 0;
+    while l0 < l {
+        let l1 = (l0 + rows).min(l);
+        let n = l1 - l0;
+        let s1 = if causal { l1 + off } else { s };
+        let (kc, vc) = if s1 == s { (k5.clone(), v5.clone()) } else { (k5.slice(3, 0, s1)?, v5.slice(3, 0, s1)?) };
+        let qc = q5.slice(3, l0, l1)?;
+        let gc = g5.slice(3, l0, l1)?;
+        let mut sc = qc.matmul(&kc.transpose(-1, -2)?)?;
+        if let Some(tri) = &tri {
+            let t = if n == rows { tri.clone() } else { tri.slice(0, 0, n)?.slice(1, 0, n)? };
+            let m = match l0 + off {
+                0 => t,
+                w => T::concat(&[&T::<B>::zeros(&[n, w], DType::F32)?, &t], 1)?,
+            };
+            sc = sc.add(&m)?;
+        } else if mask != AttnMask::None {
+            let add: Vec<f32> = (l0..l1)
+                .flat_map(|i| (0..s).map(move |j| if mask.allows(l, s, i, j) { 0.0 } else { f32::NEG_INFINITY }))
+                .collect();
+            sc = sc.add(&T::from_f32(&add, &[n, s])?)?;
+        }
+        let p = sc.softmax(-1)?;
+        let dp = gc.matmul(&vc.transpose(-1, -2)?)?;
+        // dS / scale; `qc` already carries the scale for dK.
+        let ds = p.mul(&dp.sub(&rowsum.slice(3, l0, l1)?)?)?;
+        let dq = ds.matmul(&kc)?.mul_scalar(scale as f64)?;
+        let acc = |prev: Option<T<B>>, part: T<B>| match prev {
+            Some(a) => a.add(&part),
+            None => Ok(part),
+        };
+        let dk1 = acc(dk.take(), pad(ds.transpose(-1, -2)?.matmul(&qc)?.sum(2, false)?, s1)?)?;
+        let dv1 = acc(dv.take(), pad(p.transpose(-1, -2)?.matmul(&gc)?.sum(2, false)?, s1)?)?;
+        // Bound the live score blocks on lazy backends.
+        if l1 < l {
+            B::eval(&[dq.inner(), dk1.inner(), dv1.inner()])?;
+        }
+        dqs.push(dq);
+        (dk, dv) = (Some(dk1), Some(dv1));
+        l0 = l1;
+    }
+    let dq = match dqs.len() {
+        0 => T::<B>::zeros(&[b, hkv, rep, 0, d], DType::F32)?,
+        1 => dqs.pop().expect("one block"),
+        _ => T::concat(&dqs.iter().collect::<Vec<_>>(), 3)?,
+    };
+    let zeros_kv = || T::<B>::zeros(&[b, hkv, s, d], DType::F32);
+    let (dk, dv) = (dk.map_or_else(zeros_kv, Ok)?, dv.map_or_else(zeros_kv, Ok)?);
+    let cast = |t: T<B>, like: &B::Tensor| t.cast(B::dtype(like)).map(T::into_inner);
+    Ok([cast(dq.reshape(&[b, hq, l, d])?, q)?, cast(dk, k)?, cast(dv, v)?])
+}
+
 /// The default [`Backend::scatter_rows`]: read back, overwrite, upload.
 pub fn scatter_rows_host<B: Backend>(dst: &B::Tensor, idx: &B::Tensor, src: &B::Tensor) -> Result<B::Tensor> {
     let (shape, dt) = (B::shape(dst), B::dtype(dst));

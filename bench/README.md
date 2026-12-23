@@ -401,3 +401,94 @@ HF_HUB_OFFLINE=1 ./target/debug/omni-rl eval --eval-per-kind 128 --adapter bench
 
 注：run 1/2 只保留最后一次存的 adapter（run 1 = v20，run 2 = v30）。release 构建的 `omni-rl` 被本机 EDR 拦截，
 同 M4 用 dev 构建（MLX 与依赖 crate 是优化构建）。
+
+## M6 验收：性能（2026-12-23）
+
+同一台机器、同一模型与协议（M0 / M1 / M2 节）。M6 交付两项：注意力反向成为标准 `Backend` 算子并在 MLX 上走融合 VJP，
+decode 每步的 logits 一次回读。原始结果：`bench/results/m6/`。
+
+### 注意力反向：`Backend::sdpa_backward`
+
+`sdpa_backward(q, k, v, o, g, scale, mask) -> [dq, dk, dv]` 是 `Backend` 的融合算子，默认实现就是 M2 的分块组合
+（`attention::sdpa_backward_composed`），任何后端不用改就有；`Grad<B>` 的 sdpa 规则调它。MLX 覆盖为对
+`fast::scaled_dot_product_attention` 做 `mlx_vjp`（`None` / `Causal` 掩码、同一浮点 dtype；`Segments` 或混合 dtype 回退到组合）：
+MLX 的融合前向顺带输出 log-sum-exp，再跑分块的 Metal 反向。契约与容差见 `docs/CONTRACTS.md` §1。
+
+单次因果注意力反向（bf16、D 128，10 次平均；`cargo test -p archon-mlx --release --lib -- --ignored --nocapture bench_sdpa_backward`）：
+
+| 头（Hq / Hkv）、L | 融合前向 (ms) | 融合反向 (ms) | 分块组合 (ms) | 加速 |
+|---|---:|---:|---:|---:|
+| 32 / 8（Qwen3-VL-4B），1537 | 1.30 | **10.3** | 21.7 | 2.1× |
+| 16 / 2（Qwen2.5-Omni-3B），1100 | 0.55 | **3.4** | 6.5 | 1.9× |
+| 16 / 2，2600 | 1.72 | **12.4** | 27.6 | 2.2× |
+
+组合的 21.7 ms 与 M2 节记录的 22.3 ms 一致。M2 估计融合反向能到约 5 ms，MLX 的 VJP 实际是 10.3 ms（前向的 8 倍），
+所以 S4 省下的约是估计的一半。
+
+S4 一次 update（`archon bench train`，同 M2：18 条序列 27,667 token，QLoRA rank 16，GRPO + KL 0.01）。同一天交替跑，
+基线临时让 MLX 的 `sdpa_backward` 走默认组合（即 M5 及之前的行为；开关已删除）：
+
+| | update (s)，4 次 | 均值 | backward (s)，4 次 | 均值 | 峰值 (GiB) |
+|---|---|---:|---|---:|---:|
+| 分块组合（M2–M5） | 82.9 / 82.2 / 80.9 / 83.1 | 82.3 | 55.0 / 53.6 / 54.4 / 53.4 | 54.1 | 6.95–7.20 |
+| 融合 VJP（M6） | 74.1 / 75.4 / 76.6 / 76.4 | **75.6** | 46.6 / 46.4 / 49.3 / 47.7 | **47.5** | 7.25–7.42 |
+
+backward −12%，update −8%；loss 相同，grad norm 差 < 0.05%（P / dS 在 bf16 里乘）。融合路径峰值多 0.2–0.3 GiB。M2 节的 77.6 s / 52.3 s 是另一天测的；今天同一份组合基线是 82.3 s / 54.1 s，
+比较以同日交替的数字为准。原始结果：`train-s4-text-composed-{1,2}.json`、`train-s4-text-fused-1.json`、`train-s4-text.json`。
+
+反向剖析（`--sequences 6 --steps 1 --profile`，9,223 token，`train-profile-6seq.txt`）：注意力规则 5.1 s → **2.65 s**；
+量化 matmul 4.42 s、LoRA linear 4.23 s、GLU 1.61 s、两种 norm 2.03 s 与 M2 同量级（惰性重算前向记在第一个触发它的规则上，
+所以各规则之间会互相挪动，端到端以上表为准）。注意力不再是最大的一项；剩下的大头是量化 matmul 的转置与逐层重算前向。
+
+### decode 一步一次回读
+
+之前每个采样行单独 `cast(f32)` 再 `to_vec`，对惰性后端是每请求每步一次 GPU 往返。现在所有采样行拼成一个 f32 矩阵，
+与本步的 KV 写入一起 `eval`、一次拷回。进程内引擎 A/B（`archon bench engine --concurrency 1,4,8 --max-tokens 256
+--temperature 0`，同一棵树只回退这一段；`engine-readback-ab.md`，新 3 次、旧 2 次交替）：
+
+| c | decode 步 (ms)：旧 → 新 | eval 阶段 (ms)：旧 → 新 | output tok/s：旧 → 新 |
+|---:|---|---|---|
+| 1 | 11.1–11.7 → 11.0–11.3 | 4.45–4.64 → 4.42–4.56 | 73–77 → 76–78 |
+| 4 | 15.4–16.1 → 14.3–15.0 | 6.54–6.74 → 5.75–5.97 | 162–169 → 176–179 |
+| 8 | 18.9–19.7 → **17.5–17.7** | 8.50–8.88 → 7.16–7.36 | 212–226 → 235–247 |
+
+c=1 只有一行，不受影响。
+
+### 服务端对比 M0 基线（`archon bench serve`，M0 协议）
+
+| c | TTFT p50 (s)：M1.6 → **M6**（目标 ≤） | decode tok/s/req：M1.6 → **M6**（目标 ≥） | output tok/s：M1.6 → **M6**（目标 ≥） | e2e p50 (s)：M1.6 → M6 |
+|---:|---|---|---|---|
+| 1 | 0.497 → **0.498** ✅（0.516） | 93.8 → **93.5** ✅（91.4） | 79.7 → **79.4** ✅（76.6） | 3.21 → 3.22 |
+| 4 | 1.419 → **1.420** ✅（1.783） | 61.5 ❌ → **63.3** ✅（63.0） | 183.7 → **187.5** ✅（167.2） | 5.57 → 5.45 |
+| 8 | 2.362 → **2.348** ✅（3.408） | 42.6 ❌ → **45.1** ❌（47.7） | 245.4 → **255.4** ✅（234.7） | 8.31 → 8.01 |
+
+峰值内存与 M1.6 相同（6.90 / 7.38 / 7.91 GiB）。c=4 的 decode 刚过线（63.3 vs 63.0，在复测波动内）；c=8 的 decode
+仍差 5%：默认预算下需要纯 decode 步 ≤ 14.9 ms，现在 17.5 ms，roofline ≈ 14.4 ms（M1 节）。把预算调到 4096
+（`archon-b4096.json`）只是换到另一侧：c=4 decode 71.4 但 TTFT 1.916 s ❌，c=8 decode 44.1、TTFT 2.64 s，默认 2048 不变。
+对比两家基线：c=8 TTFT 比 vllm-metal 低 31%、吞吐高 9%，单请求 decode 低 5%；c=4 三项都优于两家。
+
+### 没做的（原 M6 范围）
+
+- **`metal-native` 变体 / Metal 4 TensorOps**：MLX 0.33 的 GEMM 与 qmm 已经走 M5 的 Neural Accelerator（bf16 GEMM
+  24.5 TFLOP/s，M0 节），prefill 已在这个 roofline 上；手写一套只会重做 MLX 已有的东西。按 plan §3 留给 M7 的可选变体。
+- **exact 模式（batch-invariant 内核）**：MLX 按形状选核，逐位一致意味着 token 路径上的每个内核（qmm、注意力、norm）
+  都要自己写、并由引擎和训练前向共用。M3–M5 的 RL 运行中 MLX 漂移一直是平的（MAE 0.005–0.034、ratio 1 ± 5e-3），
+  importance ratio 会修正它；reference 后端仍是逐位。见 `docs/CONTRACTS.md` §5。
+- **投机解码**（可选）：RL rollout 的主负载是批量 decode，批量下投机解码的收益小；c=1 已达标；还要额外的 draft 模型、内存，
+  以及让 behavior logprob 仍然来自目标模型。
+- **c=8 decode 剩余 3 ms**：GPU 侧采样让下一步不等 CPU（流水化 decode）、KV 写入与 q/k norm + rope 合并、可选 int8 KV。
+
+```sh
+cargo test -p archon-mlx --release --lib -- --ignored --nocapture bench_sdpa_backward
+HF_HUB_OFFLINE=1 ./target/release/archon bench train --model mlx-community/Qwen3-VL-4B-Instruct-4bit \
+  --steps 2 --out bench/results/m6/train-s4-text.json
+HF_HUB_OFFLINE=1 ./target/release/archon bench train --model mlx-community/Qwen3-VL-4B-Instruct-4bit \
+  --sequences 6 --steps 1 --profile
+HF_HUB_OFFLINE=1 ./target/release/archon bench engine --model mlx-community/Qwen3-VL-4B-Instruct-4bit \
+  --concurrency 1,4,8 --max-tokens 256 --temperature 0
+HF_HUB_OFFLINE=1 ./target/release/archon serve --model mlx-community/Qwen3-VL-4B-Instruct-4bit \
+  --port 8011 --max-num-seqs 8 &
+./target/release/archon bench serve --url http://127.0.0.1:8011 \
+  --model mlx-community/Qwen3-VL-4B-Instruct-4bit --label "archon M6" --concurrency 1,4,8 \
+  --extra "$EXTRA" --pid $! --out bench/results/m6/archon.json
+```

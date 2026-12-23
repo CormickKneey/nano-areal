@@ -50,6 +50,31 @@ fn mlx_sdpa_segment_strategies() {
     report.assert_ok();
 }
 
+/// The fused SDPA backward at training shapes: the text towers' head dim
+/// 128 with GQA, past one 256-row block of the composition, and past one
+/// 1024-row tile of MLX's blocked VJP.
+#[test]
+fn mlx_sdpa_backward_training_shapes() {
+    let mut rng = Rng::new(11);
+    let mut cases = Vec::new();
+    for (hkv, rep, l, s, d) in [(2, 4, 300, 300, 128), (1, 2, 1100, 1100, 64), (1, 2, 700, 1030, 64)] {
+        for dt in [DType::F32, DType::BF16] {
+            let x = |r: &mut Rng, h: usize, n: usize| Input::random(r, &[1, h, n, d], dt, -2.0, 2.0);
+            let inputs =
+                vec![x(&mut rng, hkv * rep, l), x(&mut rng, hkv, s), x(&mut rng, hkv, s), x(&mut rng, hkv * rep, l)];
+            cases.push(Case {
+                name: format!("sdpa_backward {dt} hq{} hkv{hkv} L{l} S{s} D{d} causal", hkv * rep),
+                op: Op::SdpaBackward { scale: (d as f32).powf(-0.5), mask: Mask::Causal },
+                inputs,
+                tol: backend::tol_sdpa_backward(dt),
+            });
+        }
+    }
+    let report = backend::check_cases::<Mlx>("mlx sdpa backward", &cases);
+    println!("{}", report.details());
+    report.assert_ok();
+}
+
 #[test]
 fn mlx_matches_hf_tiny_qwen3_vl() {
     let report = model::check_fixture::<Mlx>(fixture_dir("tiny-qwen3-vl")).expect("fixture run");

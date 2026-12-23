@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/lang-Rust%201.94-orange" alt="Rust">
   <img src="https://img.shields.io/badge/compute-MLX%200.33%20+%20own%20FFI-blue" alt="MLX">
   <img src="https://img.shields.io/badge/models-Qwen3--VL%20·%20Qwen--Omni-green" alt="Qwen3-VL / Qwen-Omni">
-  <img src="https://img.shields.io/badge/status-M5-lightgrey" alt="M5">
+  <img src="https://img.shields.io/badge/status-M6-lightgrey" alt="M6">
 </p>
 
 </div>
@@ -128,7 +128,7 @@ archon M1 引擎的目标是逐档不差于两者较优值。
 | M3 RL 运行时 | 轨迹存储、推理优先时分调度、off-policy、partial rollout | 完成：`archon-rl`（`Environment` / `Tasks` / `Reward` / `Evaluator` 接口，AReaL 式 staleness η + off-policy 过滤，生成与训练在同一引擎线程上交错，轨迹含媒体可回放，多轮 episode 录制）；`archon rl` 在真实 4bit Qwen3-VL-4B 上 CLEVR-count GRPO 30 步：held-out 正确率 0.60 → 0.78（v10 峰值）/ 0.74（v30），格式率 0.70 → 0.99，生成完全被训练掩盖（wait 0） |
 | M4 mini-skydive | Rust 智能体、回放环境、执行器、在线 RL 无重启 | 完成：`examples/mini-skydive`（v0.2 游戏逻辑逐模块移植 + `Game` / `GameFactory` 接口：确定性模拟器、Power.log 回放、实机 tail + 截屏 + CGEvent；进程内智能体 `SkydiveEnv` / `SkydiveEval`）；真实 4bit Qwen3-VL-4B 在模拟器上 20 次在线 update（每次 4 局，adapter 热切换不重启）：评测平均名次 4.94 → 3.94、前四率 0.38 → 0.69，非法输出 5% → 0；决策延迟单局 p50 0.38 s / p95 1.36 s；实机决策与回放逐条一致 |
 | M5 omni | 音频前端/编码器、TMRoPE、omni-rl | 完成：Qwen2.5-Omni 作为第二个模型族（一个目录 + 注册表一行，`Model<B>` / 引擎 / 训练 / RL 接口一行未改）；音频前端（WAV、重采样、Whisper log-mel，对 HF 1e-4 内）、音频编码器、TMRoPE 音视频交错（对 HF 逐位）；服务支持 `input_audio` / 视频音轨；真实 Qwen2.5-Omni-3B 全模态 parity（greedy 24/24）；`examples/omni-rl` 在合成 AV-QA 上 GRPO：384 题 held-out 0.333 → 0.380（96 题 0.302 → 0.396，逐版不降），提升主要来自格式，pitch / sync 感知 30 步内未学到；发现并修复 GRPO 向选项字母 `A` 塌缩（`Tasks::group` 组内选项轮换） |
-| M6 性能 | metal-native 变体、Metal 4 TensorOps、batch-invariant 内核 | |
+| M6 性能 | metal-native 变体、Metal 4 TensorOps、batch-invariant 内核 | 完成：注意力反向成为标准 `Backend::sdpa_backward` 算子（默认分块组合，任何后端可用；MLX 走融合 VJP，单次反向 2.1× 快），S4 update 82.3 → 75.6 s（backward −12%）；decode 一步一次回读，c=4 单请求 decode 达到 M0 目标（63.3），c=8 为 45.1（目标 47.7，仍差 5%）；metal-native / Metal 4 TensorOps（MLX 已走 Neural Accelerator）、exact 模式、投机解码未做，理由见 `docs/v0.3-plan.md` §16 与 `bench/README.md` |
 
 完整计划见 [docs/v0.3-plan.md](docs/v0.3-plan.md)。
 

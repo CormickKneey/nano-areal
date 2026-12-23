@@ -520,123 +520,25 @@ impl OwnedMask {
     }
 }
 
-/// f32 elements per `(B, Hq, rows, S)` score block of the SDPA backward.
-const SDPA_BLOCK: usize = 16 << 20;
-/// Query rows per block at most (finer blocks skip more of a causal mask).
-const SDPA_ROWS: usize = 256;
-
-/// SDPA backward: recompute the probabilities in query-row blocks (f32) and
-/// return `(dq, dk, dv)`. A causal block only multiplies the keys it can
-/// see, and its mask is zeros then one lower triangle (built once). As in
-/// FlashAttention-2, the softmax row term `rowsum(P * dP)` is taken as
-/// `rowsum(dO * O)` from the forward output `y`, and the scale rides on the
-/// (small) `q` side, so each score block sees as few elementwise passes as
-/// possible.
-#[allow(clippy::too_many_arguments)]
+/// [`Backend::sdpa_backward`]. The `SdpaNoRowsum` flaw runs the default
+/// composition on a zero forward output instead, which drops exactly the
+/// softmax row term `rowsum(g * o)`.
 fn sdpa_backward<B: Backend>(
-    q: &T<B>,
-    k: &T<B>,
-    v: &T<B>,
-    y: &T<B>,
-    g: &T<B>,
+    qkv: &[B::Tensor],
+    o: &B::Tensor,
+    g: &B::Tensor,
     scale: f32,
-    mask: &OwnedMask,
-    needs: &[bool],
-) -> Result<[Option<B::Tensor>; 3]> {
-    let (qs, ks) = (q.shape(), k.shape());
-    let (&[b, hq, l, d], &[_, hkv, s, _]) = (&qs[..], &ks[..]) else {
-        return Err(Error::shape(format!("sdpa backward q {qs:?} k {ks:?}")));
+    mask: AttnMask<'_>,
+) -> Result<[B::Tensor; 3]> {
+    let [q, k, v] = qkv else {
+        return Err(Error::invalid("sdpa backward needs q, k, v"));
     };
-    let rep = hq / hkv;
-    let q5 = f32(q)?.mul_scalar(scale as f64)?.reshape(&[b, hkv, rep, l, d])?;
-    let k5 = f32(k)?.reshape(&[b, hkv, 1, s, d])?;
-    let v5 = f32(v)?.reshape(&[b, hkv, 1, s, d])?;
-    let g5 = f32(g)?.reshape(&[b, hkv, rep, l, d])?;
-    let rowsum = g5.mul(&f32(y)?.reshape(&[b, hkv, rep, l, d])?)?.sum(-1, true)?;
     #[cfg(feature = "flaws")]
-    let rowsum = if flaw() == GradFlaw::SdpaNoRowsum { rowsum.mul_scalar(0.0)? } else { rowsum };
-    let rows = (SDPA_BLOCK / (b * hq * s).max(1)).clamp(1, SDPA_ROWS).min(l.max(1));
-    // Causal and bottom-right aligned: row i sees keys j <= i + off.
-    let causal = matches!(mask, OwnedMask::Causal) && s >= l;
-    let off = s - l.min(s);
-    let tri = match causal {
-        true => {
-            let t: Vec<f32> =
-                (0..rows).flat_map(|i| (0..rows).map(move |j| if j <= i { 0.0 } else { f32::NEG_INFINITY })).collect();
-            Some(T::<B>::from_f32(&t, &[rows, rows])?)
-        }
-        false => None,
-    };
-    let pad = |part: T<B>, s1: usize| -> Result<T<B>> {
-        if s1 == s {
-            return Ok(part);
-        }
-        let zeros = T::<B>::zeros(&[b, hkv, s - s1, d], DType::F32)?;
-        T::concat(&[&part, &zeros], 2)
-    };
-    let (mut dqs, mut dk, mut dv) = (Vec::new(), None::<T<B>>, None::<T<B>>);
-    let mut l0 = 0;
-    while l0 < l {
-        let l1 = (l0 + rows).min(l);
-        let n = l1 - l0;
-        let s1 = if causal { l1 + off } else { s };
-        let (kc, vc) = if s1 == s { (k5.clone(), v5.clone()) } else { (k5.slice(3, 0, s1)?, v5.slice(3, 0, s1)?) };
-        let qc = q5.slice(3, l0, l1)?;
-        let gc = g5.slice(3, l0, l1)?;
-        let mut sc = qc.matmul(&kc.transpose(-1, -2)?)?;
-        if let Some(tri) = &tri {
-            let t = if n == rows { tri.clone() } else { tri.slice(0, 0, n)?.slice(1, 0, n)? };
-            let m = match l0 + off {
-                0 => t,
-                w => T::concat(&[&T::<B>::zeros(&[n, w], DType::F32)?, &t], 1)?,
-            };
-            sc = sc.add(&m)?;
-        } else if !matches!(mask, OwnedMask::None) {
-            let m = mask.get();
-            let add: Vec<f32> = (l0..l1)
-                .flat_map(|i| (0..s).map(move |j| if m.allows(l, s, i, j) { 0.0 } else { f32::NEG_INFINITY }))
-                .collect();
-            sc = sc.add(&T::from_f32(&add, &[n, s])?)?;
-        }
-        let p = sc.softmax(-1)?;
-        let dp = gc.matmul(&vc.transpose(-1, -2)?)?;
-        // dS / scale; `qc` already carries the scale for dK.
-        let ds = p.mul(&dp.sub(&rowsum.slice(3, l0, l1)?)?)?;
-        let mut done = Vec::new();
-        if needs[0] {
-            let dq = ds.matmul(&kc)?.mul_scalar(scale as f64)?;
-            done.push(dq.clone());
-            dqs.push(dq);
-        }
-        if needs[1] {
-            let part = pad(ds.transpose(-1, -2)?.matmul(&qc)?.sum(2, false)?, s1)?;
-            let acc = match dk.take() {
-                Some(a) => a.add(&part)?,
-                None => part,
-            };
-            done.push(acc.clone());
-            dk = Some(acc);
-        }
-        if needs[2] {
-            let part = pad(p.transpose(-1, -2)?.matmul(&gc)?.sum(2, false)?, s1)?;
-            let acc = match dv.take() {
-                Some(a) => a.add(&part)?,
-                None => part,
-            };
-            done.push(acc.clone());
-            dv = Some(acc);
-        }
-        // Bound the live score blocks on lazy backends.
-        if l1 < l {
-            B::eval(&done.iter().map(|t| t.inner()).collect::<Vec<_>>())?;
-        }
-        l0 = l1;
+    if flaw() == GradFlaw::SdpaNoRowsum {
+        let zero = B::full(&B::shape(o), 0.0, B::dtype(o))?;
+        return archon_core::attention::sdpa_backward_composed::<B>(q, k, v, &zero, g, scale, mask);
     }
-    let dq = match needs[0] {
-        true => Some(T::concat(&dqs.iter().collect::<Vec<_>>(), 3)?.reshape(&[b, hq, l, d])?.into_inner()),
-        false => None,
-    };
-    Ok([dq, dk.map(T::into_inner), dv.map(T::into_inner)])
+    B::sdpa_backward(q, k, v, o, g, scale, mask)
 }
 
 /// Opt-in per-rule timing of [`Tape::backward`] on this thread, keyed by
@@ -1138,8 +1040,8 @@ impl<B: Backend> Backend for Grad<B> {
         let mask = OwnedMask::new(mask);
         op1(&[q, k, v], y, |needs| {
             Box::new(move |gs| {
-                let [q, k, v] = [0, 1, 2].map(|i| wrap::<B>(&v3[i]));
-                Ok(sdpa_backward(&q, &k, &v, &wrap::<B>(&yv), &g0::<B>(gs), scale, &mask, &needs)?.into())
+                let grads = sdpa_backward::<B>(&v3, &yv, g0::<B>(gs).inner(), scale, mask.get())?;
+                Ok(grads.into_iter().zip(needs).map(|(g, need)| need.then_some(g)).collect())
             })
         })
     }

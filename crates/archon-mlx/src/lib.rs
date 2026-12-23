@@ -23,10 +23,11 @@ mod kernels;
 mod paged;
 #[cfg(test)]
 mod probe;
+mod sdpa_vjp;
 
 use std::ffi::{c_int, c_void};
 
-use archon_core::attention::PagedMeta;
+use archon_core::attention::{self, PagedMeta};
 use archon_core::backend::{AttnMask, Backend, BinaryOp, ReduceOp, UnaryOp};
 use archon_core::host::HostData;
 use archon_core::quant::{QuantMode, QuantSpec};
@@ -585,6 +586,26 @@ impl Backend for Mlx {
                 let mask = Self::from_host(HostData::Raw { dtype: DType::Bool, bytes: &m }, &[l, s])?;
                 sdpa_raw(q, k, v, scale, false, Some(&mask))
             }
+        }
+    }
+
+    fn sdpa_backward(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        o: &Array,
+        g: &Array,
+        scale: f32,
+        mask: AttnMask<'_>,
+    ) -> Result<[Array; 3]> {
+        attention::check_sdpa_backward::<Self>(q, k, v, o, g, mask)?;
+        let dt = q.dtype();
+        let fused = dt.is_float() && [k, v, g].iter().all(|t| t.dtype() == dt);
+        match mask {
+            AttnMask::None | AttnMask::Causal if fused => {
+                sdpa_vjp::sdpa_vjp(q, k, v, g, scale, mask == AttnMask::Causal)
+            }
+            _ => attention::sdpa_backward_composed::<Self>(q, k, v, o, g, scale, mask),
         }
     }
 

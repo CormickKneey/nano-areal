@@ -87,6 +87,13 @@ pub enum Op {
         scale: f32,
         mask: Mask,
     },
+    /// Inputs `q, k, v, g`: `o = sdpa(q, k, v)` on the backend under test,
+    /// then `sdpa_backward(q, k, v, o, g)`; the output stacks the flattened
+    /// `(dq, dk, dv)`.
+    SdpaBackward {
+        scale: f32,
+        mask: Mask,
+    },
     /// Inputs `w, scales, biases`.
     Dequantize(QuantSpec),
     /// Inputs `x, w, scales, biases`.
@@ -121,6 +128,7 @@ impl Op {
                 | Op::Rope
                 | Op::Glu(_)
                 | Op::Sdpa { .. }
+                | Op::SdpaBackward { .. }
                 | Op::Dequantize(_)
                 | Op::QuantizedMatmul(_)
                 | Op::QuantizedMatmulRev(_)
@@ -267,6 +275,14 @@ pub fn apply<X: Backend>(op: &Op, ins: &[X::Tensor]) -> Result<X::Tensor> {
         Op::Rope => X::rope(&ins[0], &ins[1], &ins[2]),
         Op::Glu(act) => X::glu(*act, &ins[0], &ins[1]),
         Op::Sdpa { scale, mask } => X::sdpa(&ins[0], &ins[1], &ins[2], *scale, mask.as_mask()),
+        Op::SdpaBackward { scale, mask } => {
+            let (q, k, v, g) = (&ins[0], &ins[1], &ins[2], &ins[3]);
+            let o = X::sdpa(q, k, v, *scale, mask.as_mask())?;
+            let grads = X::sdpa_backward(q, k, v, &o, g, *scale, mask.as_mask())?;
+            let flat =
+                grads.iter().map(|t| X::reshape(t, &[X::shape(t).iter().product()])).collect::<Result<Vec<_>>>()?;
+            X::concat(&flat.iter().collect::<Vec<_>>(), 0)
+        }
         Op::Dequantize(spec) => X::dequantize(&ins[0], &ins[1], &ins[2], *spec),
         Op::QuantizedMatmul(spec) => X::quantized_matmul(&ins[0], &ins[1], &ins[2], &ins[3], *spec),
         Op::QuantizedMatmulRev(spec) => X::quantized_matmul_rev(&ins[0], &ins[1], &ins[2], &ins[3], *spec),
@@ -743,6 +759,47 @@ pub fn cases(seed: u64) -> Vec<Case> {
             (Mix::Shared, 32, 3, 2, 5),
         ] {
             out.push(paged_case(r, dt, mix, d, rep, hkv, bs));
+        }
+    }
+    out.extend(sdpa_backward_cases(&mut Rng::new(seed ^ 0x5D9A_BAC4)));
+    out
+}
+
+/// Tolerance of [`Op::SdpaBackward`]: fused kernels may keep the
+/// probabilities and `dS` in the input dtype for the matmuls (as
+/// FlashAttention-2 does), so half-precision cases get a few more ulps of the
+/// gradient's scale than an elementwise op.
+pub fn tol_sdpa_backward(dtype: DType) -> Tol {
+    match dtype {
+        DType::F32 => Tol::new(1e-4, 1e-4),
+        DType::BF16 => Tol::new(6e-2, 3e-2),
+        DType::F16 => Tol::new(8e-3, 4e-3),
+        _ => EXACT,
+    }
+}
+
+/// SDPA backward: small shapes of every mask (where fused kernels fall back),
+/// and fused-kernel shapes (head dims 64/128, more than 8 query rows, GQA,
+/// causal with fewer queries than keys).
+fn sdpa_backward_cases(r: &mut Rng) -> Vec<Case> {
+    let mut out = Vec::new();
+    for dt in FLOATS {
+        for (mask, batch, hkv, rep, l, s, d) in [
+            (Mask::None, 2, 1, 2, 5, 7, 8),
+            (Mask::Causal, 1, 2, 2, 6, 9, 4),
+            (Mask::Segments(vec![0, 4, 9]), 1, 1, 2, 9, 9, 8),
+            (Mask::Causal, 1, 2, 2, 24, 24, 64),
+            (Mask::Causal, 1, 1, 4, 16, 40, 128),
+            (Mask::None, 2, 2, 1, 12, 20, 64),
+        ] {
+            let x = |r: &mut Rng, h: usize, n: usize| Input::random(r, &[batch, h, n, d], dt, -2.0, 2.0);
+            let ins = vec![x(r, hkv * rep, l), x(r, hkv, s), x(r, hkv, s), x(r, hkv * rep, l)];
+            out.push(case(
+                format!("sdpa_backward {dt} b{batch} hq{} hkv{hkv} L{l} S{s} D{d} {mask:?}", hkv * rep),
+                Op::SdpaBackward { scale: (d as f32).powf(-0.5), mask },
+                ins,
+                tol_sdpa_backward(dt),
+            ));
         }
     }
     out

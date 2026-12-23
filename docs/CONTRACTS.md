@@ -9,8 +9,8 @@ index and the tolerance table.
 A backend is a zero-sized marker type with an associated tensor handle. It
 implements ~25 **primitives** (host transfer, `full`, `cast`, shape ops,
 unary/binary/reduce, `matmul`, `gather`). **Fused operators** — `softmax`,
-`linear`, `rms_norm`, `layer_norm`, `rope`, `sdpa`, `glu`, `add_rms_norm`,
-`rms_norm_rope` — have default compositions over the primitives and may be
+`linear`, `rms_norm`, `layer_norm`, `rope`, `sdpa`, `sdpa_backward`, `glu`,
+`add_rms_norm`, `rms_norm_rope` — have default compositions over the primitives and may be
 overridden by fast kernels. Each fused operator rounds where its composition
 rounds:
 
@@ -70,6 +70,25 @@ D ∈ 32·{1..8}, Hq/Hkv ≤ 8, Hq/Hkv·D ≤ 1024 use the composition. Cases: t
 scatters and six paged steps (decode / mixed / long / prefill / shared-pool
 mixes, D ∈ {8..128}, shuffled blocks, garbage in unused rows) per float dtype.
 
+**Attention backward** — `sdpa_backward(q, k, v, o, g, scale, mask)` →
+`[dq, dk, dv]`, shaped and typed like `q, k, v`, accumulated in f32: the
+gradient of `sdpa` for the output cotangent `g`, with `o` the forward output.
+`Grad<B>` calls it for every `sdpa` rule. Default
+(`attention::sdpa_backward_composed`): f32 probabilities recomputed in
+≤ 256-row query blocks, a causal block multiplying only the keys it sees, the
+FlashAttention-2 row term `rowsum(g ∘ o)` and the scale on `q`. MLX:
+`Segments` masks and mixed dtypes use the composition; `None` / `Causal`
+trace `fast::scaled_dot_product_attention` under `mlx_vjp`, so MLX's fused
+forward also emits the log-sum-exp and its blocked Metal VJP runs (f32
+scores, P / dS in the input dtype for the steel/NAX GEMMs, f32 accumulators,
+key tiles above the causal diagonal skipped, GQA through a broadcast stride);
+`o` is recomputed there, not read. Cases: six shapes per float dtype (small
+heads under every mask; D 64 / 128 with more than 8 query rows, GQA, causal
+with `L < S`), on `B` and `Composed<B>`, with the `sdpa_backward` row of the
+table below (half-precision kernels may keep P / dS in the input dtype, as
+FlashAttention-2 does); MLX adds training shapes (Hq 8 / Hkv 2 / D 128 /
+L 300, and L 1100 or L 700 / S 1030 across its 1024-row tiles).
+
 Conventions: row-major logical layout; NumPy broadcasting with equal dtypes;
 reductions and softmax accumulate in ≥ f32; invalid shapes/dtypes return
 `Err`, never panic. `sdpa` masks: `None`, `Causal` (bottom-right aligned:
@@ -87,6 +106,7 @@ Checked by `backend::check_all::<B>()`: every case on `B` against
 | f16 | 4e-3 | 2e-3 |
 | bf16 | 3e-2 | 1.6e-2 |
 | integer / bool | exact | exact |
+| `sdpa_backward` f32 / f16 / bf16 | 1e-4 / 8e-3 / 6e-2 | 1e-4 / 4e-3 / 3e-2 |
 
 ## 2. Model contract (`archon_core::Model<B>`)
 
@@ -587,7 +607,7 @@ real HTTP server and checks the recorded trajectories against the served
 tokens. On the real 4-bit Qwen3-VL-4B with bf16 activations, MLX's
 shape-dependent kernels give behavior drift MAE 0.010–0.019 per step (max
 0.5–2.2 on rare low-probability tokens, flat over 30 CLEVR steps, ratio mean
-within 1 ± 1.2e-3) — bit-exactness on MLX is M6's exact mode.
+within 1 ± 1.2e-3) — bit-exactness on MLX is the deferred exact mode (§5).
 
 ## 2h. Game agent (`examples/mini-skydive`)
 
@@ -710,8 +730,13 @@ check that names it.
 
 ## 5. Planned (later milestones)
 
-- **Exact mode on MLX (M6)**: batch-invariant matmul / attention kernels so
-  the §2f on-policy equality holds bit for bit on MLX too (today: reference).
+- **Exact mode on MLX (deferred past M6)**: batch-invariant qmm / attention
+  / norm kernels shared by the engine and the training forward, so the §2f
+  on-policy equality holds bit for bit on MLX too (today: reference). MLX
+  picks kernels by shape, so this means owning every kernel on the token
+  path. Across the M3–M5 RL runs the MLX drift stayed flat (behavior vs
+  trainer MAE 0.005–0.034 per step, importance ratio 1 ± 5e-3) and the
+  ratio corrects it.
 - **Qwen3-Omni-30B-A3B (stretch)**: MoE thinker (`gather_qmm` routing,
   AuT audio encoder at 12.5 Hz). Not implemented: 4-bit weights alone are
   ~17 GB, so on the 24 GB development machine it is inference-only at best;

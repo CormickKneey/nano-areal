@@ -242,14 +242,13 @@ pub(crate) fn vec_get(v: sys::mlx_vector_array, i: usize) -> Result<Array> {
     Ok(a)
 }
 
-// ---- closure plumbing (autograd / compile). Only the probe tests use it
-// until the M2 training backend lands. ----------------------------------------
+// ---- closure plumbing (autograd / compile): the SDPA backward traces MLX's
+// fused attention under `vjp`; the probe tests cover the rest. ----------------
 
 /// Fill a closure's output vector.
 ///
 /// # Safety
 /// `res` must be the output pointer mlx-c passed to a closure callback.
-#[cfg(test)]
 pub(crate) unsafe fn vec_set(res: *mut sys::mlx_vector_array, arrays: &[&Array]) -> Result<()> {
     let raw: Vec<sys::mlx_array> = arrays.iter().map(|a| a.raw()).collect();
     // SAFETY: caller guarantees `res`; `raw` holds live handles.

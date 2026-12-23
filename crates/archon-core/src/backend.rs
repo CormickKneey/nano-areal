@@ -330,6 +330,25 @@ pub trait Backend: Copy + Clone + Default + Debug + Send + Sync + 'static {
         Self::cast(&Self::reshape(&o, &[b, hq, l, d])?, dt)
     }
 
+    /// Gradients of [`Self::sdpa`] for the output cotangent `g (B, Hq, L, D)`:
+    /// `[dq, dk, dv]`, shaped and typed like `q, k, v`, accumulated in f32.
+    /// `o` is the forward output `sdpa(q, k, v, scale, mask)`. The default
+    /// ([`crate::attention::sdpa_backward_composed`]) reads it only through
+    /// the FlashAttention-2 row term `rowsum(g * o)`; fused backends may
+    /// recompute it instead.
+    #[allow(clippy::too_many_arguments)]
+    fn sdpa_backward(
+        q: &Self::Tensor,
+        k: &Self::Tensor,
+        v: &Self::Tensor,
+        o: &Self::Tensor,
+        g: &Self::Tensor,
+        scale: f32,
+        mask: AttnMask<'_>,
+    ) -> Result<[Self::Tensor; 3]> {
+        crate::attention::sdpa_backward_composed::<Self>(q, k, v, o, g, scale, mask)
+    }
+
     // ---- paged KV (see `crate::attention`) -----------------------------------
 
     /// Functional row update: `dst (N, ..)` with rows `idx (T,)` replaced by
