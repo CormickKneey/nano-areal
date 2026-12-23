@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/*"]
+members = ["crates/*", "agent/battlegrounds/mini-skydive", "agent/omni"]
 
 [workspace.package]
 version = "0.3.0-dev"
