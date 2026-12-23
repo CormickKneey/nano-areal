@@ -205,9 +205,30 @@ fn board_geometry_centering_and_commands() {
             Command::Wait { .. } => panic!("unexpected wait"),
         }
     }
+    // Anchors are calibrated at 16:10 and projected to the window's aspect
+    // (#24): exact at 16:10, offsets from the center contract by 0.9 at 16:9.
     let scaled = BoardGeometry::new(640.0, 360.0, 100.0, 50.0);
-    assert_eq!(scaled.end_turn_button(), Point::new(639.0, 214.5));
+    assert_eq!(scaled.end_turn_button(), Point::new(617.1, 214.5));
     assert_eq!(executor::normalized_to_pixel(0.5, 2.0, &scaled), Point::new(420.0, 410.0));
+    type Anchor = fn(&BoardGeometry) -> Point;
+    let anchors: [(Anchor, f64, f64); 5] = [
+        (BoardGeometry::upgrade_button, 512.0, 131.0),
+        (BoardGeometry::refresh_button, 764.0, 131.0),
+        (BoardGeometry::freeze_button, 842.0, 118.0),
+        (BoardGeometry::hero_power_button, 756.0, 578.0),
+        (BoardGeometry::end_turn_button, 1078.0, 329.0),
+    ];
+    for (w, h) in [(1440.0, 900.0), (1920.0, 1080.0), (1920.0, 933.0)] {
+        let g = BoardGeometry::new(w, h, 0.0, 0.0);
+        for (anchor, x, y) in anchors {
+            let p = anchor(&g);
+            let expected = 0.5 + (x / 1280.0 - 0.5) * (1.6 / (w / h));
+            assert!((p.x / w - expected).abs() < 1e-3 && (p.y / h - y / 720.0).abs() < 1e-3, "{w}x{h} {p:?}");
+        }
+        assert_eq!(g.board_slot(0, 1).x, w / 2.0);
+    }
+    assert!((BoardGeometry::default().end_turn_button().x / 1280.0 - 0.808).abs() < 0.003);
+    assert_eq!(BoardGeometry::new(500.0, 1000.0, 0.0, 0.0).project(0.95, -1.0), (0.99, 0.01));
 }
 
 #[test]

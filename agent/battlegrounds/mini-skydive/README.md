@@ -23,7 +23,7 @@ mini-skydive live --dry-run [--train --out runs/live]                 # 实机�
 | `power_log` | `power_log.py` | 增量 Power.log 解析器 `PowerLogParser` → `GameState` + `LogEvent` |
 | `prompt` | `state_prompt.py`（完整移植） | `LegalAction` / `generate_legal_actions` / `number_actions` / `format_state_text` / `build_prompt(_with)` / `parse_decision` / `ParsedDecision` |
 | `reward` | `reward.py`（完整移植） | `placement_reward`、`combat_hp_reward`、`combat_delta_reward`、`compute_step_rewards`（γ 折扣）、`turn_bucket`、`build_turn_group_ids` |
-| `executor` | `executor.py`（纯逻辑部分） | `Point`、`Command`、`BoardGeometry`、`normalized_to_pixel`、`bezier_path`、`action_to_commands`、`Executor` trait、`DryRunExecutor` |
+| `executor` | `executor.py`（纯逻辑部分） | `Point`、`Command`、`BoardGeometry`（16:10 标定的锚点按窗口宽高比投影，同 #24）、`normalized_to_pixel`、`bezier_path`、`action_to_commands`、`Executor` trait、`DryRunExecutor` |
 | `sim` | `agent.py` 的 `DryRunMatchSimulator` | 确定性 8 人迷你对局 `Simulator` |
 | `frames` | `duplex.py` | `FrameDiffGate`、`RollingFrameBuffer`、`extract_placement_from_text` |
 | `render` | 新增（思路来自 `make_synthetic_jpeg_frame`） | `render_frame(state, w, h) -> RgbImage`，色块式合成截图 |

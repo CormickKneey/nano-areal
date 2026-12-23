@@ -58,13 +58,26 @@ pub struct ExecutionResult {
     pub interrupted: bool,
 }
 
-/// Maps Battlegrounds UI anchors from a 1280×720 base to the actual window.
+/// Aspect ratio the [`BoardGeometry`] anchors were calibrated at (1920×1200
+/// screenshots; `executor.py` `BOARD_REFERENCE_ASPECT`).
+pub const BOARD_REFERENCE_ASPECT: f64 = 16.0 / 10.0;
+
+fn board_reference_aspect() -> f64 {
+    BOARD_REFERENCE_ASPECT
+}
+
+/// Maps Battlegrounds UI anchors from a 1280×720 grid, calibrated at
+/// `ref_aspect`, to the actual window: Hearthstone scales its fixed-aspect UI
+/// to the window height and centers it, so horizontal offsets from the center
+/// scale by `ref_aspect / (width / height)` (`project_reference_coords`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BoardGeometry {
     pub width: f64,
     pub height: f64,
     pub offset_x: f64,
     pub offset_y: f64,
+    #[serde(default = "board_reference_aspect")]
+    pub ref_aspect: f64,
 }
 
 impl Default for BoardGeometry {
@@ -79,14 +92,30 @@ impl BoardGeometry {
 
     /// Geometry for a window of `width × height` at `(offset_x, offset_y)`.
     pub fn new(width: f64, height: f64, offset_x: f64, offset_y: f64) -> Self {
-        Self { width, height, offset_x, offset_y }
+        Self { width, height, offset_x, offset_y, ref_aspect: BOARD_REFERENCE_ASPECT }
+    }
+
+    /// Project normalized reference coordinates (calibrated at `ref_aspect`)
+    /// onto this window's normalized space, clamped to `[0.01, 0.99]`. Only
+    /// for fixed anchors: a model's coordinates on a captured frame are
+    /// already in window space ([`normalized_to_pixel`]).
+    pub fn project(&self, x_ref: f64, y_ref: f64) -> (f64, f64) {
+        if !(x_ref.is_finite() && y_ref.is_finite()) {
+            return (0.5, 0.5);
+        }
+        let actual = self.width / self.height;
+        let valid = |a: f64| a.is_finite() && a > 0.0;
+        let scale = if valid(actual) && valid(self.ref_aspect) && (actual - self.ref_aspect).abs() >= 1e-6 {
+            self.ref_aspect / actual
+        } else {
+            1.0
+        };
+        ((0.5 + (x_ref - 0.5) * scale).clamp(0.01, 0.99), y_ref.clamp(0.01, 0.99))
     }
 
     fn pt(&self, x: f64, y: f64) -> Point {
-        Point::new(
-            round2(self.offset_x + x * self.width / Self::BASE_WIDTH),
-            round2(self.offset_y + y * self.height / Self::BASE_HEIGHT),
-        )
+        let (nx, ny) = self.project(x / Self::BASE_WIDTH, y / Self::BASE_HEIGHT);
+        Point::new(round2(self.offset_x + nx * self.width), round2(self.offset_y + ny * self.height))
     }
 
     fn centered_x(index: usize, count: usize, center: f64, spacing: f64) -> f64 {
