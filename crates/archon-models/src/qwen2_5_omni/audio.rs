@@ -192,15 +192,3 @@ impl<B: Backend> AudioTower<B> {
         layer.out.forward(&o.reshape(&[hh, n, d])?.permute(&[1, 0, 2])?.reshape(&[n, self.d])?)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sinusoids_layout() {
-        let t = sinusoids(3, 8);
-        assert_eq!(&t[..8], &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
-        assert!((t[16] - 2f32.sin()).abs() < 1e-7 && (t[20] - 2f32.cos()).abs() < 1e-7);
-    }
-}

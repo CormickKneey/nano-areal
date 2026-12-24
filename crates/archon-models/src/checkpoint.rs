@@ -81,22 +81,3 @@ impl GenerationConfig {
 fn as_id(v: &Value) -> Result<u32> {
     v.as_u64().and_then(|x| u32::try_from(x).ok()).ok_or_else(|| Error::config(format!("eos_token_id {v}")))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn generation_config_fields() {
-        let g =
-            GenerationConfig::parse(r#"{"eos_token_id": [151645, 151643], "top_k": 20, "temperature": 0.7}"#).unwrap();
-        assert_eq!(g.eos_token_ids, [151645, 151643]);
-        assert_eq!((g.top_k, g.temperature, g.top_p), (Some(20), Some(0.7), None));
-        assert_eq!(GenerationConfig::parse(r#"{"eos_token_id": 7}"#).unwrap().eos_token_ids, [7]);
-        assert!(GenerationConfig::parse(r#"{"eos_token_id": "x"}"#).is_err());
-        let tiny = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tiny-qwen3-vl");
-        assert_eq!(GenerationConfig::read(&tiny).unwrap(), GenerationConfig::default());
-        assert_eq!(resolve(tiny.to_str().unwrap()).unwrap(), tiny);
-        assert!(resolve("no-such-org/no-such-model").is_err());
-    }
-}

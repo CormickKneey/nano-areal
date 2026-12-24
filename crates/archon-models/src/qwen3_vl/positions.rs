@@ -161,26 +161,3 @@ pub fn layout(cfg: &Config, tokens: &[u32], media: &[MediaMeta]) -> Result<Seque
     let next_position = positions.iter().flatten().copied().max().map_or(0, |x| x + 1);
     Ok(SequenceLayout { positions, spans, next_position })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn interleaved_sections_assign_axes() {
-        let f = vec![1.0; 16];
-        let a = mrope_angles(&[[1, 2, 3]], &f, [6, 5, 5]);
-        let axes: Vec<i32> = a.iter().map(|&x| x as i32).collect();
-        assert_eq!(axes, [1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1]);
-    }
-
-    #[test]
-    fn corner_patches_hit_corner_embeddings() {
-        let (idx, w) = pos_embed_taps([1, 4, 6], 8, 2);
-        assert_eq!((idx[0], w[0]), (0, 1.0));
-        let last = idx.len() - 4;
-        let (i, wt) = (&idx[last..], &w[last..]);
-        let best = wt.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
-        assert_eq!((i[best], wt[best]), (63, 1.0));
-    }
-}

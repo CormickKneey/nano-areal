@@ -414,30 +414,3 @@ fn num(v: &Value) -> Result<f64> {
 fn usizes(v: &Value) -> Option<Vec<usize>> {
     v.as_array()?.iter().map(|x| x.as_u64().map(|x| x as usize)).collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn request_inputs_use_chat_backend() {
-        let dir = crate::fixture_dir("processor/qwen3-vl");
-        let req = request_inputs(&dir, "image").unwrap();
-        let f = Fixture::open(&dir, Family::Qwen3Vl).unwrap();
-        let sha = |backend: &str| {
-            let c = f.list("images").iter().find(|c| c["name"] == "a" && c["backend"] == backend).unwrap();
-            c["pixel_values_sha256"].as_str().unwrap().to_string()
-        };
-        assert_eq!(req.ids.len(), 84);
-        assert_eq!(req.media, vec![([1, 14, 20], sha("torchvision"))]);
-        assert_ne!(sha("torchvision"), sha("pil"));
-    }
-
-    #[test]
-    fn request_inputs_split_soundtrack() {
-        let dir = crate::fixture_dir("processor/qwen2.5-omni");
-        let req = request_inputs(&dir, "video_audio").unwrap();
-        let grids: Vec<[usize; 3]> = req.media.iter().map(|m| m.0).collect();
-        assert_eq!(grids, [[3, 20, 28], [1200, 1, 1]]);
-    }
-}

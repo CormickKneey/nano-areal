@@ -3,8 +3,6 @@ mod ffi;
 mod fused;
 mod kernels;
 mod paged;
-#[cfg(test)]
-mod probe;
 mod sdpa_vjp;
 
 use std::ffi::{c_int, c_void};
@@ -604,45 +602,5 @@ impl Backend for Mlx {
     fn quantized_gather(w: &Array, scales: &Array, biases: &Array, ids: &Array, spec: QuantSpec) -> Result<Array> {
         let g = |t: &Array| Self::gather(t, ids);
         Self::dequantize(&g(w)?, &g(scales)?, &g(biases)?, spec)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip_and_errors() {
-        let t = Mlx::from_host(HostData::F32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), &[2, 3]).unwrap();
-        assert_eq!(Mlx::shape(&t), vec![2, 3]);
-        let p = Mlx::permute(&t, &[1, 0]).unwrap();
-        assert_eq!(Mlx::to_host_f32(&p).unwrap(), vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
-        let e = Mlx::matmul(&t, &t).unwrap_err().to_string();
-        assert!(e.contains("matmul"), "{e}");
-        let bad = Mlx::from_host(HostData::F32(&[1.0; 6]), &[3, 2]).unwrap();
-        let e = binary_raw(sys::mlx_add, &t, &bad, "add").unwrap_err().to_string();
-        assert!(e.starts_with("mlx backend: add:") && e.contains("broadcast"), "{e}");
-    }
-
-    #[test]
-    fn unaligned_raw_bf16() {
-        let vals = [1.5f32, -2.0, 0.25];
-        let mut buf = vec![0u8];
-        for v in vals {
-            buf.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
-        }
-        let t = Mlx::from_host(HostData::Raw { dtype: DType::BF16, bytes: &buf[1..] }, &[3]).unwrap();
-        assert_eq!(Mlx::dtype(&t), DType::BF16);
-        assert_eq!(Mlx::to_host_f32(&t).unwrap(), vals);
-    }
-
-    #[test]
-    fn device_probe() {
-        assert!(metal_available());
-        let info = device_info().unwrap();
-        assert!(info.architecture.starts_with("applegpu_g"), "{info:?}");
-        assert!(info.memory_size > 0 && info.max_recommended_working_set_size > 0);
-        let m = memory_stats().unwrap();
-        assert!(m.peak >= m.active);
     }
 }

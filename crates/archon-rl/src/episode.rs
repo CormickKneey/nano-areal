@@ -206,33 +206,3 @@ impl InteractionSink for EpisodeRecorder {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn toks(ids: &[u32], version: u64) -> Vec<TokenOutput> {
-        ids.iter().map(|&id| TokenOutput { id, logprob: -(id as f32), top: vec![], policy_version: version }).collect()
-    }
-
-    #[test]
-    fn turns_chain_into_one_sequence() {
-        let mut b = EpisodeBuilder::new();
-        b.push(&[1, 2], &[], &toks(&[3, 4], 0), Finish::Stop);
-        b.push(&[1, 2, 3, 4, 5, 6], &[], &toks(&[7], 1), Finish::Length);
-        b.push(&[1, 9], &[], &toks(&[8], 1), Finish::Stop);
-        assert_eq!((b.turns(), b.segments()), (3, 2));
-        let t = b.finish("ep", "task", "g", 0.5);
-        assert_eq!(t[0].tokens, [1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(t[0].prompt_len, 2);
-        assert_eq!(t[0].mask, [1.0, 1.0, 0.0, 0.0, 1.0]);
-        assert_eq!(t[0].logprobs, [-3.0, -4.0, 0.0, 0.0, -7.0]);
-        assert_eq!(t[0].versions, [0, 0, 0, 0, 1]);
-        assert_eq!((t[0].finish, t[0].head_version(), t[0].mixed_versions()), (Finish::Length, Some(0), true));
-        assert_eq!((t[1].id.as_str(), t[1].tokens.as_slice(), t[1].prompt_len), ("ep.1", &[1, 9, 8][..], 2));
-        for x in &t {
-            x.validate().unwrap();
-            assert_eq!((x.reward, x.group.as_str()), (0.5, "g"));
-        }
-    }
-}

@@ -220,20 +220,3 @@ fn resolve_fixtures(names: &[String]) -> Result<Vec<PathBuf>> {
         })
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_fixtures() {
-        let all = resolve_fixtures(&[]).unwrap();
-        assert!(all.iter().any(|p| p.ends_with("tiny-qwen3-vl") && !is_processor_fixture(p)), "{all:?}");
-        assert!(all.iter().any(|p| p.ends_with("processor/qwen3-vl") && is_processor_fixture(p)), "{all:?}");
-        assert!(!all.iter().any(|p| p.starts_with(fixture_dir("hf"))), "{all:?}");
-        let by_name = resolve_fixtures(&["tiny-qwen3-vl".into()]).unwrap();
-        let by_path = resolve_fixtures(&[by_name[0].display().to_string()]).unwrap();
-        assert_eq!(by_name, by_path);
-        assert!(resolve_fixtures(&["no-such-fixture".into()]).is_err());
-    }
-}

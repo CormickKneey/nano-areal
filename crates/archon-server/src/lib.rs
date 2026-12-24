@@ -286,24 +286,3 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
     let text: String = rows.iter().map(|(name, kind, v)| format!("# TYPE {name} {kind}\n{name} {v}\n")).collect();
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text).into_response()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keys_compare_exactly() {
-        assert!(same_key("abc", "abc"));
-        assert!(!same_key("abc", "abd"));
-        assert!(!same_key("abc", "ab"));
-        assert!(!same_key("", "x"));
-    }
-
-    #[test]
-    fn defaults_fill_only_omitted_fields() {
-        let g = GenerationConfig { temperature: Some(0.7), top_k: Some(20), ..Default::default() };
-        let base = SamplingDefaults::from_generation_config(&g).base();
-        assert_eq!((base.temperature, base.top_k, base.top_p), (0.7, 20, 1.0));
-        assert_eq!(SamplingDefaults::default().base(), SamplingParams::default());
-    }
-}

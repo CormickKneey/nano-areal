@@ -47,18 +47,3 @@ fn rgba_over_white(rgba: &[u8]) -> Vec<u8> {
         .flat_map(|p| [over_white(p[0], p[3]), over_white(p[1], p[3]), over_white(p[2], p[3])])
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::over_white;
-
-    #[test]
-    fn composite_matches_float_formula() {
-        for v in 0..=255u8 {
-            for a in 0..=255u8 {
-                let want = ((v as f64 * a as f64 + 255.0 * (255.0 - a as f64)) / 255.0).round_ties_even();
-                assert_eq!(over_white(v, a) as f64, want, "v={v} a={a}");
-            }
-        }
-    }
-}

@@ -176,11 +176,6 @@ impl VecArray {
         &mut self.0
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        vec_len(self.0)
-    }
-
     pub(crate) fn get(&self, i: usize) -> Result<Array> {
         vec_get(self.0, i)
     }

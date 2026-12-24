@@ -152,7 +152,7 @@ async fn agent_rewards_train_the_served_policy() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_ends_an_open_ended_run() {
     let Setup { engine, api, base, .. } = setup().await;
-    let out = std::env::temp_dir().join(format!("archon-rl-agent-stop-{}", std::process::id()));
+    let out = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("archon-rl-agent-stop");
     let _ = std::fs::remove_dir_all(&out);
     let run_cfg = RunConfig { steps: u64::MAX, out: Some(out.clone()), ..RunConfig::default() };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

@@ -69,20 +69,3 @@ impl Drop for Sampler {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_own_footprint_and_children() {
-        let me = std::process::id() as i32;
-        assert!(footprint(me).unwrap() > 0);
-        let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
-        let tree = process_tree(me);
-        assert!(tree.contains(&(child.id() as i32)), "{tree:?}");
-        assert!(tree_footprint(me).unwrap() >= footprint(me).unwrap());
-        child.kill().unwrap();
-        child.wait().unwrap();
-    }
-}

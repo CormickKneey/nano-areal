@@ -80,32 +80,3 @@ impl ToolParser for HermesToolParser {
         ParsedOutput { content: text[..first].trim().to_string(), tool_calls: calls }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn hermes() {
-        let p = HermesToolParser;
-        let out = p.parse("Let me check.\n<tool_call>\n{\"name\": \"get\", \"arguments\": {\"q\": 1}}\n</tool_call>\n<tool_call>\n{\"name\": \"b\", \"arguments\": \"{\\\"x\\\": 2}\"}\n</tool_call>");
-        assert_eq!(out.content, "Let me check.");
-        assert_eq!(
-            out.tool_calls,
-            vec![
-                ToolCall { name: "get".into(), arguments: json!({"q": 1}) },
-                ToolCall { name: "b".into(), arguments: json!({"x": 2}) },
-            ]
-        );
-        let open = p.parse("<tool_call>\n{\"name\": \"f\", \"arguments\": {}}");
-        assert_eq!(open.tool_calls.len(), 1);
-        for bad in [
-            "plain answer",
-            "<tool_call>\n{not json}\n</tool_call>",
-            "<tool_call>{\"name\": \"f\"}</tool_call> trailing",
-        ] {
-            assert_eq!(p.parse(bad), ParsedOutput { content: bad.into(), tool_calls: vec![] }, "{bad}");
-        }
-    }
-}

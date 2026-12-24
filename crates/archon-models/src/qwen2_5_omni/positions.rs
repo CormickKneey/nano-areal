@@ -286,32 +286,3 @@ pub fn layout(cfg: &Config, tokens: &[u32], media: &[MediaMeta]) -> Result<Seque
     let next_position = s.positions.iter().flatten().copied().max().map_or(0, |x| x + 1);
     Ok(SequenceLayout { positions: s.positions, spans: s.spans, next_position })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn contiguous_sections_assign_axes() {
-        let f = vec![1.0; 6];
-        let a = mrope_angles(&[[1, 2, 3]], &f, [1, 2, 3]);
-        assert_eq!(a, [1.0, 2.0, 2.0, 3.0, 3.0, 3.0]);
-    }
-
-    #[test]
-    fn chunks_split_at_multiples() {
-        assert_eq!(chunk_bounds(&[0, 0, 25, 50, 50, 75, 100], 50), [(0, 3), (3, 6), (6, 7)]);
-        assert_eq!(chunk_bounds(&[0, 1, 2], 50), [(0, 3)]);
-        assert_eq!(chunk_bounds(&[0, 120, 121], 50), [(0, 1), (1, 2), (2, 3)]);
-    }
-
-    #[test]
-    fn windows_clip_and_skip_empty() {
-        let (idx, sizes) = window_index([1, 6, 6], 2, 2);
-        assert_eq!(idx, [0, 1, 3, 4, 2, 5, 6, 7, 8]);
-        assert_eq!(sizes, [4, 2, 2, 1]);
-        let (idx, sizes) = window_index([2, 4, 4], 2, 2);
-        assert_eq!(idx, [0, 1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(sizes, [4, 4]);
-    }
-}

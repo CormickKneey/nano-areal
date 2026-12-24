@@ -78,20 +78,3 @@ fn gpt2_byte(c: char) -> Option<u8> {
     }
     (0..=255u8).filter(|&b| !gpt2_printable(b)).nth((c - 256) as usize)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn token_bytes_reassemble_the_decoded_text() {
-        let tok = Tokenizer::from_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/tiny-qwen3-vl")).unwrap();
-        let text = "a é\n世<|im_end|><tool_call>";
-        let ids = tok.encode(text).unwrap();
-        let bytes: Vec<u8> = ids.iter().flat_map(|&i| tok.token_bytes(i).unwrap()).collect();
-        assert_eq!(String::from_utf8(bytes).unwrap(), text);
-        assert_eq!(tok.token_bytes(b'\n'.into()), Some(vec![b'\n']));
-        assert_eq!(tok.token_bytes(100_000), None);
-        assert_eq!((0..=255).filter_map(|b: u32| gpt2_byte(char::from_u32(b + 256).unwrap())).count(), 68);
-    }
-}

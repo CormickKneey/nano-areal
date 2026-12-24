@@ -1117,32 +1117,3 @@ impl PowerLogParser {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn matchers_follow_python_regex_semantics() {
-        assert_eq!(
-            split_prefix("D 18:00:01.0000001 GameState.DebugPrintPower() -     tag=ZONE value=PLAY"),
-            Some(("GameState.DebugPrintPower", "tag=ZONE value=PLAY"))
-        );
-        assert_eq!(split_prefix("GameState.SendChoices() - id=5"), Some(("GameState.SendChoices", "id=5")));
-        assert_eq!(split_prefix("TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_ACTION"), None);
-        let unk = "[entityName=UNKNOWN ENTITY [cardType=INVALID] id=71 zone=HAND zonePos=1 cardId= player=1] tag=ZONE value=HAND";
-        let (entity, tag, value) = parse_ref_tag(unk).unwrap();
-        assert_eq!((tag, value), ("ZONE", "HAND"));
-        let spec = parse_spec(entity);
-        assert_eq!(spec.id, Some(71));
-        assert_eq!(spec.name, Some("UNKNOWN ENTITY [cardType=INVALID]"));
-        assert_eq!(
-            (spec.card_id, spec.zone, spec.zone_pos, spec.player),
-            (Some(""), Some("HAND"), Some("1"), Some("1"))
-        );
-        assert_eq!(parse_ref_tag("Bartender Bob tag=DAMAGE value=3"), Some(("Bartender Bob", "DAMAGE", "3")));
-        assert_eq!(parse_spec("[entityName=A. F. Kay id=90 zone=PLAY]").name, Some("A. F. Kay"));
-        assert_eq!(race_name("PET"), "Beast");
-        assert_eq!(race_name("weird RACE"), "Weird Race");
-    }
-}

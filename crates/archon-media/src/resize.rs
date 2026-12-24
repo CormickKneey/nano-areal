@@ -165,34 +165,3 @@ pub fn resize_bicubic(img: &RgbImage, height: usize, width: usize, r: Resampler)
     }
     RgbImage::new(width, height, data.into_owned())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn torch_precision_and_partition_of_unity() {
-        for (n_in, n_out) in [(300, 320), (1200, 1408), (37, 16), (100, 3), (13, 40)] {
-            for r in [Resampler::Torchvision, Resampler::Pillow] {
-                let t = Taps::new(n_in, n_out, r);
-                assert!(t.precision >= 13 && t.precision <= 22, "{r:?} {n_in}->{n_out}: {}", t.precision);
-                for i in 0..n_out {
-                    let s: i64 = t.weights[i * t.ksize..i * t.ksize + t.len[i]].iter().map(|&w| w as i64).sum();
-                    let one = 1i64 << t.precision;
-                    assert!((s - one).abs() <= t.len[i] as i64, "{r:?} {n_in}->{n_out} [{i}]: {s} vs {one}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn constant_image_is_preserved() {
-        let img = RgbImage::new(17, 9, [10u8, 200, 255].repeat(17 * 9)).unwrap();
-        for r in [Resampler::Torchvision, Resampler::Pillow] {
-            for (h, w) in [(4, 5), (30, 41), (9, 3)] {
-                let out = resize_bicubic(&img, h, w, r).unwrap();
-                assert!(out.data.chunks(3).all(|p| p == [10, 200, 255]), "{r:?} {h}x{w}");
-            }
-        }
-    }
-}

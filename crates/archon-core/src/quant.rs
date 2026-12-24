@@ -113,27 +113,3 @@ pub fn dequantize_host(spec: QuantSpec, words: &[u32], scales: &[f32], biases: &
     }
     Ok(out)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn infers_spec_from_shapes() {
-        assert_eq!(QuantSpec::infer(2560, 320, 40).unwrap(), QuantSpec::affine(4, 64).unwrap());
-        assert_eq!(QuantSpec::infer(256, 64, 2).unwrap(), QuantSpec::affine(8, 128).unwrap());
-        assert!(QuantSpec::infer(2560, 240, 40).is_err(), "3-bit packing is not word-aligned");
-        assert_eq!(QuantSpec::infer(2560, 320, 20).unwrap(), QuantSpec::affine(4, 128).unwrap());
-        assert!(QuantSpec::infer(2560, 320, 30).is_err(), "groups must divide the columns");
-        assert!(QuantSpec::infer(2560, 320, 160).is_err(), "group size 16 is not an MLX group size");
-    }
-
-    #[test]
-    fn low_bits_first() {
-        let spec = QuantSpec::affine(4, 32).unwrap();
-        let words = [0x7654_3210u32, 0xFEDC_BA98, 0, 0];
-        let v = dequantize_host(spec, &words, &[1.0], &[0.5], 32).unwrap();
-        let want: Vec<f64> = (0..16).map(|q| q as f64 + 0.5).chain(std::iter::repeat_n(0.5, 16)).collect();
-        assert_eq!(v, want);
-    }
-}

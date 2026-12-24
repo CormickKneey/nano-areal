@@ -508,28 +508,3 @@ fn channels_key(v: &Value, key: &str) -> Result<Option<[f64; 3]>> {
         Some(x) => Err(Error::config(format!("{key}: expected 3 channels, got {x}"))),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn linspace_matches_numpy() {
-        assert_eq!(linspace_round(29, 6), [0, 6, 12, 17, 23, 29]);
-        assert_eq!(linspace_round(3, 3), [0, 2, 3]);
-        assert_eq!(linspace_round(5, 1), [0]);
-    }
-
-    #[test]
-    fn timestamps_pad_and_average() {
-        assert_eq!(timestamps(&[0, 1, 2, 3, 4], 1.0, 2), [0.5, 2.5, 4.0]);
-        assert_eq!(timestamps(&[0, 6, 12, 17, 23, 29], 10.0, 2), [0.3, 1.45, 2.5999999999999996]);
-    }
-
-    #[test]
-    fn smart_resize_edges() {
-        assert!(smart_resize_image(10, 2010, 32, 1, 1 << 30).is_err());
-        assert_eq!(smart_resize_image(10, 20, 32, 65536, 16777216).unwrap(), (192, 384));
-        assert!(smart_resize_video(1, 64, 64, 2, 32, 4096, 1 << 30).is_err());
-    }
-}

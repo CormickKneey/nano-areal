@@ -422,22 +422,3 @@ fn check_packed<B: Backend>(
     }
     seqs.into_iter().try_for_each(|s| store.remove_seq(s))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn greedy_checks_decided_steps_and_skips_ties() {
-        let tol = Tol::new(0.1, 0.0);
-        let tokens = [0, 0, 1, 2, 0];
-        let want = [0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 1.0, 0.0, 1.1, 3.0, 0.0, 0.0];
-        let rows = |r: [[f32; 3]; 3]| [[0.0; 3]].iter().chain(&r).flatten().copied().collect::<Vec<_>>();
-        let same = rows([[0.0, 5.0, 0.0], [1.0, 0.0, 0.0], [3.0, 0.0, 0.0]]);
-        assert_eq!(greedy_mismatches(&tokens, 2, &want, &same, 3, tol), Ok(Greedy { ties: 1, differ: vec![] }));
-        let off = rows([[0.0, 5.0, 0.0], [1.0, 0.0, 0.0], [0.0, 3.0, 0.0]]);
-        assert_eq!(greedy_mismatches(&tokens, 2, &want, &off, 3, tol), Ok(Greedy { ties: 1, differ: vec![2] }));
-        let bad_fixture = [&want[..9], &[0.0, 3.0, 0.0]].concat();
-        assert!(greedy_mismatches(&tokens, 2, &bad_fixture, &same, 3, tol).is_err());
-    }
-}

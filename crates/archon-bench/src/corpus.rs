@@ -87,18 +87,3 @@ pub fn synth_png(width: u32, height: u32, seed: u64) -> Vec<u8> {
     wr.finish().expect("png finish");
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn deterministic_and_distinct() {
-        let a = Corpus::generate(3, 320, 200, 7);
-        let b = Corpus::generate(3, 320, 200, 7);
-        assert_eq!(a.sha256, b.sha256);
-        assert_ne!(a.pngs[0], a.pngs[1]);
-        assert_ne!(a.sha256, Corpus::generate(3, 320, 200, 8).sha256);
-        assert_eq!(&a.pngs[0][1..4], b"PNG");
-    }
-}

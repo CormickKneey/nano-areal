@@ -19,3 +19,4 @@ tokio.workspace = true
 [dev-dependencies]
 archon-models.workspace = true
 archon-reference.workspace = true
+serde_json.workspace = true
