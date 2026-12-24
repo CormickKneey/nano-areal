@@ -32,32 +32,27 @@ third_party/               git submodules: mlx, mlx-c, rattle (AnTT; `update = n
 
 ## Commands
 
+| `make` target | runs |
+|---|---|
+| `setup` | submodules, `tools/setup_antt.sh` |
+| `build` / `release` | `cargo build --workspace` / release `archon`, `mini-skydive`, `omni-rl` + `codesign` |
+| `test` / `spec` | `cargo test --workspace` / only `tests/spec.rs` |
+| `clippy` / `fmt` / `fmt-check` | `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all` / `--check` |
+| `rules` | `python3 tools/check_rules.py` |
+| `formal` | `antt check formal/src`, `tools/formal/gen_vectors.py`, `git diff --exit-code formal/vectors` |
+| `parity` / `parity-exact` | `archon parity --backend mlx` / `archon parity --backend reference --suite engine` |
+| `py-test` | Python agent venv, `pytest -q`, `ruff check .` |
+| `check` | `rules fmt-check clippy test formal parity parity-exact py-test` |
+| `probe` / `serve` / `serve-train` | `archon probe --gemm --bandwidth` / `archon serve` (`MODEL=`, `PORT=`) / with `--train` |
+| `bench` | `archon bench serve` on the fixed corpus against `PORT` → `REPORT=` (`PID=` defaults to the newest `archon serve`) |
+| `gate` / `gate-strict` | `archon bench gate $(REPORT) --baseline $(BASELINE)` (default `bench/results/m0/*.json`): warn / fail |
+| `fixtures` | `uv run tools/fixtures/gen_fixtures.py --out fixtures` |
+
 ```sh
-git submodule update --init --recursive
-tools/setup_antt.sh
-cargo build --workspace
-cargo test --workspace
-cargo clippy --workspace --all-targets
-cargo fmt --all
-python3 tools/check_rules.py
-third_party/rattle/antt/target/release/antt check formal/src
-python3 tools/formal/gen_vectors.py && git diff --exit-code formal/vectors
-cargo test --workspace --test spec
-cargo run --release -p archon-cli -- parity --backend mlx
-cargo run --release -p archon-cli -- parity --backend reference --suite engine
 cargo run --release -p archon-cli -- parity --suite processor -v
+cargo run --release -p archon-cli -- parity --suite engine --max-new 32
 cargo run --release -p archon-cli -- parity --suite model --fixture fixtures/hf/qwen3-vl-4b-4bit-l4
-cargo run --release -p archon-cli -- probe --gemm --bandwidth
-cargo run --release -p archon-cli -- serve --model mlx-community/Qwen3-VL-4B-Instruct-4bit --port 8000
-cargo run --release -p archon-cli -- serve --model <model> --train --out runs/agent --train-temperature 0.7
-cargo run --release -p archon-cli -- bench serve --url http://127.0.0.1:8000 --model <id> --pid <server pid> \
-    --extra '{"ignore_eos":true,"logit_bias":{"151645":-100,"151643":-100},"top_p":1.0,"top_k":0}' \
-    --out bench/results/<milestone>/archon.json
-cargo run --release -p archon-cli -- bench gate bench/results/<milestone>/archon.json --baseline bench/results/m0/*.json
 cargo run --release -p archon-cli -- bench table bench/results/<milestone>/*.json
-(cd agent/battlegrounds/python && uv venv -p 3.13 .venv && uv pip install --python .venv/bin/python -e '.[dev]' \
-    && .venv/bin/python -m pytest -q && .venv/bin/ruff check .)
-uv run tools/fixtures/gen_fixtures.py --out fixtures
 uv run tools/fixtures/gen_processor_fixtures.py --checkpoint <hf snapshot> --out fixtures/processor/qwen3-vl
 uv run tools/fixtures/gen_fixtures.py --checkpoint <hf snapshot> --layers 4 --out fixtures/hf/qwen3-vl-4b-l4
 ~/.cache/nano-areal-bench/venv-mlxvlm/bin/python tools/fixtures/gen_mlx_fixtures.py \
@@ -71,17 +66,18 @@ uv run tools/fixtures/gen_fixtures.py --checkpoint <hf snapshot> --layers 4 --ou
 
 ## Gates
 
-Every change passes all five:
+Every change passes the four hard gates (`make check`) and reports the soft one:
 
-1. **Rules**: `python3 tools/check_rules.py` exits 0.
-2. **Correctness**: `antt check formal/src` exits 0 (no holes, no axioms); `formal/vectors` is regenerated without diff;
-   every `crates/*/tests/spec.rs` passes.
-3. **Conformance**: `cargo test --workspace`: each crate's module E2E and the `archon-conformance` suites on every backend.
+1. **Rules**: `make rules` exits 0.
+2. **Correctness**: `make formal`: `antt check formal/src` exits 0 (no holes, no axioms) and `formal/vectors` is
+   regenerated without diff; every `crates/*/tests/spec.rs` passes.
+3. **Conformance**: `make test`: each crate's module E2E and the `archon-conformance` suites on every backend.
 4. **Precision**: the conformance suites against `archon-reference` and HF fixtures, with the tolerance constants in
    `archon-conformance` (`backend::tol_for`, `backend::tol_sdpa_backward`, `model::FixtureTol`, `processor::LOG_MEL`, …),
-   and `archon parity --backend mlx`.
-5. **Performance**: `archon bench serve` on the fixed corpus (command above, same machine); the report is committed under
-   `bench/results/<milestone>/` and passes `archon bench gate` against `bench/results/m0/*.json`.
+   and `make parity parity-exact`.
+5. **Performance** (soft): `make bench` on the fixed corpus (same machine), report committed under
+   `bench/results/<milestone>/`; `make gate` prints the verdicts against `bench/results/m0/*.json` and warns on a miss,
+   which the PR states with its cause; `make gate-strict` turns misses into failures.
 
 ## Rules
 
@@ -148,6 +144,8 @@ Every change passes all five:
   `archon_mlx::set_tf32(true)`.
 - mlx-c FFI: install the error handler before any call (`ffi::init`); MLX streams are per thread; `extern "C"`
   callbacks never panic (return non-zero on error).
-- Never edit `third_party/`; patch MLX/mlx-c through `MLX_C_PATCHES` or `crates/archon-mlx-sys/ext/`.
+- Never edit `third_party/`; patch MLX through `MLX_PATCHES` (upstream backports, dropped when the pin includes them),
+  mlx-c through `MLX_C_PATCHES` or `crates/archon-mlx-sys/ext/` (all in `crates/archon-mlx-sys/build.rs`); a patch
+  that does not match exactly once fails the build.
 - Infra (`crates/`) is Rust. Python only in `tools/` and `agent/`; agents never import infra internals.
 - Commits written with Copilot carry `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`.

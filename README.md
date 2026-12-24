@@ -10,9 +10,12 @@ macOS 26.2+ SDK（Xcode 26.2+）、Metal Toolchain、Rust 1.94+、cmake。
 
 ```sh
 git clone --recurse-submodules https://github.com/CormickKneey/nano-areal && cd nano-areal
-cargo build --release -p archon-cli
-codesign -f -s - target/release/archon
+make setup
+make release
+make check
 ```
+
+`make help` 列出全部目标（构建、测试、规则、形式化、parity、serve、bench、gate），说明见 [AGENTS.md](AGENTS.md#commands)。
 
 ## 使用
 
@@ -22,8 +25,8 @@ codesign -f -s - target/release/archon
 ./target/release/archon serve --model mlx-community/Qwen3-VL-4B-Instruct-4bit --port 8000
 ./target/release/archon serve --model mlx-community/Qwen3-VL-4B-Instruct-4bit --port 8000 --train --out runs/agent
 ./target/release/archon rl --model mlx-community/Qwen3-VL-4B-Instruct-4bit --train <train.parquet> --test <test.parquet> --out runs/rl
-./target/release/archon bench serve --url http://127.0.0.1:8000 --model <id> --out bench/out/archon.json
-./target/release/archon bench gate bench/out/archon.json --baseline bench/results/m0/*.json
+make bench REPORT=bench/out/archon.json
+make gate REPORT=bench/out/archon.json
 ```
 
 | 智能体 | 入口 |

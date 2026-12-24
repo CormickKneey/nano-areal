@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 ALLOWED_MD = {"README.md", "AGENTS.md"}
 C_LIKE = {".rs", ".metal", ".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".mm"}
-HASH_COMMENTED = {".toml", ".sh", ".yml", ".yaml", ".gitignore", ".gitmodules", ".gitattributes"}
+HASH_COMMENTED = {"Makefile", ".toml", ".sh", ".yml", ".yaml", ".gitignore", ".gitmodules", ".gitattributes"}
 PY_DIRECTIVE = re.compile(r"#\s*(noqa|type:|pragma|fmt:|ruff:|isort:|pyright:|mypy:)")
 UNIT_TEST = re.compile(r"#\[\s*(cfg\s*\(\s*test\s*\)|test\b|[a-z_]+::test\b)|\bmod\s+tests?\b")
 
