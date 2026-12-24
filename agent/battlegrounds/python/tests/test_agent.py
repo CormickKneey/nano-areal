@@ -1787,3 +1787,194 @@ def test_finalized_match_is_never_reopened_by_a_later_start(tmp_path):
     writes = match_writes(fake)
     assert writes
     assert all(body.get("ended_at") is not None for body in writes)
+
+
+def _synthetic_main_menu_jpeg(size: tuple[int, int] = (640, 360)) -> bytes:
+    import io
+
+    from PIL import Image, ImageDraw
+
+    w, h = size
+    im = Image.new("RGB", (w, h), (22, 36, 66))
+    draw = ImageDraw.Draw(im)
+    draw.rectangle(
+        [int(0.18 * w), int(0.05 * h), int(0.82 * w), int(0.78 * h)],
+        fill=(138, 86, 42),
+    )
+    draw.rectangle(
+        [int(0.39 * w), int(0.27 * h), int(0.61 * w), int(0.56 * h)],
+        fill=(92, 60, 32),
+    )
+    for by in (0.305, 0.376, 0.448, 0.520):
+        draw.rectangle(
+            [
+                int(0.41 * w),
+                int((by - 0.020) * h),
+                int(0.59 * w),
+                int((by + 0.020) * h),
+            ],
+            fill=(185, 168, 145),
+        )
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
+
+
+def test_in_match_crash_triggers_stage2_bnet_recycle_and_orphan_finalize(tmp_path):
+    from skydive.executor import BoardGeometry, CapturedFrame
+
+    geom = BoardGeometry(width=1920, height=1200)
+    menu_jpg = _synthetic_main_menu_jpeg((640, 360))
+
+    class _CrashExecutor(DryRunExecutor):
+        def __init__(self) -> None:
+            super().__init__(geometry=geom)
+            self.stage1_calls = 0
+            self.window_present = False
+
+        async def health(self):
+            return {
+                "ok": True,
+                "hearthstone_window": {"width": 1920.0, "height": 1200.0}
+                if self.window_present
+                else None,
+            }
+
+        async def launch_hearthstone(self, *, force_restart: bool = False) -> bool:
+            self.stage1_calls += 1
+            return True
+
+        async def capture_frame(
+            self, *, width: int = 640, height: int = 360, quality: int = 70
+        ) -> CapturedFrame | None:
+            if not self.window_present:
+                return None
+            return CapturedFrame(
+                jpeg_bytes=menu_jpg,
+                width=width,
+                height=height,
+                latency_ms=5.0,
+                timestamp=time.time(),
+            )
+
+    power_log = tmp_path / "Power.log"
+    power_log.write_text(REALISTIC_POWER_LOG, encoding="utf-8")
+
+    stage2_calls = 0
+    exec_mid = _CrashExecutor()
+
+    async def fake_recycle() -> bool:
+        nonlocal stage2_calls
+        stage2_calls += 1
+        exec_mid.window_present = True
+        return True
+
+    async def scenario():
+        tailer = PowerLogTailer(power_log, poll_interval_s=0.01)
+        ctrl = DuplexStreamController(exec_mid, tailer=tailer, capture_hz=10.0)
+        agent = BattlegroundsAgent(
+            executor=exec_mid,
+            tailer=tailer,
+            duplex_controller=ctrl,
+            duplex_enabled=True,
+            visual_ui_grounding=True,
+            missing_window_relaunch_s=0.03,
+            relaunch_escalate_after_s=0.0,
+            relaunch_throttle_s=0.0,
+            relaunch_wait_s=0.0,
+            recycle_bnet_fn=fake_recycle,
+            action_settle_s=0.01,
+            max_total_steps=5,
+        )
+        await agent.run(
+            {"mode": "vm", "drain_stale_log": False},
+            base_url="http://127.0.0.1:1/v1",
+            api_key="test",
+        )
+        return tailer.state.phase, agent.last_match_summary
+
+    phase, summary = run(scenario())
+    assert exec_mid.stage1_calls >= 2
+    assert stage2_calls == 1
+    assert phase == "game_over"
+    assert summary is not None
+
+
+def test_archon_training_pause_on_inference_timeout_publishes_training_phase(tmp_path):
+    import httpx
+
+    fake = SupabaseFake()
+    power_log = tmp_path / "Power.log"
+    power_log.write_text(REALISTIC_POWER_LOG, encoding="utf-8")
+
+    statuses = [
+        {"version": 0, "steps": 0, "queued": 0, "submitted": {"groups": 4}},
+        {"version": 0, "steps": 0, "queued": 0, "submitted": {"groups": 4}},
+        {"version": 1, "steps": 1, "queued": 0, "submitted": {"groups": 4}},
+    ]
+    status_idx = 0
+    chat_calls = 0
+
+    async def fake_status():
+        nonlocal status_idx
+        out = statuses[min(status_idx, len(statuses) - 1)]
+        status_idx += 1
+        return out
+
+    def chat_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal chat_calls
+        chat_calls += 1
+        if chat_calls == 1:
+            raise httpx.ReadTimeout("archon training step busy")
+        return httpx.Response(
+            200,
+            json={
+                "id": f"chat-{chat_calls}",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "default",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "<think>End turn.</think>\n<action>0</action>",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    async def scenario():
+        telemetry = make_client(tmp_path, fake)
+        tailer = PowerLogTailer(power_log, poll_interval_s=0.01)
+        agent = BattlegroundsAgent(
+            executor=DryRunExecutor(),
+            tailer=tailer,
+            telemetry=telemetry,
+            archon_status_fn=fake_status,
+            training_poll_interval_s=0.05,
+            action_settle_s=0.01,
+            max_total_steps=1,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(chat_handler)
+        ) as http:
+            await agent.run(
+                {"mode": "vm", "drain_stale_log": False},
+                base_url="http://archon.test/v1",
+                api_key="test",
+                http_client=http,
+            )
+        await telemetry.aclose()
+        return agent
+
+    agent = run(scenario())
+    assert status_idx == 3
+    assert agent.policy_version == "v1"
+    assert agent.training_step == 1
+    assert any(
+        body.get("phase") == "training"
+        for body in fake.bodies("bg_agent_status", "POST")
+    )

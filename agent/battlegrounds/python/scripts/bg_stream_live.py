@@ -10,11 +10,12 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -311,7 +312,15 @@ def build_ffmpeg_command(
             ]
         )
     else:
-        cmd.extend(["-f", "flv", stream_targets.targets[0][1]])
+        cmd.extend(
+            [
+                "-rw_timeout",
+                "15000000",
+                "-f",
+                "flv",
+                stream_targets.targets[0][1],
+            ]
+        )
     return cmd
 
 
@@ -373,6 +382,7 @@ class FrameGrabber:
         token: str | None = None,
         timeout_s: float = 2.0,
         standby_after_s: float = 30.0,
+        recovery_restart_after_s: float = 30.0,
         client: httpx.Client | None = None,
     ):
         self.executor_url = executor_url.rstrip("/")
@@ -383,6 +393,7 @@ class FrameGrabber:
         self.token = (token or "").strip()
         self.timeout_s = max(0.2, float(timeout_s))
         self.standby_after_s = max(0.0, float(standby_after_s))
+        self.recovery_restart_after_s = max(0.0, float(recovery_restart_after_s))
         self._owns_client = client is None
         self._client = client or httpx.Client(timeout=self.timeout_s, trust_env=False)
         self._standby = make_standby_jpeg(self.width, self.height, quality=self.quality)
@@ -390,6 +401,9 @@ class FrameGrabber:
         self._last_good: bytes | None = None
         self._last_good_ts: float = 0.0
         self._consecutive_errors: int = 0
+        self._outage_started_ts: float | None = None
+        self._recovery_restart_pending: bool = False
+        self._last_outage_duration_s: float = 0.0
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -398,7 +412,14 @@ class FrameGrabber:
             return {}
         return {"Authorization": f"Bearer {self.token}"}
 
-    def fetch_once(self) -> bytes | None:
+    def consume_recovery_restart(self) -> float | None:
+        with self._lock:
+            if not self._recovery_restart_pending:
+                return None
+            self._recovery_restart_pending = False
+            return self._last_outage_duration_s
+
+    def fetch_once(self, *, now: float | None = None) -> bytes | None:
         try:
             resp = self._client.get(
                 f"{self.executor_url}/frame",
@@ -412,19 +433,35 @@ class FrameGrabber:
             resp.raise_for_status()
             jpeg = extract_jpeg_from_response(resp)
             if jpeg:
-                now = time.monotonic()
+                ts = time.monotonic() if now is None else float(now)
                 with self._lock:
                     self._last_good = jpeg
-                    self._last_good_ts = now
+                    self._last_good_ts = ts
                     if self._consecutive_errors > 0:
-                        logger.info(
-                            "Recovered /frame capture after %d error(s)",
-                            self._consecutive_errors,
+                        outage_s = (
+                            max(0.0, ts - self._outage_started_ts)
+                            if self._outage_started_ts is not None
+                            else 0.0
                         )
+                        logger.info(
+                            "Recovered /frame capture after %d error(s) (outage=%.1fs)",
+                            self._consecutive_errors,
+                            outage_s,
+                        )
+                        if (
+                            self.recovery_restart_after_s > 0.0
+                            and outage_s >= self.recovery_restart_after_s
+                        ):
+                            self._recovery_restart_pending = True
+                            self._last_outage_duration_s = outage_s
                     self._consecutive_errors = 0
+                    self._outage_started_ts = None
                 return jpeg
         except Exception as exc:
+            ts = time.monotonic() if now is None else float(now)
             with self._lock:
+                if self._outage_started_ts is None:
+                    self._outage_started_ts = ts
                 self._consecutive_errors += 1
                 err_count = self._consecutive_errors
             if err_count in (1, 5, 20) or err_count % 50 == 0:
@@ -481,12 +518,59 @@ class FrameGrabber:
             self._client.close()
 
 
-def _drain_redacted_stderr(pipe: Any, secrets: Sequence[str]) -> None:
+_FATAL_FFMPEG_PATTERNS: tuple[str, ...] = (
+    "broken pipe",
+    "connection reset",
+    "end of file",
+    "i/o error",
+    "input/output error",
+    "av_interleaved_write_frame",
+    "connection refused",
+    "server error",
+    "operation timed out",
+    "connection timed out",
+)
+
+
+def extract_local_rtmp_endpoints(cmd: Sequence[str]) -> list[tuple[str, int]]:
+    endpoints: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    for arg in cmd:
+        for url in _RTMP_URL_RE.findall(str(arg)):
+            parts = urlsplit(url)
+            host = (parts.hostname or "").lower()
+            if host in ("127.0.0.1", "localhost", "::1"):
+                port = parts.port or (443 if parts.scheme.lower() == "rtmps" else 1935)
+                key = (host, int(port))
+                if key not in seen:
+                    seen.add(key)
+                    endpoints.append(key)
+    return endpoints
+
+
+def check_tcp_reachable(host: str, port: int, timeout_s: float = 1.5) -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
+def _drain_redacted_stderr(
+    pipe: Any,
+    secrets: Sequence[str],
+    fatal_event: threading.Event | None = None,
+) -> None:
     try:
         for raw_line in iter(pipe.readline, b""):
             line = raw_line.decode("utf-8", errors="replace").rstrip()
             if line:
-                logger.warning("ffmpeg: %s", redact_secrets(line, secrets=secrets))
+                redacted = redact_secrets(line, secrets=secrets)
+                logger.warning("ffmpeg: %s", redacted)
+                if fatal_event is not None:
+                    low = redacted.lower()
+                    if any(pat in low for pat in _FATAL_FFMPEG_PATTERNS):
+                        fatal_event.set()
     except Exception:
         pass
     finally:
@@ -515,17 +599,50 @@ def run_stream_supervisor(
     backoff_base_s: float = 2.0,
     backoff_max_s: float = 60.0,
     healthy_reset_s: float = 30.0,
+    write_timeout_s: float = 15.0,
+    max_tunnel_down_attempts: int = 3,
+    tunnel_check_fn: Callable[[str, int], bool] | None = None,
     stop_event: threading.Event | None = None,
 ) -> int:
     stop = stop_event or threading.Event()
     interval = 1.0 / max(1.0, float(fps))
     attempt = 0
+    local_endpoints = extract_local_rtmp_endpoints(cmd)
+    probe_tcp = tunnel_check_fn or check_tcp_reachable
+    tunnel_down_streak = 0
 
     grabber.start()
     try:
         grabber.fetch_once()
+        grabber.consume_recovery_restart()
         while not stop.is_set():
+            if local_endpoints:
+                unreachable = [
+                    ep for ep in local_endpoints if not probe_tcp(ep[0], ep[1])
+                ]
+                if unreachable:
+                    tunnel_down_streak += 1
+                    logger.warning(
+                        "Local RTMP tunnel endpoint unreachable (%s) "
+                        "[%d/%d]; waiting before retry",
+                        unreachable,
+                        tunnel_down_streak,
+                        max_tunnel_down_attempts,
+                    )
+                    if tunnel_down_streak >= max(1, int(max_tunnel_down_attempts)):
+                        logger.error(
+                            "Local RTMP tunnel remained down after %d checks; "
+                            "exiting (rc=2) so supervisor/launchd rebuilds SSH tunnel",
+                            tunnel_down_streak,
+                        )
+                        return 2
+                    stop.wait(min(backoff_max_s, max(backoff_base_s, 1.0)))
+                    continue
+                tunnel_down_streak = 0
+
             started_at = time.monotonic()
+            fatal_event = threading.Event()
+            restart_reason: str | None = None
             logger.info(
                 "Launching ffmpeg RTMP push: %s",
                 shlex.join(redact_command(cmd, secrets=secrets)),
@@ -538,7 +655,7 @@ def run_stream_supervisor(
             )
             stderr_thread = threading.Thread(
                 target=_drain_redacted_stderr,
-                args=(proc.stderr, secrets),
+                args=(proc.stderr, secrets, fatal_event),
                 name="bg-ffmpeg-stderr",
                 daemon=True,
             )
@@ -550,11 +667,29 @@ def run_stream_supervisor(
                 while not stop.is_set():
                     if proc.poll() is not None:
                         break
+                    if fatal_event.is_set():
+                        restart_reason = "ffmpeg stderr fatal RTMP/IO error"
+                        break
+                    outage_s = grabber.consume_recovery_restart()
+                    if outage_s is not None:
+                        restart_reason = (
+                            f"/frame recovered after {outage_s:.1f}s outage"
+                        )
+                        break
                     frame = grabber.current_frame()
+                    write_t0 = time.monotonic()
                     try:
                         proc.stdin.write(frame)
                         proc.stdin.flush()
                     except (BrokenPipeError, OSError):
+                        restart_reason = "ffmpeg stdin broken pipe"
+                        break
+                    write_dur = time.monotonic() - write_t0
+                    if write_timeout_s > 0.0 and write_dur >= write_timeout_s:
+                        restart_reason = (
+                            f"ffmpeg stdin stalled ({write_dur:.1f}s >= "
+                            f"{write_timeout_s:.1f}s)"
+                        )
                         break
                     next_tick += interval
                     now = time.monotonic()
@@ -582,21 +717,32 @@ def run_stream_supervisor(
                 break
 
             lived_s = time.monotonic() - started_at
-            if lived_s >= healthy_reset_s:
-                attempt = 1
+            if restart_reason and "/frame recovered" in restart_reason:
+                attempt = 0
+                wait_s = min(0.5, backoff_base_s)
+                logger.warning(
+                    "Restarting ffmpeg RTMP push (%s; lived=%.1fs) in %.1fs",
+                    restart_reason,
+                    lived_s,
+                    wait_s,
+                )
             else:
-                attempt += 1
-            wait_s = compute_backoff(
-                attempt, base_s=backoff_base_s, max_s=backoff_max_s
-            )
-            logger.warning(
-                "ffmpeg exited (code=%s after %.1fs); reconnecting in %.1fs "
-                "(attempt %d)",
-                proc.returncode,
-                lived_s,
-                wait_s,
-                attempt,
-            )
+                if lived_s >= healthy_reset_s:
+                    attempt = 1
+                else:
+                    attempt += 1
+                wait_s = compute_backoff(
+                    attempt, base_s=backoff_base_s, max_s=backoff_max_s
+                )
+                logger.warning(
+                    "ffmpeg exited (code=%s, reason=%s, lived=%.1fs); "
+                    "reconnecting in %.1fs (attempt %d)",
+                    proc.returncode,
+                    restart_reason or "process exited",
+                    lived_s,
+                    wait_s,
+                    attempt,
+                )
             stop.wait(wait_s)
     finally:
         grabber.stop()
@@ -675,6 +821,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Switch from last good frame to dark standby frame after N seconds "
             "of /frame outage (0 = hold last good frame indefinitely)"
+        ),
+    )
+    parser.add_argument(
+        "--recovery-restart-after",
+        type=float,
+        default=30.0,
+        help=(
+            "Restart ffmpeg RTMP push cleanly when /frame recovers after an "
+            "outage of >= N seconds (default: 30.0; 0 disables)"
         ),
     )
     parser.add_argument("--backoff-base", type=float, default=2.0)
@@ -762,6 +917,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         token=token,
         timeout_s=args.frame_timeout,
         standby_after_s=args.standby_after,
+        recovery_restart_after_s=args.recovery_restart_after,
     )
     return run_stream_supervisor(
         cmd=cmd,

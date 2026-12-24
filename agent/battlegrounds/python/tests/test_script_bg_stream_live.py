@@ -29,6 +29,7 @@ from scripts.bg_stream_live import (
     build_rtmp_url,
     compute_backoff,
     extract_jpeg_from_response,
+    extract_local_rtmp_endpoints,
     load_env_file,
     main,
     make_standby_jpeg,
@@ -427,6 +428,8 @@ def test_ffmpeg_command_encodes_mjpeg_pipe_to_flv_with_videotoolbox():
         "44100",
         "-ac",
         "2",
+        "-rw_timeout",
+        "15000000",
         "-f",
         "flv",
         BILI_URL,
@@ -445,7 +448,7 @@ def test_ffmpeg_command_tees_dual_targets_with_global_headers():
     ]
     assert (
         cmd[:-5]
-        == build_ffmpeg_command(resolve_stream_targets("youtube", BOTH_ENV))[:-3]
+        == build_ffmpeg_command(resolve_stream_targets("youtube", BOTH_ENV))[:-5]
     )
 
 
@@ -974,3 +977,138 @@ def test_process_streams_executor_frames_until_sigterm(fake_ffmpeg, tmp_path):
     assert YT_KEY not in stderr
     assert f"rtmp://a.rtmp.youtube.com/live2/{REDACTED}" in stderr
     assert "stopping live stream" in stderr
+
+
+def test_outage_recovery_restart_stderr_fatal_and_tunnel_probe(monkeypatch):
+    good_jpg = LIVE_JPEG
+    should_fail = {"flag": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if should_fail["flag"]:
+            return httpx.Response(500, text="window missing")
+        return httpx.Response(
+            200, content=good_jpg, headers={"Content-Type": "image/jpeg"}
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    grabber = FrameGrabber(
+        executor_url="http://127.0.0.1:8765",
+        width=160,
+        height=90,
+        fps=10.0,
+        standby_after_s=15.0,
+        recovery_restart_after_s=30.0,
+        client=client,
+    )
+    try:
+        assert grabber.fetch_once(now=100.0) == good_jpg
+        should_fail["flag"] = True
+        assert grabber.fetch_once(now=105.0) is None
+        should_fail["flag"] = False
+        assert grabber.fetch_once(now=110.0) == good_jpg
+        assert grabber.consume_recovery_restart() is None
+
+        should_fail["flag"] = True
+        assert grabber.fetch_once(now=200.0) is None
+        should_fail["flag"] = False
+        assert grabber.fetch_once(now=245.0) == good_jpg
+        outage_s = grabber.consume_recovery_restart()
+        assert outage_s is not None and outage_s >= 45.0
+        assert grabber.consume_recovery_restart() is None
+    finally:
+        client.close()
+
+    tunnel_cmd = [
+        "ffmpeg",
+        "-f",
+        "flv",
+        "rtmp://127.0.0.1:19350/live/hearthstone",
+    ]
+    assert extract_local_rtmp_endpoints(tunnel_cmd) == [("127.0.0.1", 19350)]
+
+    down_client = httpx.Client(transport=httpx.MockTransport(handler))
+    down_grabber = FrameGrabber(
+        executor_url="http://127.0.0.1:8765",
+        width=160,
+        height=90,
+        client=down_client,
+    )
+    try:
+        rc = run_stream_supervisor(
+            cmd=tunnel_cmd,
+            secrets=[],
+            grabber=down_grabber,
+            fps=20.0,
+            backoff_base_s=0.01,
+            backoff_max_s=0.02,
+            max_tunnel_down_attempts=2,
+            tunnel_check_fn=lambda _h, _p: False,
+        )
+        assert rc == 2
+    finally:
+        down_client.close()
+
+    launches = 0
+    stop_ev = threading.Event()
+
+    class _FakeProc:
+        def __init__(self, emit_fatal: bool) -> None:
+            self.stdin = io.BytesIO()
+            self.stderr = io.BytesIO(
+                b"av_interleaved_write_frame(): Broken pipe\n" if emit_fatal else b""
+            )
+            self.returncode: int | None = None
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            if self.returncode is None:
+                self.returncode = 0
+            return self.returncode
+
+    sup_client = httpx.Client(transport=httpx.MockTransport(handler))
+    sup_grabber = FrameGrabber(
+        executor_url="http://127.0.0.1:8765",
+        width=160,
+        height=90,
+        fps=10.0,
+        recovery_restart_after_s=30.0,
+        client=sup_client,
+    )
+
+    def fake_popen(*_a, **_kw) -> _FakeProc:
+        nonlocal launches
+        launches += 1
+        if launches == 1:
+            should_fail["flag"] = True
+            sup_grabber.fetch_once(now=10.0)
+            should_fail["flag"] = False
+            sup_grabber.fetch_once(now=75.0)
+            return _FakeProc(emit_fatal=False)
+        if launches == 2:
+            return _FakeProc(emit_fatal=True)
+        stop_ev.set()
+        return _FakeProc(emit_fatal=False)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    try:
+        rc_ok = run_stream_supervisor(
+            cmd=["ffmpeg", "-f", "flv", "rtmp://example.com/live/k"],
+            secrets=["k"],
+            grabber=sup_grabber,
+            fps=50.0,
+            backoff_base_s=0.01,
+            backoff_max_s=0.02,
+            stop_event=stop_ev,
+        )
+        assert rc_ok == 0
+        assert launches >= 3
+    finally:
+        sup_client.close()
