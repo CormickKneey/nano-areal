@@ -52,7 +52,7 @@ fn mlx_sdpa_backward_training_shapes() {
                 vec![x(&mut rng, hkv * rep, l), x(&mut rng, hkv, s), x(&mut rng, hkv, s), x(&mut rng, hkv * rep, l)];
             cases.push(Case {
                 name: format!("sdpa_backward {dt} hq{} hkv{hkv} L{l} S{s} D{d} causal", hkv * rep),
-                op: Op::SdpaBackward { scale: (d as f32).powf(-0.5), mask: Mask::Causal },
+                op: Op::SdpaBackward { scale: (d as f32).powf(-0.5), mask: Mask::Causal, view: false },
                 inputs,
                 tol: backend::tol_sdpa_backward(dt),
             });
