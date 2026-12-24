@@ -27,6 +27,8 @@ pub enum BenchCmd {
         #[arg(long, required = true, num_args = 1..)]
         #[arg(help = "Baseline report JSON files (target: min TTFT p50, max decode tok/s/req p50, max output tok/s)")]
         baseline: Vec<PathBuf>,
+        #[arg(long, help = "Exit non-zero when a check misses its target (default: print the table and warn)")]
+        strict: bool,
     },
 }
 
@@ -78,12 +80,16 @@ pub fn run(cmd: BenchCmd) -> Result<()> {
             print!("{}", markdown(&read_reports(&reports)?));
             Ok(())
         }
-        BenchCmd::Gate { report, baseline } => {
+        BenchCmd::Gate { report, baseline, strict } => {
             let report = read_reports(std::slice::from_ref(&report))?.remove(0);
             let result = gate(&report, &read_reports(&baseline)?)?;
             print!("{}", result.markdown());
             if !result.passed() {
-                bail!("{}: {} of {} checks failed", report.label, result.failures(), result.verdicts.len());
+                let msg = format!("{}: {} of {} checks failed", report.label, result.failures(), result.verdicts.len());
+                if strict {
+                    bail!(msg);
+                }
+                eprintln!("warning: {msg}");
             }
             Ok(())
         }

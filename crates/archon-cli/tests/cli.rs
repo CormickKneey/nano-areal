@@ -245,6 +245,26 @@ fn bench_table_renders_saved_reports_in_order() {
 }
 
 #[test]
+fn bench_gate_warns_by_default_and_fails_when_strict() {
+    let dir = scratch("bench-gate");
+    let write = |r: &ServeReport| {
+        let path = dir.join(format!("{}.json", r.label));
+        std::fs::write(&path, serde_json::to_string(r).unwrap()).unwrap();
+        path.display().to_string()
+    };
+    let base = write(&report("baseline", &[1, 4]));
+    let mut slow = report("archon", &[1, 4]);
+    slow.levels[1].output_tps /= 2.0;
+    let slow = write(&slow);
+    let soft = archon(&["bench", "gate", &slow, "--baseline", &base]).succeeded();
+    assert!(soft.stdout.contains("| 4 | OutputTps | 160.0 | ≥ 320.0 | FAIL |"), "{}", soft.stdout);
+    assert!(soft.stderr.contains("warning: archon: 1 of 8 checks failed"), "{}", soft.stderr);
+    archon(&["bench", "gate", &slow, "--baseline", &base, "--strict"]).failed_with(1, "archon: 1 of 8 checks failed");
+    let pass = archon(&["bench", "gate", &base, "--baseline", &base, "--strict"]).succeeded();
+    assert!(!pass.stdout.contains("FAIL") && pass.stderr.is_empty(), "{}\n{}", pass.stdout, pass.stderr);
+}
+
+#[test]
 fn bench_table_rejects_unreadable_reports() {
     let dir = scratch("bench-table-bad");
     let bad = dir.join("bad.json");
