@@ -1,25 +1,10 @@
-"""mlx-vlm oracle fixtures for MLX-format (e.g. mlx-community 4-bit) checkpoints.
-
-The 4-bit contract (plan decision 6): archon on the quantized weights must
-match mlx-vlm on the same weights. Same cases as the HF real-checkpoint
-fixtures (`real_cases.py`: synthetic cases + real-media requests continued
-greedily by mlx-vlm); text tower truncated to `--layers`. Runs in the
-mlx-vlm benchmark venv (not a uv script: mlx-vlm pins its own mlx):
-
-    ~/.cache/nano-areal-bench/venv-mlxvlm/bin/python tools/fixtures/gen_mlx_fixtures.py \\
-        --checkpoint <snapshot dir> --layers 4 --out fixtures/hf/qwen3-vl-4b-4bit-l4
-
-`--dtype float32` (default) casts scales/biases and the bf16 vision tower to
-f32 so the comparison isolates structure from bf16 rounding.
-"""
-
 from __future__ import annotations
 
 import argparse
 import os
 from pathlib import Path
 
-os.environ.setdefault("MLX_ENABLE_TF32", "0")  # exact f32 GEMMs, like archon-mlx
+os.environ.setdefault("MLX_ENABLE_TF32", "0")
 
 import mlx.core as mx  # noqa: E402
 import mlx_vlm  # noqa: E402
@@ -47,7 +32,6 @@ def media_kwargs(media: list[dict]) -> dict[str, mx.array]:
 
 
 def greedy(model, case: dict, n: int) -> list[int]:
-    """`n` argmax tokens after the prompt (full forward per step, no cache)."""
     ids = list(case["ids"])
     for _ in range(n):
         kw = media_kwargs(case["media"])
@@ -71,7 +55,7 @@ def run_case(model, case: dict) -> dict[str, np.ndarray]:
 
     pos, delta = model.language_model.get_rope_index(ids, kw.get("image_grid_thw"), kw.get("video_grid_thw"))
     pos = np.array(pos)
-    if pos.ndim == 2:  # text-only: (B, L)
+    if pos.ndim == 2:
         pos = np.broadcast_to(pos[None], (3, *pos.shape))
     out["position_ids"] = np.ascontiguousarray(pos[:, 0]).astype(np.int32)
     out["rope_delta"] = np.array(delta if delta is not None else 0).reshape(-1)[:1].astype(np.int32)

@@ -1,28 +1,11 @@
-//! Streaming text: incremental detokenization, stop strings, and the
-//! content / tool-call split, for servers and in-process agents that emit
-//! text while tokens arrive.
-//!
-//! Invariants (unit-tested below and end to end by `archon-server`):
-//! * the concatenation of [`Detokenizer::push`] outputs and the final
-//!   [`Detokenizer::flush`] equals `decode(all ids)`;
-//! * [`StopMatcher`] releases exactly the text before the earliest stop
-//!   string (or all of it when none matches), holding back only a suffix
-//!   that could still become one;
-//! * [`ToolCallSplitter`] releases exactly the text before the parser's start
-//!   marker as content.
-
 use archon_core::{Error, Result};
 
 use crate::{Tokenizer, ToolCall, ToolParser};
 
-/// Incremental decoding of generated ids (the prefix/read-offset scheme of
-/// TGI and vLLM): each step decodes a short window and returns the new text,
-/// holding it back while it ends in an incomplete character (U+FFFD).
 #[derive(Clone, Debug)]
 pub struct Detokenizer {
     tokenizer: Tokenizer,
     skip_special_tokens: bool,
-    /// `ids[..read]` decode to text already returned; the rest is pending.
     ids: Vec<u32>,
     read: usize,
 }
@@ -36,7 +19,6 @@ impl Detokenizer {
         self.tokenizer.decode(ids, self.skip_special_tokens)
     }
 
-    /// Add one id; returns the text it completes (possibly empty).
     pub fn push(&mut self, id: u32) -> Result<String> {
         self.ids.push(id);
         let prefix = self.decode(&self.ids[..self.read])?;
@@ -53,7 +35,6 @@ impl Detokenizer {
         Ok(new)
     }
 
-    /// The held-back tail (an incomplete character decodes lossily).
     pub fn flush(&mut self) -> Result<String> {
         let prefix = self.decode(&self.ids[..self.read])?;
         let text = self.decode(&self.ids)?;
@@ -63,7 +44,6 @@ impl Detokenizer {
     }
 }
 
-/// Length of the longest proper prefix of `pat` that `text` ends with.
 fn held_suffix(text: &str, pat: &str) -> usize {
     (1..pat.len().min(text.len() + 1))
         .rev()
@@ -71,7 +51,6 @@ fn held_suffix(text: &str, pat: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Stop strings over streamed text.
 #[derive(Clone, Debug, Default)]
 pub struct StopMatcher {
     stops: Vec<String>,
@@ -81,21 +60,15 @@ pub struct StopMatcher {
 }
 
 impl StopMatcher {
-    /// `include`: keep the matched stop string in the released text
-    /// (vLLM `include_stop_str_in_output`). Empty stop strings are ignored.
     pub fn new(stops: Vec<String>, include: bool) -> Self {
         let stops = stops.into_iter().filter(|s| !s.is_empty()).collect();
         Self { stops, include, held: String::new(), hit: None }
     }
 
-    /// The stop string that ended the text, if any.
     pub fn hit(&self) -> Option<&str> {
         self.hit.map(|i| self.stops[i].as_str())
     }
 
-    /// Append `text`; returns what can be released. After a match, the
-    /// returned text ends at (or with) the stop string and later input is
-    /// discarded.
     pub fn push(&mut self, text: &str) -> String {
         if self.hit.is_some() {
             return String::new();
@@ -119,14 +92,11 @@ impl StopMatcher {
         std::mem::replace(&mut self.held, tail)
     }
 
-    /// Release held text at the end of generation (no match happened).
     pub fn flush(&mut self) -> String {
         std::mem::take(&mut self.held)
     }
 }
 
-/// Splits streamed output into content and the tool-call tail that the
-/// family's [`ToolParser`] parses once generation ends.
 #[derive(Clone, Debug)]
 pub struct ToolCallSplitter {
     marker: Option<&'static str>,
@@ -139,7 +109,6 @@ impl ToolCallSplitter {
         Self { marker: parser.start_marker(), in_call: false, held: String::new() }
     }
 
-    /// Append `text`; returns the content that can be released.
     pub fn push(&mut self, text: &str) -> String {
         self.held.push_str(text);
         let Some(marker) = self.marker.filter(|_| !self.in_call) else { return String::new() };
@@ -153,8 +122,6 @@ impl ToolCallSplitter {
         std::mem::replace(&mut self.held, tail)
     }
 
-    /// End of generation: the remaining content and the parsed calls. A
-    /// tail the parser rejects is returned as content, never dropped.
     pub fn finish(&mut self, parser: &dyn ToolParser) -> (String, Vec<ToolCall>) {
         let held = std::mem::take(&mut self.held);
         if self.marker.is_some() && !self.in_call {
@@ -178,8 +145,6 @@ mod tests {
     #[test]
     fn detokenizer_deltas_concatenate_to_the_full_decode() {
         let tok = tiny();
-        // Byte-level ids: multi-byte characters split across tokens, specials
-        // in between, and a dangling partial character at the end.
         let mut ids = tok.encode("héllo 世界 <|im_end|>ok 🙂").unwrap();
         ids.extend([0xF0, 0x9F]);
         for skip in [true, false] {
@@ -233,8 +198,6 @@ mod tests {
         let (tail, calls) = s.finish(&p);
         assert_eq!(content + &tail, "Let me look.\n");
         assert_eq!(calls, vec![ToolCall { name: "get".into(), arguments: json!({"q": 1}) }]);
-        // A held marker prefix that never completes is content; a malformed
-        // call is returned verbatim.
         let mut s = ToolCallSplitter::new(&p);
         assert_eq!(s.push("a <tool"), "a ");
         assert_eq!(s.finish(&p), ("<tool".into(), vec![]));

@@ -1,8 +1,3 @@
-//! The MLX backend against `archon-reference` (operator suite), its paged KV
-//! store against the dense one (kv suite), and against the HF golden fixtures
-//! (model suite). Fixture-level suites run on `tiny-qwen3-vl` and
-//! `tiny-qwen2.5-omni`.
-
 use archon_conformance::backend::{self, Case, Input, Mask, Op, tol_for};
 use archon_conformance::{Rng, engine, fixture_dir, kv, model};
 use archon_core::DType;
@@ -15,8 +10,6 @@ fn mlx_backend_suite() {
     report.assert_ok();
 }
 
-/// Paged == dense within tolerance; batch invariance holds exactly (the
-/// decode kernel's reduction order depends only on the sequence).
 #[test]
 fn mlx_kv_suite() {
     let report = kv::check_all::<Mlx>();
@@ -24,8 +17,6 @@ fn mlx_kv_suite() {
     report.assert_ok();
 }
 
-/// Both `Segments` strategies: one attention call per segment, and the
-/// materialized block-diagonal mask used for many short segments.
 #[test]
 fn mlx_sdpa_segment_strategies() {
     let mut rng = Rng::new(7);
@@ -50,9 +41,6 @@ fn mlx_sdpa_segment_strategies() {
     report.assert_ok();
 }
 
-/// The fused SDPA backward at training shapes: the text towers' head dim
-/// 128 with GQA, past one 256-row block of the composition, and past one
-/// 1024-row tile of MLX's blocked VJP.
 #[test]
 fn mlx_sdpa_backward_training_shapes() {
     let mut rng = Rng::new(11);
@@ -89,9 +77,6 @@ fn mlx_matches_hf_tiny_qwen2_5_omni() {
     report.assert_ok();
 }
 
-/// MLX picks kernels by batch shape, so the engine matches the solo oracle
-/// within the fixture's logits tolerance (near-ties may flip) rather than
-/// bit for bit.
 #[test]
 fn mlx_engine_suite() {
     let report =
@@ -108,7 +93,6 @@ fn mlx_engine_suite_qwen2_5_omni() {
     report.assert_ok();
 }
 
-/// `Grad<Mlx>`: the training backend's forward is MLX's.
 #[test]
 fn grad_mlx_backend_suite() {
     let report = backend::check_all::<archon_train::Grad<Mlx>>();
@@ -116,7 +100,6 @@ fn grad_mlx_backend_suite() {
     report.assert_ok();
 }
 
-/// MLX backward rules against finite differences on the reference.
 #[test]
 fn grad_mlx_backward_rules() {
     let report = archon_conformance::grad::check_ops::<Mlx>();
@@ -138,8 +121,6 @@ fn grad_mlx_lora_gradients_qwen2_5_omni() {
     report.assert_ok();
 }
 
-/// Trainer logprobs match the engine's within tolerance (MLX picks kernels by
-/// shape, so not bit for bit).
 #[test]
 fn mlx_train_suite() {
     let settings = archon_conformance::train::Settings::new(false);
@@ -158,8 +139,6 @@ fn mlx_train_suite_qwen2_5_omni() {
     report.assert_ok();
 }
 
-/// The RL runtime on MLX: on-policy within tolerance, bounded staleness,
-/// learning (not bit-reproducible: MLX picks kernels by shape).
 #[test]
 fn mlx_rl_suite() {
     let settings = archon_conformance::rl::Settings::new(false);

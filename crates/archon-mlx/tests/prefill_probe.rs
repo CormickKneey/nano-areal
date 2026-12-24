@@ -1,7 +1,3 @@
-//! Prefill building blocks at Qwen3-VL-4B sizes (one 1280x720 image: 3520
-//! patches, 880 + ~16 text tokens). `cargo test -p archon-mlx --release
-//! --test prefill_probe -- --ignored --nocapture`.
-
 use archon_core::{AttnMask, DType, QuantSpec, Tensor};
 use archon_mlx::Mlx;
 
@@ -35,7 +31,6 @@ fn rand_u32(shape: &[usize], seed: u32) -> T {
     T::from_u32(&v, shape).unwrap()
 }
 
-/// Mean ms of `reps` dependent applications of `f`.
 fn time(name: &str, flops: f64, reps: usize, x0: &T, f: &dyn Fn(&T) -> T) {
     let run = || {
         let mut x = x0.clone();
@@ -57,7 +52,6 @@ fn time(name: &str, flops: f64, reps: usize, x0: &T, f: &dyn Fn(&T) -> T) {
 #[ignore]
 fn prefill_probe() {
     let bf = DType::BF16;
-    // Vision: 3520 patches, hidden 1024, 16 heads x 64, MLP 4096.
     let np = 3520;
     let x = rand(&[np, 1024], bf, 1);
     let (wqkv, bqkv) = (rand(&[3072, 1024], bf, 2), rand(&[3072], bf, 3));
@@ -99,7 +93,6 @@ fn prefill_probe() {
     time("vit rope bf16", 0.0, 24, &qh, &|t| t.rope(&cb, &sb).unwrap());
     time("vit layernorm", 0.0, 24, &x, &|x| x.layer_norm(Some(&rand(&[1024], bf, 14)), None, 1e-6).unwrap());
 
-    // Text: 896 tokens, hidden 2560, q 4096 + kv 2 x 1024, FFN 9728, 4-bit g64.
     let m = 896;
     let spec = QuantSpec::affine(4, 64).unwrap();
     let qm = |rows: usize, cols: usize, seed: u32| {
@@ -128,8 +121,6 @@ fn prefill_probe() {
     });
 }
 
-/// Decode-time quantized matmuls of one text layer at batch rows M: every
-/// call should stream the 4-bit weights once (~65 MB per layer).
 #[test]
 #[ignore]
 fn decode_qmm_probe() {

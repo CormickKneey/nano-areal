@@ -1,9 +1,3 @@
-//! `archon rl`: single-turn GRPO with a verifiable reward on a parquet
-//! dataset of (prompt, answer, images) rows, rolling out and training in one
-//! process on the serving checkpoint. Defaults are CLEVR-count
-//! (`leonardPKU/clevr_cogen_a_train` layout: `problem` with an `<image>`
-//! marker, `answer`, `images: [{bytes, path}]`).
-
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,32 +19,32 @@ use crate::serve::Precision;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum RewardKind {
-    /// The `<answer>` tag holds the reference number.
+    #[value(help = "The `<answer>` tag holds the reference number")]
     Number,
-    /// The `<answer>` tag picks the reference option letter.
+    #[value(help = "The `<answer>` tag picks the reference option letter")]
     Choice,
 }
 
 #[derive(Args, Debug)]
 pub struct RlArgs {
-    /// Checkpoint directory, or an HF repo id already in the hub cache.
     #[arg(long)]
+    #[arg(help = "Checkpoint directory, or an HF repo id already in the hub cache")]
     model: String,
     #[arg(long, value_enum, default_value_t = BackendKind::Mlx)]
     backend: BackendKind,
     #[arg(long, value_enum, default_value_t = Precision::Bf16)]
     dtype: Precision,
-    /// Training rows (parquet).
     #[arg(long)]
+    #[arg(help = "Training rows (parquet)")]
     train: PathBuf,
-    /// Evaluation rows (parquet); no evaluation without.
     #[arg(long)]
+    #[arg(help = "Evaluation rows (parquet); no evaluation without")]
     test: Option<PathBuf>,
-    /// Rows read from --train (the shuffle visits them all each epoch).
     #[arg(long, default_value_t = 1024)]
+    #[arg(help = "Rows read from --train (the shuffle visits them all each epoch)")]
     train_limit: usize,
-    /// Rows evaluated from --test (greedy, one sample each).
     #[arg(long, default_value_t = 200)]
+    #[arg(help = "Rows evaluated from --test (greedy, one sample each)")]
     test_limit: usize,
     #[arg(long, default_value = "problem")]
     prompt_column: String,
@@ -58,29 +52,29 @@ pub struct RlArgs {
     answer_column: String,
     #[arg(long, default_value = "images")]
     image_column: String,
-    /// Appended to every prompt.
     #[arg(
         long,
         default_value = " Output the thinking process in <think> </think> and final answer (number) in <answer> </answer> tags."
     )]
+    #[arg(help = "Appended to every prompt")]
     instruction: String,
     #[arg(long, value_enum, default_value_t = RewardKind::Number)]
     reward: RewardKind,
-    /// Updates (0: evaluate the base policy only).
     #[arg(long, default_value_t = 30)]
+    #[arg(help = "Updates (0: evaluate the base policy only)")]
     steps: u64,
-    /// Prompts per update.
     #[arg(long, default_value_t = 8)]
+    #[arg(help = "Prompts per update")]
     groups_per_step: usize,
-    /// Samples per prompt (the GRPO group).
     #[arg(long, default_value_t = 8)]
+    #[arg(help = "Samples per prompt (the GRPO group)")]
     group_size: usize,
     #[arg(long, default_value_t = 256)]
     max_tokens: usize,
     #[arg(long, default_value_t = 1.0)]
     temperature: f32,
-    /// Max policy versions between sampling and training (0: synchronous).
     #[arg(long, default_value_t = 1)]
+    #[arg(help = "Max policy versions between sampling and training (0: synchronous)")]
     max_offpolicyness: u64,
     #[arg(long, value_enum, default_value_t = LossArg::Grpo)]
     loss: LossArg,
@@ -92,21 +86,21 @@ pub struct RlArgs {
     rank: usize,
     #[arg(long, default_value_t = 4096)]
     micro_batch_tokens: usize,
-    /// Keep the reward of completions cut at --max-tokens (default: 0).
     #[arg(long)]
+    #[arg(help = "Keep the reward of completions cut at --max-tokens (default: 0)")]
     keep_truncated: bool,
     #[arg(long, default_value_t = 5)]
     eval_every: u64,
-    /// Save the adapter every N updates (and at the end).
     #[arg(long, default_value_t = 10)]
+    #[arg(help = "Save the adapter every N updates (and at the end)")]
     save_every: u64,
     #[arg(long, default_value_t = 0)]
     seed: u64,
-    /// Run directory: config, metrics.jsonl, evals.jsonl, trajectories, adapter.
     #[arg(long)]
+    #[arg(help = "Run directory: config, metrics.jsonl, evals.jsonl, trajectories, adapter")]
     out: PathBuf,
-    /// Also store the rollouts' preprocessed media (large).
     #[arg(long)]
+    #[arg(help = "Also store the rollouts' preprocessed media (large)")]
     record_media: bool,
     #[arg(long, default_value_t = 32)]
     max_num_seqs: usize,
@@ -116,8 +110,8 @@ pub struct RlArgs {
     max_batched_tokens: usize,
     #[arg(long, default_value_t = 1.0)]
     mlx_cache_gib: f64,
-    /// Print the first N prepared tasks and exit.
     #[arg(long)]
+    #[arg(help = "Print the first N prepared tasks and exit")]
     inspect: Option<usize>,
 }
 
@@ -156,7 +150,6 @@ impl WithBackend for Rl {
     }
 }
 
-/// One dataset row, media still encoded.
 struct RowData {
     id: String,
     prompt: String,
@@ -164,8 +157,6 @@ struct RowData {
     images: Vec<Vec<u8>>,
 }
 
-/// Parquet rows rendered with the model's processor on demand (decoding and
-/// resizing happen on the rollout's blocking thread, not up front).
 struct ParquetTasks {
     rows: Vec<RowData>,
     processor: Arc<Processor>,
@@ -183,8 +174,6 @@ fn text_of(f: &Field) -> Option<String> {
     }
 }
 
-/// Encoded images of a column: a list of `{bytes, path}` structs, a single
-/// struct, or raw bytes.
 fn images_of(f: &Field, out: &mut Vec<Vec<u8>>) {
     match f {
         Field::Bytes(b) => out.push(b.data().to_vec()),

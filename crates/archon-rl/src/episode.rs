@@ -1,13 +1,3 @@
-//! Multi-turn episodes as trajectories.
-//!
-//! An agent's turn `k + 1` prompt usually starts with turn `k`'s prompt and
-//! completion (the chat template re-renders the history): the extension is
-//! environment output (tool results, observations — mask 0) and the new
-//! completion is policy output (mask 1), so the whole episode trains as one
-//! sequence. A turn whose prompt does not extend the previous sequence
-//! (history rewritten, re-tokenized differently, truncated) starts a new
-//! segment; every segment of an episode gets its reward.
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
@@ -29,7 +19,6 @@ struct Segment {
     turns: usize,
 }
 
-/// Chains an episode's turns (see the module docs).
 #[derive(Clone, Debug, Default)]
 pub struct EpisodeBuilder {
     segments: Vec<Segment>,
@@ -40,7 +29,6 @@ impl EpisodeBuilder {
         Self::default()
     }
 
-    /// Turns pushed so far.
     pub fn turns(&self) -> usize {
         self.segments.iter().map(|s| s.turns).sum()
     }
@@ -49,8 +37,6 @@ impl EpisodeBuilder {
         self.segments.len()
     }
 
-    /// Add a turn: its full prompt (history included), the prompt's media
-    /// and the sampled tokens.
     pub fn push(&mut self, prompt: &[u32], media: &[MediaItem], tokens: &[TokenOutput], finish: Finish) {
         let extends = self.segments.last().is_some_and(|s| {
             prompt.len() >= s.tokens.len()
@@ -88,8 +74,6 @@ impl EpisodeBuilder {
         s.turns += 1;
     }
 
-    /// The episode's segments as trajectories `{id}.{k}`, all with `reward`
-    /// and advantage group `group`.
     pub fn finish(self, id: &str, task: &str, group: &str, reward: f64) -> Vec<Trajectory> {
         self.segments
             .into_iter()
@@ -114,50 +98,30 @@ impl EpisodeBuilder {
     }
 }
 
-/// What an [`EpisodeRecorder`] records. Base-weight requests and requests
-/// sent with `x-archon-record: 0` are never recorded.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RecorderConfig {
-    /// Also record requests without [`archon_server::EPISODE_HEADER`], each
-    /// as a one-turn episode named by its response id (`chatcmpl-…`,
-    /// `msg_…`), so an agent can reward the responses it got back.
     pub untagged: bool,
-    /// Record only requests sampled at this temperature (the trainer's: the
-    /// behavior logprobs are `log_softmax(logits / temperature)`).
     pub temperature: Option<f32>,
-    /// Open episodes kept at most (each holds its prompt's media); the
-    /// earliest started is dropped first.
     pub capacity: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecorderStats {
-    /// Turns recorded.
     pub recorded: u64,
-    /// Open episodes dropped to stay within the capacity.
     pub evicted: u64,
     pub skipped_base: u64,
     pub skipped_opt_out: u64,
-    /// Sampled at another temperature than the trainer's.
     pub skipped_temperature: u64,
 }
 
 #[derive(Default)]
 struct Open {
-    /// Episode -> (start number, turns).
     episodes: HashMap<String, (u64, EpisodeBuilder)>,
-    /// Start order; entries of closed episodes are skipped (and compacted).
     order: VecDeque<(u64, String)>,
     started: u64,
     stats: RecorderStats,
 }
 
-/// Records an HTTP agent's requests by episode ([`archon_server::EPISODE_HEADER`]),
-/// so agents that only speak OpenAI/Anthropic become trainable unchanged.
-/// The reward is given to [`finish`](Self::finish) (in-process, or by the
-/// agent over HTTP: [`crate::agent`]); only choice 0 of each request is
-/// recorded. Untagged requests are ignored unless
-/// [`RecorderConfig::untagged`].
 #[derive(Default)]
 pub struct EpisodeRecorder {
     cfg: RecorderConfig,
@@ -177,7 +141,6 @@ impl EpisodeRecorder {
         self.open.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Episodes with recorded turns.
     pub fn open(&self) -> usize {
         self.lock().episodes.len()
     }
@@ -186,12 +149,10 @@ impl EpisodeRecorder {
         self.lock().stats
     }
 
-    /// Close `episode`: its trajectories (empty if nothing was recorded).
     pub fn finish(&self, episode: &str, task: &str, group: &str, reward: f64) -> Vec<Trajectory> {
         self.lock().episodes.remove(episode).map(|(_, b)| b.finish(episode, task, group, reward)).unwrap_or_default()
     }
 
-    /// Drop `episode` without training on it; whether it was open.
     pub fn discard(&self, episode: &str) -> bool {
         self.lock().episodes.remove(episode).is_some()
     }
@@ -258,9 +219,7 @@ mod tests {
     fn turns_chain_into_one_sequence() {
         let mut b = EpisodeBuilder::new();
         b.push(&[1, 2], &[], &toks(&[3, 4], 0), Finish::Stop);
-        // History + observation 5, 6, then the next completion.
         b.push(&[1, 2, 3, 4, 5, 6], &[], &toks(&[7], 1), Finish::Length);
-        // A rewritten history starts a new segment.
         b.push(&[1, 9], &[], &toks(&[8], 1), Finish::Stop);
         assert_eq!((b.turns(), b.segments()), (3, 2));
         let t = b.finish("ep", "task", "g", 0.5);

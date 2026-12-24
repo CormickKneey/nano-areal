@@ -1,22 +1,3 @@
-//! Incremental Hearthstone Power.log parser (port of `power_log.py`'s
-//! `PowerLogParser`): entities and tags (`FULL_ENTITY`, `SHOW_ENTITY`,
-//! `CHANGE_ENTITY`, `HIDE_ENTITY`, `TAG_CHANGE`, `GameEntity`, `Player`),
-//! local-player vs. Bartender Bob reconciliation (BattleTag / localized
-//! aliases), zones, hero HP/armor/damage, tavern tier and upgrade/refresh
-//! buttons, gold (`RESOURCES + TEMP_RESOURCES - RESOURCES_USED`), turn/step,
-//! board/hand/shop, discover choices, combat damage accounting, placement and
-//! game over, emitting [`LogEvent`]s.
-//!
-//! Regexes are replaced by small hand-written matchers with the same
-//! semantics. Dropped: log-file discovery, the async tailer,
-//! `check_log_config`, and the client-animation (`PowerTaskList`,
-//! `ChoiceCardMgr`) UI-transition heuristics (not needed for state). The
-//! Timewarped Tavern is simplified: while the game entity has
-//! `BACON_ALT_TAVERN_IN_PROGRESS=1`, `SETASIDE` cards tagged
-//! `IS_A_SHOP_CHOICE_CARD=1` are the offers and timewarped choice entities
-//! are not reported as discover options. Game ids are deterministic
-//! (`bg-<n>` for the n-th `CREATE_GAME`) instead of random UUIDs.
-
 use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
@@ -110,7 +91,6 @@ fn as_bool(value: Option<&str>) -> bool {
     matches!(value, Some("1" | "true" | "True" | "TRUE"))
 }
 
-/// Mutable state of one Power.log entity.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Entity {
     id: u32,
@@ -158,27 +138,18 @@ impl Entity {
     }
 }
 
-/// High-level event kinds emitted on meaningful transitions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EventKind {
-    /// `CREATE_GAME` seen; a fresh game id was assigned.
     GameStarted { game_id: String },
-    /// Recruiting ⇄ combat transition (the new phase is in [`LogEvent::phase`]).
     PhaseChanged,
-    /// The local turn counter advanced.
     TurnStarted,
-    /// Combat finished: damage dealt to / taken from the opponent, `dealt − taken`.
     CombatEnded { dealt: i32, taken: i32, combat_hp_delta: i32 },
-    /// A discover / choice prompt with `count` options opened.
     DiscoverOpened { count: usize },
-    /// The pending choice was resolved.
     DiscoverClosed,
-    /// The game ended (placement if known).
     GameOver { placement: Option<u8> },
 }
 
-/// One parser event with the turn and phase it refers to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEvent {
     #[serde(flatten)]
@@ -192,8 +163,6 @@ impl LogEvent {
         Self { kind, turn, phase }
     }
 }
-
-// ---- line matchers (replacing power_log.py's regexes) ----
 
 fn ws1(s: &str) -> Option<&str> {
     let t = s.trim_start();
@@ -210,12 +179,10 @@ fn digits(s: &str) -> Option<(u32, &str)> {
     Some((s[..end].parse().ok()?, &s[end..]))
 }
 
-/// `\s*-\s*` after a directive keyword.
 fn dash(s: &str) -> Option<&str> {
     Some(s.trim_start().strip_prefix('-')?.trim_start())
 }
 
-/// Splits `"<optional D hh:mm:ss.f> Source() - body"` into `(source, body)`.
 fn split_prefix(line: &str) -> Option<(&str, &str)> {
     fn source_body(s: &str) -> Option<(&str, &str)> {
         let end = s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')).unwrap_or(s.len());
@@ -238,14 +205,11 @@ fn split_prefix(line: &str) -> Option<(&str, &str)> {
     timestamped(line).and_then(source_body).or_else(|| source_body(line))
 }
 
-/// `tag=X value=Y` continuation line → `(X, Y)`.
 fn parse_tag_line(s: &str) -> Option<(&str, &str)> {
     let (tag, rest) = token(s.strip_prefix("tag=")?);
     Some((tag, ws1(rest)?.strip_prefix("value=")?.trim()))
 }
 
-/// Splits `"<entity> kw..."`: a bracketed entity extends to the last `]`
-/// followed by ` kw`, otherwise the entity ends before the first ` kw`.
 fn split_ref<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
     let cands: Vec<usize> = s
         .match_indices(kw)
@@ -260,7 +224,6 @@ fn split_ref<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
     Some((s[..*pos].trim(), &s[pos + kw.len()..]))
 }
 
-/// `Entity=<ref> tag=X value=Y` → `(ref, X, Y)`.
 fn parse_ref_tag(s: &str) -> Option<(&str, &str, &str)> {
     let (entity, rest) = split_ref(s, "tag=")?;
     let (tag, rest) = token(rest);
@@ -268,13 +231,11 @@ fn parse_ref_tag(s: &str) -> Option<(&str, &str, &str)> {
     (!value.is_empty()).then_some((entity, tag, value))
 }
 
-/// `<ref> CardID=X` → `(ref, X)`.
 fn parse_ref_card(s: &str) -> Option<(&str, &str)> {
     let (entity, rest) = split_ref(s, "CardID=")?;
     Some((entity, token(rest).0))
 }
 
-/// Parsed `[entityName=... id=.. zone=.. zonePos=.. cardId=.. player=..]`.
 #[derive(Default)]
 struct Spec<'a> {
     id: Option<u32>,
@@ -286,7 +247,6 @@ struct Spec<'a> {
     raw: &'a str,
 }
 
-/// First `\bkey=value` (value up to whitespace or `]`), optionally digits only.
 fn spec_kv<'a>(inner: &'a str, key: &str, numeric: bool) -> Option<&'a str> {
     for (i, _) in inner.match_indices(key) {
         if inner[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') {
@@ -313,7 +273,6 @@ fn parse_spec(spec: &str) -> Spec<'_> {
     };
     let name = inner.find("entityName=").and_then(|start| {
         let rest = &inner[start + "entityName=".len()..];
-        // lazy `(.+?)\s+id=\d`
         (1..rest.len()).filter(|&i| rest.is_char_boundary(i)).find_map(|i| {
             let tail = rest[i..].trim_start();
             let ok = tail.len() < rest.len() - i
@@ -333,15 +292,12 @@ fn parse_spec(spec: &str) -> Spec<'_> {
     }
 }
 
-/// Whether `line` continues the previous header: an indented `tag=X value=Y`
-/// line of an entity, or an `Entities[i]=` line of an `EntityChoices` block.
 pub fn is_continuation_line(line: &str) -> bool {
     let line = line.trim_end_matches(['\r', '\n']);
     let body = split_prefix(line).map_or(line, |(_, body)| body).trim();
     body.starts_with("tag=") || body.starts_with("Entities[")
 }
 
-/// Incremental parser turning Power.log lines into a [`GameState`].
 #[derive(Clone, Debug)]
 pub struct PowerLogParser {
     local_player_name: Option<String>,
@@ -380,13 +336,11 @@ impl Default for PowerLogParser {
 }
 
 impl PowerLogParser {
-    /// New parser; `local_player_name` pins the local player by `PlayerName`.
     pub fn new(local_player_name: Option<&str>) -> Self {
         let name = local_player_name.map(str::to_string);
         Self::fresh(name.clone(), name, 0)
     }
 
-    /// Per-game state reset; the local identity and game counter survive.
     fn fresh(local_player_name: Option<String>, remembered_battletag: Option<String>, games: u32) -> Self {
         Self {
             local_player_name,
@@ -423,22 +377,18 @@ impl PowerLogParser {
         *self = Self::fresh(self.local_player_name.take(), self.remembered_battletag.take(), self.games);
     }
 
-    /// Current `BLOCK_START` nesting depth (0 = between top-level directives).
     pub fn block_depth(&self) -> usize {
         self.block_depth
     }
 
-    /// Current phase without building a full [`GameState`].
     pub fn phase(&self) -> Phase {
         self.phase
     }
 
-    /// Feeds many lines; returns all events in order.
     pub fn feed_lines<'a>(&mut self, lines: impl IntoIterator<Item = &'a str>) -> Vec<LogEvent> {
         lines.into_iter().flat_map(|line| self.feed_line(line)).collect()
     }
 
-    /// Parses one Power.log line and returns the events it triggered.
     pub fn feed_line(&mut self, raw_line: &str) -> Vec<LogEvent> {
         let line = raw_line.trim_end_matches(['\r', '\n']);
         if line.trim().is_empty() {
@@ -700,7 +650,6 @@ impl PowerLogParser {
         if raw == "GameEntity" && self.game_entity_id.is_some() {
             return self.game_entity_id;
         }
-        // Localized reconnects address the local player by BattleTag or Bob by alias.
         let (alias_pid, remember) = if raw.contains('#') {
             (self.local_player_id, true)
         } else if raw.contains("鲍勃") || raw.to_lowercase().contains("bartender") {
@@ -910,7 +859,6 @@ impl PowerLogParser {
         let mut events = Vec::new();
         if self.in_combat {
             events.extend(self.leave_combat());
-            // The game ended right after combat: undo the turn increment.
             self.turn = self.turn.saturating_sub(1).max(1);
         }
         if self.phase != Phase::GameOver {
@@ -1015,7 +963,6 @@ impl PowerLogParser {
         ents
     }
 
-    /// Builds the current [`GameState`] view.
     pub fn state(&self) -> GameState {
         let local = self.local_player_id;
         let player = self.player_entities.get(&local).and_then(|eid| self.entities.get(eid));
@@ -1026,7 +973,6 @@ impl PowerLogParser {
         let hero_tier = hero_ent.map_or(1, |h| as_int(h.tag("PLAYER_TECH_LEVEL"), 1));
         let mut tavern_tier = 1.max(ptag("PLAYER_TECH_LEVEL", 1)).max(hero_tier);
 
-        // Active local upgrade / refresh buttons (newest id wins).
         let buttons = |needle: &str| {
             self.entities.values().rev().find(|e| {
                 e.zone() == "PLAY" && (e.controller() == 0 || e.controller() == local) && e.card_id.contains(needle)

@@ -1,20 +1,3 @@
-"""Open-Skydive full-duplex video-stream perception, barge-in & visual UI grounding.
-
-Architecture:
-  - `FrameDiffGate`: fast downsampled L1 mean-absolute-difference gate that skips
-    static frames (`threshold=0.025`, `max_idle_interval_s=4.0`) and detects abrupt
-    UI transitions (`scene_cut_threshold=0.12` -> Barge-In interrupt!).
-  - `RollingFrameBuffer`: bounded rolling window of the latest N (default 2)
-    640x360 keyframes with timestamps and diff scores.
-  - `DuplexStreamController`: runs two decoupled `asyncio` tasks concurrently:
-      1. Perception task polling `/frame` at `capture_hz` (default 2.5 Hz) AND
-         polling `PowerLogTailer`, triggering `executor.interrupt()` on scene cuts
-         or unexpected combat/popup transitions while an action is in-flight.
-      2. Action task consuming decisions asynchronously without blocking frame
-         ingestion, supporting both Hybrid Battlegrounds mode and Visual UI
-         Grounding mode (`<ui_action>CLICK/DRAG/WAIT</ui_action>`).
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -104,13 +87,7 @@ _SCREEN_ALIASES: dict[str, str] = {
 
 BATTLEGROUNDS_MENU_COORDS: tuple[float, float] = (0.50, 0.375)
 BG_INTRO_GO_COORDS: tuple[float, float] = (0.70, 0.90)
-# Calibrated in 16:9 reference space from live 1920x933 BG_LOBBY screenshot
-# (measured blue 开始 center (0.7206, 0.7956) -> 16:9 (0.7554, 0.7956)).
-# Always projected dynamically via `project_reference_coords` for fallbacks.
 BG_LOBBY_PLAY_COORDS: tuple[float, float] = (0.755, 0.795)
-# Calibrated 16:9 reference ROI `(x0, y0, x1, y1)` tightly enclosing the dark
-# Battlegrounds rating box (等级 / Rating digits) directly above 开始:
-# measured digits center (0.7175, 0.2167) on 1920x933 -> 16:9 (0.7518, 0.2167).
 BG_LOBBY_RATING_BOX_REF: tuple[float, float, float, float] = (
     0.690,
     0.180,
@@ -200,7 +177,6 @@ _EN_PLACE_RE = re.compile(
 
 
 def extract_placement_from_text(text: str) -> int | None:
-    """Extract a Battlegrounds placement (1..8) from VLM `<think>` or OCR text."""
     if not text:
         return None
     m_cn = _CN_PLACE_RE.search(text)
@@ -227,12 +203,6 @@ _NUM_SEP_RE = re.compile(r"[\s,]+")
 
 
 def parse_rating_int(raw: str | int | None) -> int | None:
-    """Strictly parse a Battlegrounds integer rating in `[0, 30000]`.
-
-    Rejects booleans, negative/signed deltas (`+95`, `-22`), leading-zero noise
-    (`007`), and out-of-range values while cleanly preserving `0` for brand-new
-    accounts vs `None` when unreadable.
-    """
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, int):
@@ -255,7 +225,6 @@ def parse_rating_int(raw: str | int | None) -> int | None:
 
 
 def extract_rating_from_text(text: str) -> int | None:
-    """Extract an integer Battlegrounds rating from a `<rating>INT</rating>` tag."""
     if not text:
         return None
     matches = _RATING_RE.findall(text)
@@ -269,7 +238,6 @@ def extract_rating_from_text(text: str) -> int | None:
 def project_bg_lobby_rating_box(
     geometry: BoardGeometry | None = None,
 ) -> tuple[float, float, float, float]:
-    """Project `BG_LOBBY_RATING_BOX_REF` (16:9) onto the live window aspect ratio."""
     rx0, ry0, rx1, ry1 = BG_LOBBY_RATING_BOX_REF
     x0, y0 = project_reference_coords(rx0, ry0, geometry)
     x1, y1 = project_reference_coords(rx1, ry1, geometry)
@@ -326,7 +294,6 @@ _VISION_HELPER_FAILED: bool = False
 
 
 def _ensure_macos_vision_helper() -> Path | None:
-    """Compile and cache the tiny zero-dep Objective-C Vision OCR helper on macOS."""
     global _VISION_HELPER_PATH, _VISION_HELPER_FAILED
     if sys.platform != "darwin":
         return None
@@ -413,7 +380,6 @@ def _ensure_macos_vision_helper() -> Path | None:
 
 
 def _ocr_png_bytes_pyobjc(png_bytes: bytes) -> list[tuple[str, float]] | None:
-    """Run macOS Vision OCR in-process via PyObjC if `Vision` is installed."""
     if sys.platform != "darwin":
         return None
     try:
@@ -445,7 +411,6 @@ def _ocr_png_bytes_pyobjc(png_bytes: bytes) -> list[tuple[str, float]] | None:
 
 
 def _ocr_pil_image_macos_vision(pil_img: Any) -> list[tuple[str, float]] | None:
-    """Run native macOS Vision OCR on a PIL image (PyObjC or cached ObjC helper)."""
     if sys.platform != "darwin":
         return None
     buf = io.BytesIO()
@@ -492,13 +457,6 @@ def extract_bg_lobby_rating(
     min_confidence: float = 0.5,
     ocr_fn: Callable[[Any], list[tuple[str, float]] | None] | None = None,
 ) -> int | None:
-    """Extract the integer Battlegrounds rating from a `BG_LOBBY` screenshot.
-
-    Gated by `screen == "BG_LOBBY"` or `detect_bg_lobby_play_button(frame_bytes,
-    geometry) is not None`. Crops the aspect-projected `BG_LOBBY_RATING_BOX_REF`
-    ROI, upscales small crops cleanly for reliable digit recognition, runs
-    macOS Vision OCR (or `ocr_fn` when provided), and validates `[0, 30000]`.
-    """
     if not frame_bytes:
         return None
     norm_screen = screen.strip().upper() if isinstance(screen, str) else None
@@ -559,7 +517,6 @@ def _utc_now() -> str:
 def _decode_downsampled_rgb(
     frame_bytes: bytes, size: tuple[int, int] = (64, 36)
 ) -> np.ndarray:
-    """Decode JPEG/PNG bytes into a float32 RGB array in [0.0, 1.0]."""
     from PIL import Image
 
     with Image.open(io.BytesIO(frame_bytes)) as img:
@@ -569,8 +526,6 @@ def _decode_downsampled_rgb(
 
 @dataclass(frozen=True)
 class FrameDiffResult:
-    """Output of `FrameDiffGate.evaluate` for a single captured frame."""
-
     diff: float
     accepted: bool
     scene_cut: bool
@@ -579,8 +534,6 @@ class FrameDiffResult:
 
 
 class FrameDiffGate:
-    """Fast downsampled RGB/grayscale L1 MAD gate for full-duplex video streams."""
-
     def __init__(
         self,
         *,
@@ -671,8 +624,6 @@ class FrameDiffGate:
 
 @dataclass(frozen=True)
 class BufferedFrame:
-    """One accepted keyframe stored in `RollingFrameBuffer`."""
-
     frame: CapturedFrame
     diff: float
     scene_cut: bool
@@ -681,8 +632,6 @@ class BufferedFrame:
 
 
 class RollingFrameBuffer:
-    """Maintains the last `N` (default 2) 640x360 keyframes for bounded context."""
-
     def __init__(self, max_frames: int = 2):
         if max_frames < 1:
             raise ValueError("max_frames must be >= 1")
@@ -724,8 +673,6 @@ class RollingFrameBuffer:
 
 @dataclass(frozen=True)
 class ParsedUIAction:
-    """Parsed Visual UI Grounding decision (`CLICK`, `DRAG`, or `WAIT`)."""
-
     kind: Literal["click", "drag", "wait"] | None
     x1: float | None = None
     y1: float | None = None
@@ -767,7 +714,6 @@ def _parse_unit_float(token: str) -> float | None:
 
 
 def _parse_screen_tag(text: str) -> str | None:
-    """Extract and normalize `<screen>...</screen>` if present."""
     matches = _SCREEN_RE.findall(text)
     if not matches:
         return None
@@ -785,7 +731,6 @@ def _extract_ui_think(
     fallback_label: str,
     screen: str | None = None,
 ) -> str:
-    """Extract `<think>...</think>` with guaranteed non-empty CoT fallback."""
     think_match = _THINK_RE.search(text)
     if think_match:
         think_body = think_match.group(1).strip()
@@ -814,7 +759,6 @@ def _extract_ui_think(
 
 
 def parse_ui_action(response_text: str) -> ParsedUIAction:
-    """Strictly parse `<think>`, `<screen>`, `<rating>`, and `<ui_action>` tags."""
     text = response_text or ""
     screen = _parse_screen_tag(text)
     rating = extract_rating_from_text(text)
@@ -1003,12 +947,6 @@ def detect_bg_lobby_play_button(
     frame_bytes: bytes,
     geometry: BoardGeometry | None = None,
 ) -> tuple[float, float] | None:
-    """Detect the glowing round blue `开始` Play button on `BG_LOBBY`.
-
-    Returns the measured normalized `(cx, cy)` center of the blue button in the
-    captured frame if unambiguously present, or `None` otherwise (e.g. on
-    desaturated `GAME_OVER` screens, `MAIN_MENU`, popups, or synthetic frames).
-    """
     if not frame_bytes:
         return None
     try:
@@ -1027,7 +965,6 @@ def detect_bg_lobby_play_button(
     b = arr[:, :, 2]
     blue_mask = (b > 145.0) & ((b - r) > 50.0) & ((b - 0.35 * r) > 105.0)
 
-    # Guard against uniform blue screens (Play button is ~0.5%-2% of frame)
     global_blue_frac = float(blue_mask.mean())
     if global_blue_frac <= 0.001 or global_blue_frac > 0.14:
         return None
@@ -1053,12 +990,10 @@ def detect_bg_lobby_play_button(
     if roi_frac < 0.07:
         return None
 
-    # Require bright blue glow localized around button (not flooded background)
     ys, xs = np.where(roi_blue)
     if len(xs) < 40:
         return None
 
-    # Check warm/dark non-blue border on far-left margin (wooden frame)
     left_margin_blue = float(
         blue_mask[int(h * 0.2) : int(h * 0.8), : int(w * 0.12)].mean()
     )
@@ -1084,14 +1019,6 @@ def is_danger_zone(
     *,
     screen: str | None = None,
 ) -> bool:
-    """Return True if `(x, y)` hits a blocked bottom-strip danger zone for `screen`.
-
-    Explicitly allows bottom-right action buttons on `BG_INTRO` (`出发！` at
-    `(0.70, 0.90)`) and `BG_LOBBY` (`开始/Play` around `(0.755, 0.795)` at 16:9),
-    as well as the centered `确认` button on `HERO_SELECT`
-    (`0.35 <= x <= 0.65, y <= 0.84`), while blocking `y >= 0.78` on `MAIN_MENU`,
-    `COLLECTION_OR_OTHER`, `POPUP`, and unclassified (`None`) screens.
-    """
     if not (math.isfinite(x) and math.isfinite(y)):
         return False
     norm_screen = screen.strip().upper() if isinstance(screen, str) else None
@@ -1112,7 +1039,6 @@ def _project_fallback(
 
 
 def _is_safe_bg_lobby_play_click(x: float, y: float) -> bool:
-    """Return True if `(x, y)` is a safe lower-right click in the BG_LOBBY Play area."""
     return 0.58 <= x <= 0.90 and 0.65 <= y <= 0.89
 
 
@@ -1122,21 +1048,11 @@ def apply_lobby_safety_guardrail(
     phase: str,
     geometry: BoardGeometry | None = None,
 ) -> ParsedUIAction:
-    """Enforce lobby/intro/tutorial/game_over guardrails while trusting safe VLM clicks.
-
-    - Valid, safe VLM clicks on `BG_LOBBY`, `HERO_SELECT`, `POPUP`, and the
-      centered Battlegrounds button on `MAIN_MENU` are used directly without
-      re-projection (they are already grounded on the live captured frame).
-    - Fallback reference coordinates (danger-zone redirects, `WAIT` on popups,
-      `GAME_OVER`, `COLLECTION_OR_OTHER`, `MAIN_MENU` misclicks, and `BG_INTRO`)
-      are dynamically projected to `geometry` when provided.
-    """
     if not action.valid or action.kind is None:
         return action
 
     base_think = action.think_text.strip()
 
-    # Tutorial modals (好！ / OK / 继续) can appear both pre-match and mid-match.
     if action.screen == "TUTORIAL_POPUP":
         tx, ty = _project_fallback(TUTORIAL_OK_COORDS, geometry)
         note = (
@@ -1176,8 +1092,6 @@ def apply_lobby_safety_guardrail(
             label_override="DISCONNECT_POPUP -> Relaunch Hearthstone",
         )
 
-    # Login / Daily Quests / reward POPUP overlays stall forever if the VLM
-    # outputs WAIT; click the safe top dark area outside cards & bottom bar.
     if action.screen == "POPUP" and action.kind == "wait":
         tx, ty = _project_fallback(POPUP_DISMISS_COORDS, geometry)
         note = (
@@ -1226,9 +1140,6 @@ def apply_lobby_safety_guardrail(
         )
 
     if action.screen == "MAIN_MENU":
-        # Trust visually-grounded clicks directly inside the centered Battlegrounds
-        # button band; snap off-target misclicks (e.g. Standard Hearthstone above
-        # or bottom bar below) to the aspect-invariant Battlegrounds center.
         if (
             action.kind == "click"
             and action.x1 is not None
@@ -1259,7 +1170,6 @@ def apply_lobby_safety_guardrail(
         )
 
     if action.screen == "BG_INTRO":
-        # Guard against VLM reading the 开始 button on BG_LOBBY but tagging BG_INTRO
         if "开始" in base_think and "出发" not in base_think:
             if (
                 action.kind == "click"
@@ -1350,9 +1260,6 @@ def apply_lobby_safety_guardrail(
             label_override="SAFE ESCAPE -> Back from Collection/Other",
         )
 
-    # If the VLM omitted <screen> but clearly identified BG_LOBBY / 开始 on the
-    # lower-right, preserve its visually-grounded (x, y) directly so arbitrary
-    # window aspect ratios are never clobbered by hardcoded 16:9 constants.
     low_think = base_think.lower()
     if (
         action.screen is None
@@ -1481,7 +1388,6 @@ def build_hybrid_multimodal_prompt(
     text_messages: list[dict[str, Any]],
     frame_data_url: str,
 ) -> list[dict[str, Any]]:
-    """Attach a single 640x360 keyframe `image_url` to Battlegrounds chat messages."""
     if not text_messages:
         return [
             {
@@ -1501,7 +1407,6 @@ def build_hybrid_multimodal_prompt(
             {"type": "text", "text": content},
         ]
     elif isinstance(content, list):
-        # Preserve only text blocks and inject the single latest keyframe
         text_blocks = [
             block
             for block in content
@@ -1521,7 +1426,6 @@ def build_visual_ui_prompt(
     phase: str = "lobby",
     context_hint: str = "",
 ) -> list[dict[str, Any]]:
-    """Build a Visual UI Grounding prompt for lobby/hero_select/tutorial/popups."""
     hint = f" Context: {context_hint.strip()}" if context_hint.strip() else ""
     user_text = (
         f"Current UI phase: {phase}.{hint}\n"
@@ -1548,7 +1452,6 @@ def ui_action_to_overlay(
     interrupted: bool = False,
     timestamp: str | None = None,
 ) -> dict[str, Any] | None:
-    """Convert a parsed `CLICK` or `DRAG` UI action into a normalized HUD overlay."""
     if not action.valid or action.kind not in ("click", "drag"):
         return None
     x1 = round(clamp01(action.x1 or 0.0), 4)
@@ -1580,7 +1483,6 @@ _BILIBILI_ROOM_RE = re.compile(r"^[0-9]+$")
 
 
 def validate_bilibili_room_id(room_id: str | int | None) -> str | None:
-    """Validate a Bilibili live room ID (strictly positive ASCII numeric digits)."""
     if room_id is None:
         return None
     if isinstance(room_id, bool):
@@ -1601,11 +1503,6 @@ def build_stream_telemetry(
     live_mjpeg_url: str | None = None,
     provider: Literal["bilibili", "youtube", "mjpeg"] | None = None,
 ) -> dict[str, Any] | None:
-    """Build the `current_board.duplex.stream` JSONB telemetry block.
-
-    Returns `None` if none of Bilibili room ID, YouTube video ID, or a valid
-    HTTPS `live_mjpeg_url` is provided.
-    """
     clean_bili = validate_bilibili_room_id(bilibili_room_id)
     clean_yt = (
         str(youtube_video_id).strip() or None
@@ -1651,7 +1548,6 @@ def build_duplex_telemetry(
     last_think: str = "",
     stream: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Construct the zero-migration `duplex` JSONB contract for Supabase HUD."""
     clean_overlay: dict[str, Any] | None = None
     if isinstance(overlay, dict):
         x1 = round(clamp01(float(overlay.get("x1", 0.0))), 4)
@@ -1708,8 +1604,6 @@ def build_duplex_telemetry(
 
 @dataclass
 class InterruptEvent:
-    """Record of one Barge-In interrupt issued by the perception loop."""
-
     reason: str
     frame_diff: float
     timestamp: float
@@ -1717,8 +1611,6 @@ class InterruptEvent:
 
 
 class DuplexStreamController:
-    """Decoupled perception & action asyncio controller with Barge-In interrupts."""
-
     def __init__(
         self,
         executor: BaseExecutor,
@@ -1770,7 +1662,6 @@ class DuplexStreamController:
         self._stuck_recovery_idx: int = 0
         self.consecutive_stuck_recoveries: int = 0
 
-        # Live observability metrics
         self.frames_captured = 0
         self.frames_accepted = 0
         self.frames_skipped = 0
@@ -1825,7 +1716,6 @@ class DuplexStreamController:
 
     @contextlib.asynccontextmanager
     async def action_guard(self):
-        """Mark an executor pointer action as in-flight so Barge-In can abort it."""
         self._action_in_flight = True
         self._last_action_interrupted = False
         try:
@@ -1836,7 +1726,6 @@ class DuplexStreamController:
     async def trigger_barge_in(
         self, reason: str, *, frame_diff: float, phase: str | None = None
     ) -> dict[str, Any]:
-        """Immediately abort an in-flight pointer action."""
         self.interrupt_count += 1
         self._last_action_interrupted = True
         self.interrupt_events.append(
@@ -1850,7 +1739,6 @@ class DuplexStreamController:
         return await self.executor.interrupt()
 
     async def perceive_once(self) -> BufferedFrame | None:
-        """Run one perception cycle (frame capture + diff gate + Power.log poll)."""
         phase_barge_reason: str | None = None
         current_phase: str | None = None
         if self.tailer is not None:
@@ -1945,7 +1833,6 @@ class DuplexStreamController:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                # Never crash perception loop on transient frame/IO errors
                 pass
             elapsed = time.monotonic() - t0
             sleep_for = max(0.005, interval - elapsed)
@@ -1973,11 +1860,6 @@ class DuplexStreamController:
                     pass
 
     async def ensure_latest_frame(self, *, force: bool = False) -> BufferedFrame | None:
-        """Return latest buffered keyframe, capturing immediately if empty or forced.
-
-        Never raises on transient `/frame` HTTP/network errors; returns the
-        last buffered frame (or `None` if none exists yet).
-        """
         if force:
             try:
                 frame = await self.executor.capture_frame(
@@ -2024,7 +1906,6 @@ class DuplexStreamController:
             return None
 
     async def execute_ui_action(self, action: ParsedUIAction) -> ExecutionResult:
-        """Execute a normalized Visual UI Grounding CLICK or DRAG interruptibly."""
         if not action.valid or action.kind == "wait" or action.kind is None:
             return ExecutionResult(
                 ok=True,
@@ -2089,7 +1970,6 @@ class DuplexStreamController:
         return res
 
     def reset_stuck_state(self) -> None:
-        """Reset visual UI stuck-click and stuck-recovery counters."""
         self._last_ui_click_coords = None
         self._stuck_click_count = 0
         self._stuck_recovery_idx = 0
@@ -2102,7 +1982,6 @@ class DuplexStreamController:
         frame_diff: float,
         frame_bytes: bytes | None = None,
     ) -> tuple[ParsedUIAction, bool]:
-        """Break repeated low-diff visual UI clicks on the same coordinate."""
         if (
             not action.valid
             or action.kind != "click"
@@ -2340,7 +2219,6 @@ class DuplexStreamController:
         skip_rl_record: bool = True,
         use_base_model: bool = True,
     ) -> dict[str, Any]:
-        """Run one Visual UI Grounding step using the latest 640x360 keyframe."""
         try:
             buffered = await self.ensure_latest_frame(force=force)
         except asyncio.CancelledError:
@@ -2394,8 +2272,6 @@ class DuplexStreamController:
         extra_body = sampling_extra_body(repetition_penalty)
         if extra_body is not None:
             create_kwargs["extra_body"] = extra_body
-        # UI grounding is never rewarded: base weights (`x-archon-adapter: base`)
-        # and opted out of recording (`x-archon-record: 0`).
         extra_headers = archon_headers(
             base_model=use_base_model, record=not skip_rl_record
         )
@@ -2436,10 +2312,6 @@ class DuplexStreamController:
         parsed = apply_lobby_safety_guardrail(
             raw_parsed, phase=phase, geometry=geom
         )
-        # Secondary deterministic guard: if the glowing blue 开始 Play button is
-        # unmistakably present on a lobby/game_over frame while the VLM tagged
-        # GAME_OVER / BG_INTRO / POPUP, override directly to BG_LOBBY at the
-        # pixel-measured blue button center.
         if (
             phase in ("lobby", "game_over")
             and allow_screens is None
@@ -2506,7 +2378,6 @@ class DuplexStreamController:
             }
 
         if allow_screens is not None and parsed.screen not in allow_screens:
-            # In-match popup-only check: never execute stray clicks outside allowed
             parsed = ParsedUIAction(
                 kind="wait",
                 x1=None,
@@ -2575,7 +2446,6 @@ class DuplexStreamController:
         last_think: str | None = None,
         stream: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Build the `duplex` JSONB block for `current_board` and `board_snapshot`."""
         return build_duplex_telemetry(
             enabled=True,
             capture_hz=self.capture_hz,

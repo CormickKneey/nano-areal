@@ -1,13 +1,3 @@
-//! Media referenced by requests and the policy for loading it.
-//!
-//! * `data:` URLs (base64) are always accepted;
-//! * local paths (`file://...` or absolute) only under the directory given
-//!   by `--allowed-local-media-path` (checked after resolving symlinks);
-//! * `http(s)://` only with `--allow-remote-media` (off by default: a
-//!   server that fetches arbitrary URLs is an SSRF vector).
-//!
-//! Every item is size-capped and decoded off the async runtime.
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,36 +7,23 @@ use futures_util::future::try_join_all;
 
 use crate::error::{ApiError, ApiResult};
 
-/// Where the bytes of one image, frame or clip come from.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
-    /// `data:`, `file://`, absolute path, or `http(s)://`.
     Url(String),
-    /// Raw base64 (Anthropic `{"type": "base64", "data": ...}`).
     Base64(String),
 }
 
-/// One media item of a request, in prompt order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MediaRef {
     Image(Source),
-    /// A video given as its frames (sampled at `fps`), optionally with its
-    /// soundtrack (a WAV clip starting with the first frame).
-    Frames {
-        frames: Vec<Source>,
-        fps: f64,
-        audio: Option<Source>,
-    },
-    /// A WAV clip.
+    Frames { frames: Vec<Source>, fps: f64, audio: Option<Source> },
     Audio(Source),
 }
 
 #[derive(Clone, Debug)]
 pub struct MediaPolicy {
     pub allow_remote: bool,
-    /// Canonical directory local paths must resolve into (`None`: no local paths).
     pub local_root: Option<PathBuf>,
-    /// Largest encoded item (one image or frame).
     pub max_bytes: usize,
     pub max_frames: usize,
     pub timeout: Duration,
@@ -65,7 +42,6 @@ impl Default for MediaPolicy {
 }
 
 impl MediaPolicy {
-    /// Allow local paths under `root` (canonicalized here).
     pub fn with_local_root(mut self, root: impl AsRef<Path>) -> std::io::Result<Self> {
         self.local_root = Some(std::fs::canonicalize(root)?);
         Ok(self)
@@ -90,7 +66,6 @@ impl MediaLoader {
         &self.policy
     }
 
-    /// Load and decode all items concurrently, keeping their order.
     pub async fn load(&self, refs: Vec<MediaRef>) -> ApiResult<Vec<Media>> {
         try_join_all(refs.into_iter().map(|r| self.load_one(r))).await
     }
@@ -228,7 +203,6 @@ impl MediaLoader {
     }
 }
 
-/// `%XX` escapes of a `file://` URL path.
 fn percent_decode(s: &str) -> ApiResult<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -285,7 +259,6 @@ mod tests {
         open.load(vec![local]).await.unwrap();
         let url = format!("file://{}", dir.join("a%20b.png").display());
         open.load(vec![MediaRef::Image(Source::Url(url))]).await.unwrap();
-        // Escapes through `..` and paths outside the root are refused.
         for p in [dir.join("../").join(outside.file_name().unwrap()), outside.clone()] {
             let r = MediaRef::Image(Source::Url(p.display().to_string()));
             assert!(open.load(vec![r]).await.unwrap_err().message.contains("not under"), "{p:?}");
@@ -301,7 +274,6 @@ mod tests {
         };
         assert!(open.load(vec![mixed]).await.is_err());
 
-        // Audio: WAV only, the same source policy.
         let clip = Audio::new((0..8000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect(), 16_000).unwrap();
         let wav = archon_media::audio::encode_wav_pcm16(&clip);
         let b64 = base64::engine::general_purpose::STANDARD.encode(&wav);

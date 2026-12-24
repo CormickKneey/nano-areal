@@ -1,37 +1,4 @@
 #!/usr/bin/env python3
-"""24/7 Hearthstone Battlegrounds online RL driver for the archon runtime.
-
-archon owns inference and training in one process: it serves the policy
-(base model + LoRA) on `/v1/chat/completions`, records every policy request,
-trains the LoRA on the episodes this driver rewards and hot-swaps it into the
-server automatically. This driver only plays matches and submits rewards:
-
-  1. Heartbeat `bg_agent_status` (phase "matching", policy `v{archon version}`).
-  2. `BattlegroundsAgent` plays one match against archon. Each policy decision
-     is sampled at `--temperature` (must equal archon's `--train-temperature`,
-     or archon skips recording it) and recorded under its response id. Visual
-     UI grounding calls run on the base weights (`x-archon-adapter: base`,
-     `x-archon-record: 0`) and are never trained on.
-  3. The match's per-decision discounted returns are evenly subsampled to
-     `--max-trajs-per-match`; the dropped decisions (and any orphan calls that
-     never reached the match summary) are released via `POST /v1/rl/discard`.
-  4. `POST /v1/rl/groups` submits the match as one group:
-     `[{"id": <chatcmpl id>, "reward": <return>, "group": "bg:early|mid|late"}]`.
-     Episodes sharing a turn bucket in the same training step are
-     advantage-normalized together. The call blocks while archon's training
-     queue is full (backpressure).
-  5. archon takes one optimizer step per `--groups-per-step` submitted matches.
-     The driver polls `GET /v1/rl/status` after every match and logs each new
-     step to `bg_training_steps`.
-
-Training hyper-parameters (loss, lr, KL, rank, matches per update, resume)
-are `archon serve --train` flags. Paired commands:
-
-  archon serve --model <Qwen3-VL dir> --train --out runs/bg \\
-      --train-temperature 0.7 --groups-per-step 4 --generation-config none
-  python scripts/run_bg_online_rl.py --mode vm --archon-url http://127.0.0.1:8000
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -90,8 +57,6 @@ def normalize_algorithm(name: str) -> str:
 
 
 class MatchStep(NamedTuple):
-    """One rewarded policy decision of a match (an archon episode)."""
-
     response_id: str
     reward: float
     turn: int
@@ -105,10 +70,6 @@ def _reward_of(item: Any) -> float:
 
 
 def subsample_trajectories(items: Sequence[T], max_trajs: int) -> list[T]:
-    """Subsample evenly while preserving start/end & reward contrast.
-
-    `items` are anything with a `.reward` (e.g. :class:`MatchStep`).
-    """
     if max_trajs <= 0 or len(items) <= max_trajs:
         return list(items)
     if max_trajs == 1:
@@ -117,7 +78,6 @@ def subsample_trajectories(items: Sequence[T], max_trajs: int) -> list[T]:
     n = len(items)
     indices = [round(i * (n - 1) / (max_trajs - 1)) for i in range(max_trajs)]
 
-    # Ensure nonzero reward contrast is preserved if the full batch had contrast
     full_rewards = {round(_reward_of(t), 6) for t in items}
     sel_rewards = {round(_reward_of(items[i]), 6) for i in indices}
     if len(full_rewards) > 1 and len(sel_rewards) <= 1 and max_trajs >= 3:
@@ -127,7 +87,6 @@ def subsample_trajectories(items: Sequence[T], max_trajs: int) -> list[T]:
             (i for i in range(n) if i not in chosen_set),
             key=lambda i: abs(_reward_of(items[i]) - base_r),
         )
-        # Replace the interior index closest to best_idx (keeping first & last intact)
         replace_slot = min(
             range(1, len(indices) - 1),
             key=lambda slot: abs(indices[slot] - best_idx),
@@ -143,7 +102,6 @@ def build_match_steps(
     step_turns: Sequence[int],
     rewards: dict[str, float],
 ) -> list[MatchStep]:
-    """Zip a `MatchSummary` into rewarded steps (missing turns default to 1)."""
     turns = list(step_turns) if len(step_turns) == len(response_ids) else []
     steps: list[MatchStep] = []
     for idx, rid in enumerate(response_ids):
@@ -155,7 +113,6 @@ def build_match_steps(
 
 
 def build_group_episodes(steps: Sequence[MatchStep]) -> list[dict[str, Any]]:
-    """`/v1/rl/groups` episodes with turn-bucket (`bg:early|mid|late`) groups."""
     group_ids = build_turn_group_ids([s.turn for s in steps])
     return [
         {"id": s.response_id, "reward": s.reward, "group": gid}
@@ -164,7 +121,6 @@ def build_group_episodes(steps: Sequence[MatchStep]) -> list[dict[str, Any]]:
 
 
 def should_tail_from_end(mode: str, *, from_beginning: bool = False) -> bool:
-    """Return True for live modes (`vm`/`local`) unless `--from-beginning` is set."""
     if mode in ("vm", "local"):
         return not bool(from_beginning)
     return False
@@ -176,12 +132,6 @@ def build_power_log_tailer(
     *,
     from_beginning: bool = False,
 ) -> PowerLogTailer | None:
-    """Instantiate a PowerLogTailer with live-safe `from_end` semantics.
-
-    Live modes (`vm`, `local`) default to `from_end=True` so historical matches
-    in an existing Power.log are skipped unless `--from-beginning` is requested.
-    `dry-run` replay fixtures always use `from_end=False`.
-    """
     from_end = should_tail_from_end(mode, from_beginning=from_beginning)
     if mode in ("vm", "local"):
         return PowerLogTailer(power_log, from_end=from_end)
@@ -191,7 +141,6 @@ def build_power_log_tailer(
 
 
 def training_step_row_fields(last_step: dict[str, Any]) -> dict[str, float]:
-    """Map archon's `last_step` (StepMetrics) onto `bg_training_steps` columns."""
     train = last_step.get("train") if isinstance(last_step.get("train"), dict) else {}
     loss = train.get("loss") if isinstance(train.get("loss"), dict) else {}
 
@@ -206,10 +155,8 @@ def training_step_row_fields(last_step: dict[str, Any]) -> dict[str, float]:
         "policy_loss": _num(loss.get("loss")),
         "kl_divergence": _num(loss.get("kl")),
         "avg_reward": _num(last_step.get("reward_mean", loss.get("reward_mean"))),
-        # archon normalizes advantages per group (mean ~0) and does not report it
         "avg_advantage": 0.0,
         "duration_seconds": _num(last_step.get("step_s")),
-        # archon does not report its memory footprint
         "peak_memory_gb": 0.0,
     }
 
@@ -217,7 +164,6 @@ def training_step_row_fields(last_step: dict[str, Any]) -> dict[str, float]:
 async def _until_stopped(
     awaitable: Awaitable[T], stop_event: asyncio.Event
 ) -> tuple[bool, T | None]:
-    """Await `awaitable` unless `stop_event` fires first (then cancel it)."""
     task = asyncio.ensure_future(awaitable)
     stopper = asyncio.ensure_future(stop_event.wait())
     try:
@@ -250,10 +196,6 @@ async def run_online_rl(
     *,
     http_client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
-    """Play matches and submit them to archon until max_matches or SIGINT/SIGTERM.
-
-    `http_client` (optional) is used for both the OpenAI calls and the RL API.
-    """
     output_dir = Path(args.output).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     db_path = output_dir / "battlegrounds.sqlite3"
@@ -362,8 +304,6 @@ async def run_online_rl(
     policy_version = 0
     training_step = 0
     seen_steps = 0
-    # Submitted matches as (placement, trajectories), FIFO, until archon reports
-    # the training step that consumed them
     pending_matches: list[tuple[int | None, int]] = []
     attempt = 0
     summary: dict[str, Any] = {
@@ -416,8 +356,6 @@ async def run_online_rl(
             new_steps = steps - seen_steps
             fields = training_step_row_fields(last_step)
             step_version = int(last_step.get("version") or policy_version)
-            # Each submitted match is one archon group; a step consumes
-            # `groups` (+ `discarded_groups` dropped as off-policy) of them
             per_step = int(last_step.get("groups") or 0) + int(
                 last_step.get("discarded_groups") or 0
             )
@@ -570,7 +508,6 @@ async def run_online_rl(
                     getattr(args, "from_beginning", False)
                 )
 
-            # Phase 1: play one match (archon keeps training in the background)
             try:
                 rewards = await agent.run(
                     episode_data,
@@ -621,7 +558,6 @@ async def run_online_rl(
             selected_ids = {s.response_id for s in selected}
             await _discard([rid for rid in issued_ids if rid not in selected_ids])
 
-            # Phase 2: submit the match as one group (blocks on backpressure)
             episodes = build_group_episodes(selected)
             try:
                 completed, result = await _until_stopped(
@@ -731,7 +667,6 @@ async def run_online_rl(
 
 
 def parse_bilibili_room_id(value: str) -> str:
-    """Argparse validator for `--stream-bilibili-room` (strictly numeric digits)."""
     try:
         validated = validate_bilibili_room_id(value)
     except ValueError as exc:

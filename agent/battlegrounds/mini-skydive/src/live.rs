@@ -1,24 +1,3 @@
-//! Live play: a tailed Power.log drives the same decision points as
-//! [`ReplayGame`](crate::ReplayGame), frames come from the screen, actions
-//! become CoreGraphics pointer events.
-//!
-//! * [`FileTail`] — complete lines appended to a file; survives truncation
-//!   and replacement (Hearthstone rewrites its log per session) and lines
-//!   split across reads (including multi-byte characters).
-//! * [`LiveGame`] — a [`Game`] over any [`LineSource`]: lines are fed as they
-//!   arrive and a decision point is checked once the log has been quiet for
-//!   [`LiveConfig::quiet`] (a burst is never cut in the middle). Combat
-//!   results arrive after the END_TURN that caused them and are reported by
-//!   [`Game::combat_deltas`] for the last acted turn. An action that changes
-//!   nothing is offered again after [`LiveConfig::redecide`]; a log silent for
-//!   [`LiveConfig::deadman`] mid-match abandons the match (no placement).
-//! * [`ScreenCapture`] (`screencapture -x -R`), [`RenderedFrames`] (the
-//!   simulator's renderer, for dry runs) — [`FrameSource`]s.
-//! * [`CgEventExecutor`] — posts mouse events (`CGEventPost`); a batch stops
-//!   when the user moves the pointer. [`preflight`] reports the TCC
-//!   permissions (Accessibility for events, Screen Recording for capture)
-//!   without prompting.
-
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -39,13 +18,10 @@ use crate::rng::SplitMix64;
 use crate::state::GameState;
 use crate::{Error, Result};
 
-/// A stream of log lines.
 pub trait LineSource: Send {
-    /// Complete lines appended since the last call (possibly none).
     fn poll(&mut self) -> Result<Vec<String>>;
 }
 
-/// Lines appended to a file.
 #[derive(Debug)]
 pub struct FileTail {
     path: PathBuf,
@@ -55,8 +31,6 @@ pub struct FileTail {
 }
 
 impl FileTail {
-    /// Tail `path` from its start, or from its current end (`from_end`, to
-    /// skip earlier matches). The file may not exist yet.
     pub fn open(path: impl Into<PathBuf>, from_end: bool) -> Self {
         let path = path.into();
         let meta = std::fs::metadata(&path).ok();
@@ -74,7 +48,6 @@ impl LineSource for FileTail {
         let Ok(mut f) = File::open(&self.path) else { return Ok(Vec::new()) };
         let meta = f.metadata()?;
         if meta.len() < self.offset || self.inode.is_some_and(|i| i != meta.ino()) {
-            // Truncated or replaced: start over.
             self.offset = 0;
             self.partial.clear();
         }
@@ -97,8 +70,6 @@ impl LineSource for FileTail {
     }
 }
 
-/// Scripted bursts of lines with a silent poll after each (tests, replays
-/// streamed at chosen boundaries).
 #[derive(Clone, Debug, Default)]
 pub struct ScriptedLines {
     bursts: VecDeque<Vec<String>>,
@@ -121,12 +92,10 @@ impl LineSource for ScriptedLines {
     }
 }
 
-/// Key frames.
 pub trait FrameSource: Send {
     fn capture(&mut self, state: &GameState) -> Result<Option<RgbImage>>;
 }
 
-/// No frames (text-only prompts).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoFrames;
 
@@ -136,7 +105,6 @@ impl FrameSource for NoFrames {
     }
 }
 
-/// Frames drawn from the parsed state by the simulator's renderer.
 #[derive(Clone, Copy, Debug)]
 pub struct RenderedFrames(pub u32, pub u32);
 
@@ -146,7 +114,6 @@ impl FrameSource for RenderedFrames {
     }
 }
 
-/// A screen rectangle in points (global display coordinates).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Region {
     pub x: f64,
@@ -156,7 +123,6 @@ pub struct Region {
 }
 
 impl Region {
-    /// The board geometry of a game window filling this region.
     pub fn geometry(&self) -> BoardGeometry {
         BoardGeometry::new(self.width, self.height, self.x, self.y)
     }
@@ -164,7 +130,6 @@ impl Region {
 
 impl std::str::FromStr for Region {
     type Err = String;
-    /// `x,y,width,height`.
     fn from_str(s: &str) -> std::result::Result<Self, String> {
         let v: Vec<f64> = s
             .split(',')
@@ -178,12 +143,9 @@ impl std::str::FromStr for Region {
     }
 }
 
-/// Screenshots with `/usr/sbin/screencapture` (needs Screen Recording).
 #[derive(Clone, Debug)]
 pub struct ScreenCapture {
-    /// Captured rectangle (`None`: the main display).
     pub region: Option<Region>,
-    /// Frames are downscaled to fit this box.
     pub fit: (u32, u32),
     path: PathBuf,
 }
@@ -217,20 +179,13 @@ impl FrameSource for ScreenCapture {
     }
 }
 
-/// Timing of a [`LiveGame`].
 #[derive(Clone, Debug)]
 pub struct LiveConfig {
-    /// Sleep between empty polls.
     pub poll: Duration,
-    /// Log silence before a decision point is checked.
     pub quiet: Duration,
-    /// Re-offer a decision when an action changed nothing for this long.
     pub redecide: Duration,
-    /// Abandon a started match after this much log silence.
     pub deadman: Duration,
-    /// Give up when no match starts within this long.
     pub start_timeout: Duration,
-    /// Decisions per turn before only END_TURN is offered (v0.2: 12).
     pub max_steps_per_turn: usize,
 }
 
@@ -247,7 +202,6 @@ impl Default for LiveConfig {
     }
 }
 
-/// A match played from a live log.
 pub struct LiveGame {
     source: Box<dyn LineSource>,
     frames: Box<dyn FrameSource>,
@@ -298,17 +252,14 @@ impl LiveGame {
         }
     }
 
-    /// The match stopped logging mid-game.
     pub fn abandoned(&self) -> bool {
         self.abandoned
     }
 
-    /// The executor (e.g. a dry run's recorded commands).
     pub fn executor(&self) -> &dyn Executor {
         self.executor.as_ref()
     }
 
-    /// Parsed state so far.
     pub fn state(&self) -> GameState {
         self.points.parser().state()
     }
@@ -367,8 +318,6 @@ impl Game for LiveGame {
             }
             if now.duration_since(self.last_line) >= self.config.quiet {
                 if let Some((state, actions)) = self.points.check(false) {
-                    // A decision point means a match is on, even if its
-                    // start was logged before we attached.
                     self.started = true;
                     let obs = self.observation(state, actions)?;
                     self.last_act = None;
@@ -427,8 +376,6 @@ impl Game for LiveGame {
     }
 }
 
-/// The newest `Power.log` under `dir` (directly or in `Hearthstone_*`
-/// session subdirectories), or under the default macOS log directories.
 pub fn discover_power_log(dir: Option<&Path>) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let dirs: Vec<PathBuf> = match dir {
@@ -501,9 +448,7 @@ mod cg {
         fn CFRelease(cf: *const c_void);
     }
 
-    /// Post a left-button mouse event at `at`.
     pub fn post(kind: u32, at: CGPoint) -> bool {
-        // SAFETY: a NULL source is allowed; the event is released after posting.
         unsafe {
             let e = CGEventCreateMouseEvent(std::ptr::null(), kind, at, LEFT_BUTTON);
             if e.is_null() {
@@ -515,9 +460,7 @@ mod cg {
         true
     }
 
-    /// The pointer location.
     pub fn location() -> Option<CGPoint> {
-        // SAFETY: a NULL source is allowed; the event is released after reading.
         unsafe {
             let e = CGEventCreate(std::ptr::null());
             if e.is_null() {
@@ -530,29 +473,21 @@ mod cg {
     }
 
     pub fn main_display() -> CGRect {
-        // SAFETY: plain queries without pointers.
         unsafe { CGDisplayBounds(CGMainDisplayID()) }
     }
 
-    /// (post events allowed, screen capture allowed); never prompts.
     pub fn permissions() -> (bool, bool) {
-        // SAFETY: plain queries without pointers.
         unsafe { (CGPreflightPostEventAccess(), CGPreflightScreenCaptureAccess()) }
     }
 }
 
-/// What live play needs from the system.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preflight {
-    /// Accessibility: may post pointer events.
     pub post_events: bool,
-    /// Screen Recording: may capture frames.
     pub screen_capture: bool,
-    /// Main display in points.
     pub display: Region,
 }
 
-/// Query permissions and the display (no prompts, no events).
 #[cfg(target_os = "macos")]
 pub fn preflight() -> Preflight {
     let (post_events, screen_capture) = cg::permissions();
@@ -561,15 +496,12 @@ pub fn preflight() -> Preflight {
     Preflight { post_events, screen_capture, display }
 }
 
-/// Pointer control with CoreGraphics events (needs Accessibility).
 #[cfg(target_os = "macos")]
 #[derive(Debug)]
 pub struct CgEventExecutor {
     geometry: BoardGeometry,
     rng: SplitMix64,
-    /// A batch stops when the pointer is this far from where it was left.
     pub interrupt_px: f64,
-    /// Press/release hold for clicks.
     pub click_hold: Duration,
     last: Option<Point>,
 }

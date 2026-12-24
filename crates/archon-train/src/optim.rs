@@ -1,7 +1,3 @@
-//! AdamW with PyTorch semantics (decoupled weight decay, bias correction)
-//! and global-norm gradient clipping (`clip_grad_norm_`). State is f32 on
-//! the device.
-
 use archon_core::{Backend, DType, Error, Result, Tensor};
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +8,6 @@ pub struct AdamWConfig {
     pub beta2: f64,
     pub eps: f64,
     pub weight_decay: f64,
-    /// Clip the global gradient norm to this value (`None`: no clipping).
     pub max_grad_norm: Option<f64>,
 }
 
@@ -24,9 +19,7 @@ impl Default for AdamWConfig {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct OptimStats {
-    /// Global L2 norm of the gradients before clipping.
     pub grad_norm: f64,
-    /// Factor the gradients were multiplied by (1 = not clipped).
     pub clip_scale: f64,
     pub step: u64,
 }
@@ -34,7 +27,6 @@ pub struct OptimStats {
 pub struct AdamW<B: Backend> {
     cfg: AdamWConfig,
     step: u64,
-    /// `(m, v)` per parameter (allocated on its first gradient).
     state: Vec<Option<(Tensor<B>, Tensor<B>)>>,
 }
 
@@ -55,7 +47,6 @@ impl<B: Backend> AdamW<B> {
         self.step
     }
 
-    /// Global L2 norm of `grads` (one device readback).
     pub fn grad_norm(grads: &[Option<Tensor<B>>]) -> Result<f64> {
         let sums = grads
             .iter()
@@ -72,8 +63,6 @@ impl<B: Backend> AdamW<B> {
         Ok(all.to_vec_f32()?.iter().map(|&x| f64::from(x)).sum::<f64>().sqrt())
     }
 
-    /// One update of `params` (f32) with `grads` (same order; `None` skips
-    /// the parameter entirely, as PyTorch does for `grad is None`).
     pub fn step(&mut self, params: &mut [Tensor<B>], grads: &[Option<Tensor<B>>]) -> Result<OptimStats> {
         if params.len() != self.state.len() || grads.len() != params.len() {
             return Err(Error::invalid(format!(
@@ -127,7 +116,6 @@ mod tests {
     use super::*;
     use archon_reference::Reference;
 
-    /// Hand-computed PyTorch AdamW trajectory for one scalar.
     #[test]
     fn matches_pytorch_adamw() {
         let cfg = AdamWConfig { lr: 0.1, max_grad_norm: None, ..Default::default() };
@@ -156,7 +144,6 @@ mod tests {
         let s = opt.step(&mut p, &[Some(g), None]).unwrap();
         assert!((s.grad_norm - 5.0).abs() < 1e-6);
         assert!((s.clip_scale - 1.0 / (5.0 + 1e-6)).abs() < 1e-9);
-        // First Adam step moves each coordinate by ~lr in the gradient's sign.
         let x = p[0].to_vec_f32().unwrap();
         assert!(x.iter().all(|&v| (v + 0.1).abs() < 1e-4), "{x:?}");
         assert_eq!(p[1].to_vec_f32().unwrap(), vec![7.0]);

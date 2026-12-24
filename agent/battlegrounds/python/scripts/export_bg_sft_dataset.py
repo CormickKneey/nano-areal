@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""Inspect and export Battlegrounds multimodal SFT datasets.
-
-Supports:
-  - Dataset statistics (`--stats`): match count, Top-4 count/rate, total turns,
-    valid action rate, image count, policy version distribution, and disk size.
-  - Crash recovery (`--include-incomplete`): recovers unfinalized turns from
-    `episodes_live/*.jsonl` without duplicating finalized matches.
-  - Quality filtering (`--max-placement`, `--min-reward`, `--valid-only`).
-  - Match-level train/val splitting (`--val-ratio`) so turns from the same match
-    never leak across splits.
-  - Export formats (`--format openai|sharegpt|trl`) + `dataset_info.json`
-    compatible with LLaMA-Factory and HuggingFace `datasets`.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -47,7 +33,6 @@ def _format_bytes(num_bytes: int) -> str:
 
 
 def _compute_disk_usage(root: Path) -> tuple[int, int]:
-    """Return `(total_bytes, image_files_count)` under `root`."""
     total_bytes = 0
     image_files = 0
     if not root.exists():
@@ -72,7 +57,6 @@ def load_dataset_turns(
     *,
     include_incomplete: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Load `sft_turns.jsonl` and optionally recover `episodes_live/*.jsonl`."""
     root = Path(dataset_dir)
     turns: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -116,7 +100,6 @@ def compute_dataset_stats(
     *,
     include_incomplete: bool = False,
 ) -> dict[str, Any]:
-    """Compute comprehensive statistics for a Battlegrounds SFT dataset directory."""
     root = Path(dataset_dir)
     episodes = read_jsonl_records(root / "episodes.jsonl")
     finalized_match_ids = {
@@ -130,7 +113,6 @@ def compute_dataset_stats(
         if rec.get("placement") is not None and rec.get("match_id"):
             finalized_match_ids.add(str(rec["match_id"]))
 
-    # Count incomplete live match files not already finalized
     live_dir = root / "episodes_live"
     incomplete_match_ids: set[str] = set()
     if live_dir.is_dir():
@@ -207,7 +189,6 @@ def compute_dataset_stats(
 
 
 def format_stats_report(stats: dict[str, Any]) -> str:
-    """Render a human-readable dataset statistics report."""
     lines = [
         f"Battlegrounds SFT Dataset Stats: {stats['dataset_dir']}",
         f"  Matches: {stats['matches_total']} "
@@ -239,7 +220,6 @@ def filter_turns(
     min_reward: float | None = None,
     valid_only: bool = False,
 ) -> list[dict[str, Any]]:
-    """Filter turn records by validity, match placement, and turn reward."""
     result: list[dict[str, Any]] = []
     for rec in turns:
         if valid_only and rec.get("valid_action") is not True:
@@ -262,7 +242,6 @@ def split_turns_by_match(
     val_ratio: float = 0.1,
     seed: int = 42,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Split turns into `(train, val)` at match granularity so matches never leak."""
     if val_ratio < 0.0 or val_ratio >= 1.0:
         raise ValueError(f"--val-ratio must be in [0.0, 1.0), got {val_ratio}")
 
@@ -299,7 +278,6 @@ def split_turns_by_match(
 def _extract_prompt_parts(
     record: dict[str, Any],
 ) -> tuple[str, str, str, list[str]]:
-    """Extract `(system_text, user_text, assistant_text, images)` from a turn record."""
     messages = record.get("messages") or []
     system_text = ""
     user_text = ""
@@ -344,7 +322,6 @@ def format_turn_record(
     *,
     fmt: str = "openai",
 ) -> dict[str, Any]:
-    """Convert one recorded SFT turn into `openai`, `sharegpt`, or `trl` format."""
     if fmt not in VALID_FORMATS:
         raise ValueError(f"Unsupported format {fmt!r}; choose from {VALID_FORMATS}")
 
@@ -393,7 +370,6 @@ def format_turn_record(
             ],
         }
 
-    # fmt == "trl" (HuggingFace TRL SFTTrainer multimodal convention)
     trl_user_content: list[dict[str, Any]] = [
         *({"type": "image"} for _ in images),
         {"type": "text", "text": user_text},
@@ -413,7 +389,6 @@ def format_turn_record(
 
 
 def build_dataset_info(fmt: str) -> dict[str, Any]:
-    """Build a LLaMA-Factory and HuggingFace `datasets` `dataset_info.json`."""
     if fmt == "sharegpt":
         base_entry: dict[str, Any] = {
             "formatting": "sharegpt",
@@ -472,7 +447,6 @@ def export_dataset(
     val_ratio: float = 0.1,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Load, filter, match-split, format, and write SFT JSONL + dataset_info.json."""
     turns, recovered = load_dataset_turns(
         dataset_dir, include_incomplete=include_incomplete
     )

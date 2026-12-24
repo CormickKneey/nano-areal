@@ -1,7 +1,3 @@
-//! `archon bench train`: one policy-gradient update on a fixed synthetic group
-//! (v0.2's S4 shape by default: 18 sequences of 1177-1898 tokens in reward
-//! pairs), on the serving checkpoint (QLoRA over its quantized weights).
-
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,8 +18,8 @@ use crate::serve::Precision;
 
 #[derive(Args, Debug)]
 pub struct TrainArgs {
-    /// Checkpoint directory, or an HF repo id already in the hub cache.
     #[arg(long)]
+    #[arg(help = "Checkpoint directory, or an HF repo id already in the hub cache")]
     model: String,
     #[arg(long, value_enum, default_value_t = BackendKind::Mlx)]
     backend: BackendKind,
@@ -31,16 +27,16 @@ pub struct TrainArgs {
     dtype: Precision,
     #[arg(long, default_value_t = 18)]
     sequences: usize,
-    /// Sequence lengths, spread evenly over MIN..=MAX tokens.
     #[arg(long, default_value_t = 1177)]
+    #[arg(help = "Sequence lengths, spread evenly over MIN..=MAX tokens")]
     min_len: usize,
     #[arg(long, default_value_t = 1898)]
     max_len: usize,
-    /// Fraction of each sequence that is completion (scored).
     #[arg(long, default_value_t = 0.5)]
+    #[arg(help = "Fraction of each sequence that is completion (scored)")]
     completion: f64,
-    /// Image per sequence WIDTHxHEIGHT, or `none` (text-only, as v0.2 S4).
     #[arg(long, default_value = "none")]
+    #[arg(help = "Image per sequence WIDTHxHEIGHT, or `none` (text-only, as v0.2 S4)")]
     image: String,
     #[arg(long, default_value_t = 16)]
     rank: usize,
@@ -50,17 +46,18 @@ pub struct TrainArgs {
     micro_batch_tokens: usize,
     #[arg(long, default_value_t = 512)]
     head_rows: usize,
-    /// Updates to time (the first also compiles kernels).
     #[arg(long, default_value_t = 2)]
+    #[arg(help = "Updates to time (the first also compiles kernels)")]
     steps: usize,
     #[arg(long, default_value_t = 0x5EED)]
     seed: u64,
-    /// After the timed steps, run one more with per-rule backward timing
-    /// (serialized, so slower) and print the hottest rules.
     #[arg(long)]
+    #[arg(
+        help = "After the timed steps, run one more with per-rule backward timing (serialized, so slower) and print the hottest rules"
+    )]
     profile: bool,
-    /// Write the JSON report here.
     #[arg(long)]
+    #[arg(help = "Write the JSON report here")]
     out: Option<std::path::PathBuf>,
 }
 
@@ -93,7 +90,6 @@ fn samples(a: &TrainArgs, processor: &archon_models::Processor, vocab: usize) ->
         }
     };
     let mut rng = archon_conformance::Rng::new(a.seed);
-    // Ordinary text tokens (Qwen's specials sit at the top of the vocabulary).
     let text_vocab = (vocab - 2048) as u64;
     (0..a.sequences)
         .map(|i| {

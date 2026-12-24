@@ -1,38 +1,9 @@
-//! Deterministic offline Battlegrounds mini-game (port of `agent.py`'s
-//! `DryRunMatchSimulator`, extended into an 8-player lobby so that the final
-//! placement depends on the agent's actions).
-//!
-//! Kept from Python: the 8-card shop pool, shop size `min(6, 2 + tier)` with
-//! stats `+tier-1` and cost 3, starting hero (Lich King 30 HP + 8 armor,
-//! "Reborn Rites" 0g), gold curve `min(10, 2 + turn)`, upgrade costs with the
-//! per-turn −1 discount, sell +1g, reorder swap, the board power formula
-//! `Σ(atk + health) + 2·tier`, ±15 clamped combat delta with armor absorbing
-//! damage first, and game over at `max_turns` or 0 HP.
-//!
-//! Extensions (documented deviations):
-//! * 7 seeded bot opponents (38 effective HP, skill in `[0.35, 0.95)`). Each
-//!   turn a bot upgrades with probability `skill / 2` when affordable, then
-//!   keeps buying (3g) while a roll is below `skill`; a skilled roll takes the
-//!   strongest card of a `min(6, 2 + tier)` shop, otherwise a random one. Bot
-//!   power = `Σ(atk + health + 2·(tier − 1)) + 2·tier` (+2 hero power once it
-//!   has a minion, mirroring the agent's Reborn bonus).
-//! * The agent fights alive bots round-robin, the others pair up. Combat delta
-//!   is `clamp(power − opp_power + noise(−3..=3), ±15)`; the loser takes `|delta|`.
-//! * Placement: dying → `1 + alive bots`; last survivor → 1; at `max_turns` →
-//!   `1 + alive bots stronger than the agent`, strength = `power + effective_hp / 4`
-//!   (Python's threshold table is replaced by this ranking).
-//! * Reborn (hero power) adds +2 combat power per minion.
-//! * Freeze lasts one turn (the shop is kept once and unfrozen), as in the real game.
-//! * Separate PRNG streams for the shop and the lobby, so rerolls do not
-//!   change opponents. Game ids are `bg-sim-<seed>`.
-
 use serde::{Deserialize, Serialize};
 
 use crate::prompt::{ActionType, LegalAction, generate_legal_actions};
 use crate::rng::SplitMix64;
 use crate::state::{GameState, HandCard, HeroState, MinionState, Phase, default_upgrade_cost};
 
-/// `(card_id, name, atk, health, tribe, tier)` shop pool from v0.2.
 pub const SHOP_POOL: [(&str, &str, i32, i32, &str, i32); 8] = [
     ("CFM_315", "Alleycat", 1, 1, "Beast", 1),
     ("BGS_115", "Sellemental", 2, 2, "Elemental", 1),
@@ -54,13 +25,10 @@ const BOT_NAMES: [&str; 7] = [
     "Alexstrasza",
 ];
 
-/// Simulator configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SimConfig {
     pub seed: u64,
-    /// Game ends after the combat of this turn (Python default 3).
     pub max_turns: u32,
-    /// Number of bot opponents (0..=7).
     pub opponents: usize,
 }
 
@@ -70,22 +38,17 @@ impl Default for SimConfig {
     }
 }
 
-/// A scripted lobby opponent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BotOpponent {
     pub name: String,
-    /// Effective HP (health + armor).
     pub health: i32,
     pub tier: i32,
     pub upgrade_cost: i32,
-    /// Per-minion combat power (`atk + health`).
     pub minions: Vec<i32>,
-    /// Probability-like aggressiveness in `[0.35, 0.95)`.
     pub skill: f64,
 }
 
 impl BotOpponent {
-    /// `Σ minion power + 2·tier`, +2 hero power bonus once the board is non-empty.
     pub fn power(&self) -> i32 {
         let hero_power = if self.minions.is_empty() { 0 } else { 2 };
         self.minions.iter().sum::<i32>() + 2 * self.tier + hero_power
@@ -95,7 +58,6 @@ impl BotOpponent {
     }
 }
 
-/// Deterministic mini Battlegrounds match.
 #[derive(Clone, Debug)]
 pub struct Simulator {
     config: SimConfig,
@@ -107,7 +69,6 @@ pub struct Simulator {
 }
 
 impl Simulator {
-    /// New match at turn 1 (recruiting) with a rolled shop.
     pub fn new(config: SimConfig) -> Self {
         let mut lobby_rng = SplitMix64::new(config.seed ^ 0x5EED_B07B_07B0_75EE);
         let bots = BOT_NAMES
@@ -148,32 +109,26 @@ impl Simulator {
         sim
     }
 
-    /// Current observable state.
     pub fn state(&self) -> &GameState {
         &self.state
     }
 
-    /// Lobby opponents (for inspection / logging).
     pub fn opponents(&self) -> &[BotOpponent] {
         &self.bots
     }
 
-    /// Configuration this match was created with.
     pub fn config(&self) -> &SimConfig {
         &self.config
     }
 
-    /// True once the match ended (placement is set).
     pub fn is_over(&self) -> bool {
         self.state.phase == Phase::GameOver
     }
 
-    /// Legal actions for the current state.
     pub fn legal_actions(&self) -> Vec<LegalAction> {
         generate_legal_actions(&self.state)
     }
 
-    /// Agent combat power: `Σ(atk + health) + 2·tier + 2·#Reborn`.
     pub fn board_power(&self) -> i32 {
         let s = &self.state;
         let reborn = s.board.iter().filter(|m| m.keywords.iter().any(|k| k == "Reborn")).count() as i32;
@@ -203,8 +158,6 @@ impl Simulator {
         }
     }
 
-    /// Applies an action (illegal ones are ignored as in Python); returns the
-    /// combat HP delta if it was END_TURN, else 0.
     pub fn apply(&mut self, action: &LegalAction) -> i32 {
         if self.is_over() {
             return 0;
@@ -305,7 +258,6 @@ impl Simulator {
             bot.upgrade_cost = (bot.upgrade_cost - 1).max(0);
             while gold >= 3 && self.lobby_rng.next_f64() < bot.skill {
                 gold -= 3;
-                // Skilled bots pick the strongest of a rolled shop, others a random card.
                 let rolls = if self.lobby_rng.next_f64() < bot.skill { (2 + bot.tier).min(6) } else { 1 };
                 let best = (0..rolls)
                     .map(|_| {
@@ -341,7 +293,6 @@ impl Simulator {
         };
         let delta = (power - opp_power + self.noise()).clamp(-15, 15);
 
-        // Bot-vs-bot pairings, rotated by turn.
         let mut others: Vec<usize> = alive.iter().copied().filter(|&i| Some(i) != opponent).collect();
         if !others.is_empty() {
             let shift = self.state.turn as usize % others.len();

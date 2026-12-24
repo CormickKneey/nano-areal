@@ -1,6 +1,3 @@
-//! Qwen3-VL `config.json`, accepting both the original release fields
-//! (`rope_theta` + `rope_scaling`) and transformers >= 5 (`rope_parameters`).
-
 use serde::Deserialize;
 
 use archon_core::{Error, Result};
@@ -92,14 +89,12 @@ fn three() -> usize {
     3
 }
 
-/// Validated, resolved configuration.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub text: TextConfig,
     pub vision: VisionConfig,
     pub head_dim: usize,
     pub rope_theta: f64,
-    /// `[t, h, w]` frequency counts (sum = head_dim / 2), interleaved.
     pub mrope_section: [usize; 3],
     pub vision_head_dim: usize,
     pub vision_rope_theta: f64,
@@ -173,7 +168,6 @@ impl Config {
         }
     }
 
-    /// Placeholder tokens produced by one vision frame of `h x w` patches.
     pub fn tokens_per_frame(&self, h: usize, w: usize) -> usize {
         let m = self.vision.spatial_merge_size;
         (h / m) * (w / m)
@@ -184,7 +178,6 @@ impl Config {
 mod tests {
     use super::*;
 
-    /// The released Qwen3-VL-4B-Instruct config uses the pre-v5 rope fields.
     #[test]
     fn parses_original_release_rope_fields() {
         let json = r#"{

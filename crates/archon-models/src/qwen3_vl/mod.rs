@@ -1,5 +1,3 @@
-//! Qwen3-VL (dense): `model_type = "qwen3_vl"`.
-
 pub mod config;
 pub mod positions;
 pub mod processor;
@@ -21,7 +19,6 @@ use text::TextTower;
 pub use text::{SITE_MODULES, SITES_PER_LAYER};
 use vision::VisionTower;
 
-/// Registry entry: [`Qwen3Vl`] + [`processor::load`].
 pub struct Qwen3VlFamily;
 
 impl Family for Qwen3VlFamily {
@@ -84,10 +81,6 @@ impl<B: Backend> Qwen3Vl<B> {
     }
 }
 
-/// Checkpoint dialects. Canonical = HF (`model.language_model.*`,
-/// `model.visual.*`, `lm_head.*`). mlx-vlm conversions (mlx-community) store
-/// `language_model.model.*` / `vision_tower.*` / `language_model.lm_head.*`
-/// and a channels-last patch conv `(o, T, P, P, C)`.
 fn naming(cfg: &Config, weights: &dyn WeightSource) -> PrefixNaming {
     if !weights.contains("language_model.model.embed_tokens.weight") {
         return PrefixNaming::new();

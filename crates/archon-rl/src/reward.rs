@@ -1,9 +1,5 @@
-//! Verifiable rewards, computed in-process from the decoded completion (an
-//! agent never reports its own reward).
-
 use std::collections::BTreeMap;
 
-/// A reward and its components (logged as step-metric means).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scored {
     pub reward: f64,
@@ -11,7 +7,6 @@ pub struct Scored {
 }
 
 pub trait Reward: Send + Sync + 'static {
-    /// Score `completion` against the task's reference `answer`.
     fn score(&self, answer: &str, completion: &str) -> Scored;
 }
 
@@ -21,14 +16,12 @@ impl<F: Fn(&str, &str) -> Scored + Send + Sync + 'static> Reward for F {
     }
 }
 
-/// The content of the last `<answer>...</answer>`, trimmed.
 pub fn answer_tag(text: &str) -> Option<&str> {
     let start = text.rfind("<answer>")? + "<answer>".len();
     let end = text[start..].find("</answer>")? + start;
     Some(text[start..end].trim())
 }
 
-/// The first number in `s` (`-3`, `4.5`, `12`).
 fn first_number(s: &str) -> Option<f64> {
     let b = s.as_bytes();
     let start = b.iter().position(|c| c.is_ascii_digit())?;
@@ -56,8 +49,6 @@ fn scored(correct: bool, formatted: bool) -> Scored {
     }
 }
 
-/// 1 if the `<answer>` tag holds the reference number (counting tasks
-/// such as CLEVR-count), else 0. Without a tag: 0.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NumberMatch;
 
@@ -70,12 +61,9 @@ impl Reward for NumberMatch {
     }
 }
 
-/// 1 if the `<answer>` tag picks the reference option letter (`A`, `(B)`,
-/// `C. text`), else 0 (multiple-choice QA).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChoiceMatch;
 
-/// The option letter `s` names (`A`, `(b)`, `C. text`), uppercased.
 pub fn choice_letter(s: &str) -> Option<char> {
     let s = s.trim().trim_start_matches(['(', '[']);
     let c = s.chars().next()?.to_ascii_uppercase();

@@ -1,13 +1,3 @@
-//! Qwen2.5-Omni thinker `config.json`.
-//!
-//! Accepts the full Omni checkpoint (`model_type = "qwen2_5_omni"`, the
-//! thinker under `thinker_config`; talker and token2wav are ignored) and a
-//! thinker-only checkpoint (`model_type = "qwen2_5_omni_thinker"`, what
-//! `Qwen2_5OmniThinkerForConditionalGeneration.save_pretrained` writes).
-//! Both the original release fields (`rope_theta` + `rope_scaling`,
-//! `*_token_index`) and transformers >= 5 (`rope_parameters`, `*_token_id`)
-//! are read.
-
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -15,8 +5,6 @@ use archon_core::{Error, Result};
 
 use crate::qwen3_vl::config::OneOrMany;
 
-/// `rope_parameters` / `rope_scaling`. Released configs carry both
-/// `rope_type` and the legacy `type`.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct RopeParams {
     pub rope_type: Option<String>,
@@ -64,10 +52,7 @@ pub struct VisionConfig {
     #[serde(default = "three")]
     pub in_channels: usize,
     pub out_hidden_size: usize,
-    /// Attention window side in pixels (`window_size / merge / patch`
-    /// merged tokens per window side).
     pub window_size: usize,
-    /// Blocks attending over the whole frame; the others use windows.
     #[serde(default)]
     pub fullatt_block_indexes: Vec<usize>,
     #[serde(default = "silu")]
@@ -83,7 +68,6 @@ pub struct AudioConfig {
     pub encoder_layers: usize,
     pub encoder_attention_heads: usize,
     pub encoder_ffn_dim: usize,
-    /// Half the attention chunk, in mel frames (chunks of `2 * n_window`).
     pub n_window: usize,
     #[serde(default = "max_source_positions")]
     pub max_source_positions: usize,
@@ -145,18 +129,14 @@ fn seconds_per_chunk() -> f64 {
     2.0
 }
 
-/// Validated, resolved thinker configuration.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub text: TextConfig,
     pub vision: VisionConfig,
     pub audio: AudioConfig,
-    /// Weights live under `thinker.` (full Omni checkpoint) rather than at
-    /// the root (thinker-only checkpoint).
     pub nested: bool,
     pub head_dim: usize,
     pub rope_theta: f64,
-    /// `[t, h, w]` frequency counts (sum = head_dim / 2), contiguous.
     pub mrope_section: [usize; 3],
     pub vision_head_dim: usize,
     pub vision_rope_theta: f64,
@@ -168,9 +148,7 @@ pub struct Config {
     pub vision_end_token_id: u32,
     pub audio_start_token_id: u32,
     pub audio_end_token_id: u32,
-    /// TMRoPE temporal positions per second of media.
     pub position_id_per_seconds: f64,
-    /// Length of the interleaved video/audio chunks of `use_audio_in_video`.
     pub seconds_per_chunk: f64,
     pub bos_token_id: Option<u32>,
     pub eos_token_id: Vec<u32>,
@@ -265,27 +243,20 @@ impl Config {
         })
     }
 
-    /// Placeholder tokens of a `[t, h, w]` vision grid.
     pub fn vision_tokens(&self, grid: [usize; 3]) -> usize {
         let m = self.vision.spatial_merge_size;
         grid[0] * (grid[1] / m) * (grid[2] / m)
     }
 
-    /// Seconds per temporal grid step of a video: HF `Qwen2_5OmniProcessor`
-    /// uses `temporal_patch_size / fps` with the processor's sampling fps
-    /// (2.0, not saved in the checkpoint), whatever the source frame rate.
     pub fn video_seconds_per_grid(&self) -> f64 {
         self.vision.temporal_patch_size as f64 / 2.0
     }
 
-    /// Temporal positions per interleave chunk (`int(pps * seconds_per_chunk)`).
     pub fn tokens_per_chunk(&self) -> i64 {
         (self.position_id_per_seconds * self.seconds_per_chunk) as i64
     }
 }
 
-/// Audio placeholder tokens for `frames` mel frames: HF
-/// `_get_feat_extract_output_lengths` (conv stride 2, then pool 2).
 pub fn audio_tokens(frames: usize) -> usize {
     if frames == 0 {
         return 0;
@@ -298,7 +269,6 @@ pub fn audio_tokens(frames: usize) -> usize {
 mod tests {
     use super::*;
 
-    /// The released Qwen2.5-Omni-3B config: nested thinker, pre-v5 fields.
     #[test]
     fn parses_released_nested_config() {
         let json = r#"{

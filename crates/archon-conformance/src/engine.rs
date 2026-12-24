@@ -1,33 +1,3 @@
-//! Engine conformance: continuous batching must not change any request's
-//! output, and must give back every KV block.
-//!
-//! Each fixture prompt (with its real media) gets an *oracle*: a solo greedy
-//! decode on a [`DenseStore`], one prefill then one token per step. The
-//! engine then serves the same requests in scenarios that stress its
-//! scheduler, and each request's tokens must equal its oracle's (logprobs:
-//! the oracle's `log_softmax`):
-//!
-//! * `solo` — one request per engine, pool exactly its size.
-//! * `concurrent` — staggered arrivals, a waiting queue, prefill chunks that
-//!   split media spans and run beside decodes, and an encoder budget smaller
-//!   than one image (media deferred to later steps).
-//! * `preempt` — a pool barely larger than the largest request: requests are
-//!   preempted and recomputed (with and without the prefix cache).
-//! * `prefix` — repeats hit the prefix cache and still match; the same
-//!   tokens with *other pixels* must not reuse KV past the first media token
-//!   and must match their own oracle.
-//! * `group` — four identical media requests at once: the media is encoded
-//!   once (through the prefix cache, or deduplicated within a step).
-//! * `abort` — aborting mid-prefill, mid-decode and while waiting.
-//! * `sampling` (exact only) — seeded sampled requests produce the same
-//!   tokens and logprobs alone and in a crowd.
-//!
-//! After every scenario no block may stay referenced. With `exact` (a
-//! batch-invariant backend such as the reference) outputs must be
-//! bit-identical; otherwise a token may differ only where the oracle's top-2
-//! margin is within the fixture's logits tolerance, and the comparison of that
-//! request stops there.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
@@ -46,20 +16,14 @@ use archon_nn::DenseStore;
 use crate::model::{FixtureTol, load_fixture, read_f32, read_i32};
 use crate::{Report, Tol};
 
-/// Tokens per KV block in every scenario: small, so prompts span many blocks
-/// and chunks straddle them.
 pub const BLOCK: usize = 4;
 const STEP_LIMIT: usize = 20_000;
 const EXACT: Tol = Tol { atol: 0.0, rtol: 0.0 };
 
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// Outputs must equal the oracle bit for bit (and run `sampling`).
     pub exact: bool,
-    /// Tokens generated per request.
     pub max_new: usize,
-    /// Starting configuration; scenarios set the pool, block size and
-    /// budgets.
     pub base: EngineConfig,
 }
 
@@ -73,14 +37,12 @@ struct Case {
     name: String,
     prompt: Vec<u32>,
     media: Vec<MediaItem>,
-    /// First placeholder token.
     media_start: Option<usize>,
     oracle: Oracle,
 }
 
 struct Oracle {
     tokens: Vec<u32>,
-    /// The logits row each token was chosen from.
     logits: Vec<Vec<f32>>,
 }
 
@@ -112,7 +74,6 @@ fn cached_tokens(got: &Outputs, id: RequestId) -> Option<usize> {
     }
 }
 
-/// Lowest id among the maxima (as the engine's greedy sampler).
 fn argmax(row: &[f32]) -> u32 {
     row.iter().enumerate().fold(0, |b, (j, &v)| if v > row[b] { j } else { b }) as u32
 }
@@ -157,7 +118,6 @@ fn step<B: Backend>(engine: &mut Engine<B>, got: &mut Outputs) -> Result<()> {
     Ok(())
 }
 
-/// Serve `arrivals` (`(step, id, request)`) to completion.
 fn run<B: Backend>(engine: &mut Engine<B>, mut arrivals: Vec<(usize, RequestId, Request)>) -> Result<Outputs> {
     arrivals.sort_by_key(|a| a.0);
     let mut arrivals = VecDeque::from(arrivals);
@@ -181,7 +141,6 @@ fn run<B: Backend>(engine: &mut Engine<B>, mut arrivals: Vec<(usize, RequestId, 
 
 struct Checker {
     exact: bool,
-    /// Logits tolerance (`EXACT` in exact mode).
     tol: Tol,
     report: Report,
 }
@@ -191,7 +150,6 @@ impl Checker {
         if ok { self.report.pass(name, 0.0, EXACT) } else { self.report.fail(name, f32::INFINITY, EXACT, why()) }
     }
 
-    /// `got` is `want`'s greedy continuation of a `prompt_len`-token prompt.
     fn output(&mut self, name: String, got: Option<&Got>, want: &Oracle, prompt_len: usize) {
         let fail = |c: &mut Self, why: String| c.report.fail(name.clone(), f32::INFINITY, EXACT, why);
         let Some(g) = got else { return fail(self, "no events".into()) };
@@ -223,7 +181,6 @@ impl Checker {
             let len = g.tokens.len();
             return fail(self, format!("{len} tokens, {reason:?}, {usage:?}; want {n} of a {prompt_len}-token prompt"));
         }
-        // log_softmax moves by at most twice the logits' error.
         let tol = Tol::new(2.0 * self.tol.atol, 2.0 * self.tol.rtol);
         self.report.compare(name, &lp_got, &lp_want, tol);
     }
@@ -261,12 +218,10 @@ impl<B: Backend> Suite<'_, B> {
         (c.prompt.len() + self.settings.max_new).div_ceil(BLOCK)
     }
 
-    /// Room for every case at once.
     fn roomy(&self) -> usize {
         self.cases.iter().map(|c| self.blocks(c)).sum::<usize>() + 4
     }
 
-    /// Every case at step 0 as ids `id0..`.
     fn all(&self, sampling: &SamplingParams, id0: u64) -> Vec<(usize, RequestId, Request)> {
         self.cases.iter().enumerate().map(|(i, c)| (0, RequestId(id0 + i as u64), request(c, sampling))).collect()
     }
@@ -327,7 +282,6 @@ impl<B: Backend> Suite<'_, B> {
 
     fn prefix(&mut self) -> Result<()> {
         let sampling = greedy(self.settings.max_new);
-        // Twice the room: repeats allocate from free blocks, never evict.
         let room = 2 * self.roomy();
         let mut e = self.engine(|cfg| cfg.num_blocks = Some(room))?;
         let got = run(&mut e, self.all(&sampling, 0))?;
@@ -342,7 +296,6 @@ impl<B: Backend> Suite<'_, B> {
         }
         self.ck.released("prefix", &e);
 
-        // Same token ids, other pixels: KV is reused only before the media.
         for i in 0..self.cases.len() {
             let Some(start) = self.cases[i].media_start else { continue };
             let c = &self.cases[i];
@@ -415,7 +368,6 @@ impl<B: Backend> Suite<'_, B> {
             e.add_request(RequestId(i as u64), request(case(i), &sampling))?;
         }
         let mut got = Outputs::new();
-        // Request 0 is mid-prefill (its first 8 tokens); 1..=3 wait.
         step(&mut e, &mut got)?;
         let mut aborted: Vec<Output> = [0, 3].into_iter().filter_map(|i| e.abort(RequestId(i))).collect();
         let mut n = 0;
@@ -443,7 +395,6 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
-    /// Seeded sampled requests: the same tokens alone and in a crowd.
     fn sampling(&mut self) -> Result<()> {
         let max_new = self.settings.max_new;
         let params = |i: usize| SamplingParams {
@@ -492,8 +443,6 @@ impl<B: Backend> Suite<'_, B> {
     }
 }
 
-/// Run every scenario on the fixture in `dir`: its prompts and media, each
-/// continued for `settings.max_new` greedy tokens.
 pub fn check_fixture<B: Backend>(dir: impl AsRef<Path>, settings: &Settings) -> Result<Report> {
     let dir = dir.as_ref();
     let (manifest, model) = load_fixture::<B>(dir)?;

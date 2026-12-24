@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-"""Step 0 read-only smoke check for Hearthstone Battlegrounds Online RL on macOS.
-
-Strictly read-only: NEVER launches Hearthstone, NEVER modifies `log.config`,
-NEVER modifies UTM VM configs. Also probes the archon server the online-RL
-driver talks to (`GET /health` and `GET /v1/models`, `--archon-url`).
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -37,7 +30,6 @@ DEFAULT_UTM_DIR = Path("/Volumes/workspace/VirtualMachines/UTM")
 def _check_archon(
     archon_url: str, api_key: str | None = None, timeout_s: float = 3.0
 ) -> dict[str, Any]:
-    """Read-only archon probe: `GET /health` and `GET /v1/models`."""
     root = archon_url.strip().rstrip("/")
     if root.endswith("/v1"):
         root = root[: -len("/v1")]

@@ -1,18 +1,3 @@
-//! The train suite: the trainer against the serving engine on a fixture.
-//!
-//! * on-policy: the engine serving the trainer's snapshot samples
-//!   completions; the trainer's logprobs of them equal the engine's (bit for
-//!   bit on an exact backend), and a step on them reports no drift.
-//! * partial rollout: an adapter swap mid-request recomputes the request
-//!   under the new policy; every token carries the version that sampled it
-//!   and its logprob is that version's.
-//! * base requests: `Weights::Base` requests batched with policy requests
-//!   get the base model's logprobs (version 0) while the policy requests
-//!   get the adapter's, and neither reuses the other's prefix cache.
-//! * learning: GRPO raises the logprob of the rewarded completion.
-//! * save: the PEFT adapter and version round-trip.
-//! * swap validation: an adapter for another site list is refused.
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -31,9 +16,7 @@ const STEP_LIMIT: usize = 10_000;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// Logprob equality is exact (the backend is batch invariant).
     pub exact: bool,
-    /// Tokens sampled per request.
     pub max_new: usize,
 }
 
@@ -52,7 +35,6 @@ struct Suite<B: Backend> {
     report: Report,
 }
 
-/// Run the train suite on the fixture in `dir`.
 pub fn check_fixture<B: Backend>(dir: impl AsRef<Path>, settings: &Settings) -> Result<Report> {
     let dir = dir.as_ref();
     let (manifest, model) = load_fixture::<Grad<B>>(dir)?;
@@ -97,7 +79,6 @@ fn adapter<B: Backend>(t: &Trainer<B>) -> Result<Arc<dyn Adapter<Grad<B>>>> {
     Ok(t.snapshot()? as Arc<dyn Adapter<Grad<B>>>)
 }
 
-/// Step `engine` until idle (or `until` holds), collecting tokens by request.
 fn drive<B: Backend>(
     engine: &mut Engine<B>,
     out: &mut [Vec<TokenOutput>],
@@ -118,7 +99,6 @@ fn drive<B: Backend>(
     Err(archon_core::Error::invalid("engine did not finish"))
 }
 
-/// `prompt` continued by `tokens`, every completion token scored.
 fn sample_of(prompt: &Sample, tokens: &[TokenOutput], reward: f64) -> Sample {
     let mut s = prompt.clone();
     s.tokens.truncate(s.prompt_len);
@@ -143,7 +123,6 @@ impl<B: Backend> Suite<B> {
         self.report.compare(name, got, want, self.tol);
     }
 
-    /// Every prompt sampled concurrently under the trainer's snapshot.
     fn on_policy(&mut self, settings: &Settings) -> Result<()> {
         let mut trainer = self.trainer(self.lora.clone())?;
         let mut engine = engine(&self.model)?;
@@ -178,7 +157,6 @@ impl<B: Backend> Suite<B> {
         Ok(())
     }
 
-    /// A request runs across an adapter swap after a training step.
     fn partial_rollout(&mut self, settings: &Settings) -> Result<()> {
         let max = settings.max_new + 4;
         let mut trainer = self.trainer(self.lora.clone())?;
@@ -192,7 +170,6 @@ impl<B: Backend> Suite<B> {
         let mut out = vec![Vec::new(); 2];
         drive(&mut engine, &mut out, |o| o[0].len() >= 3)?;
         let cut = out[0].len();
-        // Train on other completions, then serve the new policy.
         trainer.step(&batch)?;
         engine.set_adapter(Some(adapter(&trainer)?), trainer.version())?;
         let swaps = engine.stats().adapter_swaps;
@@ -216,8 +193,6 @@ impl<B: Backend> Suite<B> {
         Ok(())
     }
 
-    /// Round 1 batches a policy request with a base one; round 2 sends each
-    /// prompt again under the other weights, after round 1 cached its blocks.
     fn base_requests(&mut self, settings: &Settings) -> Result<()> {
         const VERSION: u64 = 7;
         let policy = self.trainer(self.lora.clone())?;
@@ -252,7 +227,6 @@ impl<B: Backend> Suite<B> {
         Ok(())
     }
 
-    /// `n` completions of the text prompt sampled from `trainer`'s policy.
     fn learning_batch(&self, trainer: &Trainer<B>, n: usize) -> Result<Vec<Sample>> {
         let mut engine = engine(&self.model)?;
         engine.set_adapter(Some(adapter(trainer)?), trainer.version())?;
@@ -270,8 +244,6 @@ impl<B: Backend> Suite<B> {
             .collect())
     }
 
-    /// GRPO on a group with one rewarded completion raises its logprob and
-    /// lowers the others'.
     fn learning(&mut self, _settings: &Settings) -> Result<()> {
         let mut trainer = self.trainer(self.lora.clone())?;
         let batch = self.learning_batch(&trainer, 4)?;
@@ -286,7 +258,6 @@ impl<B: Backend> Suite<B> {
         }
         let after = total(&trainer)?;
         self.check("learning: finite steps".into(), finite, "non-finite loss or gradient norm");
-        // Gains go in the name: a check's value is an error (0 when passing).
         let up = after[0] - before[0];
         let why = format!("logprob {before:?} -> {after:?}");
         self.check(format!("learning: rewarded completion ({up:+.3} nats)"), up > 0.0, &why);

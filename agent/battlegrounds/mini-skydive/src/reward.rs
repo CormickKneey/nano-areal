@@ -1,34 +1,23 @@
-//! Placement reward, combat shaping, discounted per-step credit assignment
-//! and turn buckets (full port of `reward.py`).
-//!
-//! Deviation: [`compute_step_rewards`] returns a `Vec<f64>` aligned with
-//! `steps` instead of a `{response_id: reward}` dict (ids may repeat).
-
 use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
-/// Terminal reward for placements 1..=8.
 pub const PLACEMENT_REWARDS: [f64; 8] = [1.0, 0.6, 0.35, 0.15, -0.15, -0.35, -0.6, -1.0];
 
-/// Per-decision record collected during a match for credit assignment.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepOutcome {
     pub response_id: String,
     pub turn: u32,
     pub step_idx: usize,
-    /// `ActionType::as_str()` of the executed action.
     pub action_type: String,
     pub unspent_gold_at_end_turn: i32,
-    /// `dealt - taken` of a combat that this step triggered (0 if none).
     pub combat_hp_delta: i32,
     pub invalid_action: bool,
     pub truncated: bool,
 }
 
-/// Reward shaping coefficients (Python keyword defaults).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RewardConfig {
     pub gamma: f64,
@@ -50,7 +39,6 @@ impl Default for RewardConfig {
     }
 }
 
-/// Terminal reward for a placement (`None` → 0).
 pub fn placement_reward(placement: Option<u8>) -> Result<f64> {
     match placement {
         None => Ok(0.0),
@@ -59,20 +47,14 @@ pub fn placement_reward(placement: Option<u8>) -> Result<f64> {
     }
 }
 
-/// `clip((dealt - taken) / 15, -0.3, 0.3)`.
 pub fn combat_hp_reward(dealt: i32, taken: i32) -> f64 {
     combat_delta_reward(dealt - taken)
 }
 
-/// `clip(delta / 15, -0.3, 0.3)`.
 pub fn combat_delta_reward(hp_delta: i32) -> f64 {
     (hp_delta as f64 / 15.0).clamp(-0.3, 0.3)
 }
 
-/// Discounted per-step rewards: terminal placement × `γ^(n-1-i)`, plus the
-/// turn's combat shaping × `γ^(last_step_of_turn - i)` (`turn_combat_deltas`
-/// overrides step fields), minus the wasted-gold penalty on END_TURN, minus
-/// invalid / truncation penalties; rounded to 6 decimals.
 pub fn compute_step_rewards(
     steps: &[StepOutcome],
     placement: Option<u8>,
@@ -124,7 +106,6 @@ pub fn compute_step_rewards(
         .collect())
 }
 
-/// `early` (T1-4), `mid` (T5-8) or `late` (T9+).
 pub fn turn_bucket(turn: u32) -> &'static str {
     match turn {
         0..=4 => "early",
@@ -133,7 +114,6 @@ pub fn turn_bucket(turn: u32) -> &'static str {
     }
 }
 
-/// `"{prefix}:{bucket}"` group ids, e.g. `["bg:early", "bg:mid"]`.
 pub fn build_turn_group_ids(turns: &[u32], prefix: &str) -> Vec<String> {
     turns.iter().map(|&t| format!("{prefix}:{}", turn_bucket(t))).collect()
 }

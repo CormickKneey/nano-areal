@@ -1,6 +1,3 @@
-//! The AV-QA task families, their rendering into engine prompts, and a
-//! per-family evaluator.
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
@@ -19,12 +16,10 @@ use serde_json::{Value, json};
 
 use crate::synth::{Rng, SAMPLE_RATE, Track, solid_frame};
 
-/// Test tasks use seeds from here (train seeds count from 0).
 pub const TEST_SEED: u64 = 1_000_000;
 
 const LETTERS: [char; 4] = ['A', 'B', 'C', 'D'];
 
-/// `sync` colors (names as the options spell them).
 pub const PALETTE: [(&str, [u8; 3]); 6] = [
     ("red", [215, 40, 40]),
     ("green", [40, 165, 60]),
@@ -37,11 +32,8 @@ pub const PALETTE: [(&str, [u8; 3]); 6] = [
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
-    /// How many beeps: audio.
     Count,
-    /// Which tone is highest: audio.
     Pitch,
-    /// Which color is on screen at the beep: video with its soundtrack.
     Sync,
 }
 
@@ -81,19 +73,11 @@ impl FromStr for Kind {
     }
 }
 
-/// Signal parameters (defaults are what the real runs use).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SynthConfig {
-    /// Seconds per color segment of a `sync` video; the default matches
-    /// Qwen2.5-Omni's 2 s TMRoPE chunks, so each color is one chunk.
     pub segment_seconds: f64,
-    /// Frame rate of `sync` videos (at the processor's 2 fps every frame is
-    /// kept and one temporal patch spans 1 s).
     pub fps: f64,
-    /// `sync` frame size `(width, height)`. 448x224 is exactly the Omni
-    /// video minimum: 128 tokens per temporal patch.
     pub frame: (usize, usize),
-    /// Background noise amplitude.
     pub noise: f32,
 }
 
@@ -103,18 +87,12 @@ impl Default for SynthConfig {
     }
 }
 
-/// Describe-then-answer: Qwen2.5-Omni-3B formats 81% of greedy answers this
-/// way (6% with only the answer request) and the description is where it
-/// grounds the choice in what it heard and saw.
 pub const DEFAULT_INSTRUCTION: &str =
     "First describe what you hear and see, then answer with the option's letter in <answer> </answer> tags.";
 
-/// How a task becomes a chat prompt.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PromptStyle {
-    /// A system message (`None`: the template's default).
     pub system: Option<String>,
-    /// Appended after the options.
     pub instruction: String,
 }
 
@@ -124,7 +102,6 @@ impl Default for PromptStyle {
     }
 }
 
-/// One generated question: a clip, four options and the correct letter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AvQa {
     pub id: String,
@@ -133,7 +110,6 @@ pub struct AvQa {
     pub question: String,
     pub options: Vec<String>,
     pub answer: char,
-    /// `Media::Audio`, or `Media::Video` with its soundtrack.
     pub media: Media,
 }
 
@@ -160,9 +136,6 @@ impl AvQa {
         })
     }
 
-    /// The same question with its options rotated left by `k`: option `i`
-    /// moves to letter `(i - k) mod 4`, so rotations `0..4` put the correct
-    /// option under every letter once.
     pub fn rotated(&self, k: usize) -> Self {
         let mut qa = self.clone();
         let n = qa.options.len();
@@ -172,7 +145,6 @@ impl AvQa {
         qa
     }
 
-    /// The clip's audio (a video's soundtrack).
     pub fn audio(&self) -> Option<&Audio> {
         match &self.media {
             Media::Audio(a) => Some(a),
@@ -216,7 +188,6 @@ fn audio_of(track: Track) -> Result<Audio> {
     Audio::new(track.samples, SAMPLE_RATE)
 }
 
-/// 1–5 beeps of one pitch (0.15–0.25 s, gaps 0.25–0.5 s) in noise.
 fn count(rng: &mut Rng, cfg: &SynthConfig) -> Result<Parts> {
     let n = 1 + rng.below(5);
     let freq = rng.range(600.0, 1200.0);
@@ -238,8 +209,6 @@ fn count(rng: &mut Rng, cfg: &SynthConfig) -> Result<Parts> {
     Ok(("How many beeps are there in the audio?", n.to_string(), distractors, Media::Audio(audio_of(track)?)))
 }
 
-/// Three 0.4 s tones 0.3 s apart; distinct pitches are at least four
-/// semitones apart, and one clip in six repeats a single pitch.
 fn pitch(rng: &mut Rng, cfg: &SynthConfig) -> Result<Parts> {
     const OPTIONS: [&str; 4] = ["the first tone", "the second tone", "the third tone", "all three are the same"];
     let freqs: Vec<f64> = if rng.below(6) == 0 {
@@ -269,8 +238,6 @@ fn pitch(rng: &mut Rng, cfg: &SynthConfig) -> Result<Parts> {
     ))
 }
 
-/// Three solid colors, one per segment, and a single 0.3 s beep inside one
-/// segment (clear of its edges); a fourth color is a distractor.
 fn sync(rng: &mut Rng, cfg: &SynthConfig) -> Result<Parts> {
     let mut colors: Vec<usize> = (0..PALETTE.len()).collect();
     rng.shuffle(&mut colors);
@@ -294,8 +261,6 @@ fn sync(rng: &mut Rng, cfg: &SynthConfig) -> Result<Parts> {
     ))
 }
 
-/// Task `i` is kind `kinds[i % kinds.len()]` with seed `base_seed + i`,
-/// generated and rendered with the checkpoint's processor on demand.
 pub struct AvQaTasks {
     pub processor: Arc<Processor>,
     pub kinds: Vec<Kind>,
@@ -303,10 +268,6 @@ pub struct AvQaTasks {
     pub len: usize,
     pub synth: SynthConfig,
     pub style: PromptStyle,
-    /// Advantage groups see the options rotated (sample `j` by `j mod 4`),
-    /// so each letter is correct equally often within a group of 4 and the
-    /// advantages of always answering one letter sum to zero. Off: every
-    /// sample of a group sees the same order.
     pub rotate_groups: bool,
 }
 
@@ -352,7 +313,6 @@ impl Tasks for AvQaTasks {
         let qa = self.qa(i)?;
         let mut rendered =
             (0..n.min(LETTERS.len())).map(|k| self.render(&qa.rotated(k))).collect::<Result<Vec<_>>>()?;
-        // The media are the same clip: keep one prepared copy.
         let media = rendered[0].media.clone();
         for t in &mut rendered[1..] {
             if t.media.iter().map(|m| m.hash).ne(media.iter().map(|m| m.hash)) {
@@ -364,8 +324,6 @@ impl Tasks for AvQaTasks {
     }
 }
 
-/// [`ChoiceMatch`] plus `pick_<letter>` (1 for the letter a formatted answer
-/// picked): their means show a collapse onto one position.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChoiceWithPicks;
 
@@ -380,8 +338,6 @@ impl Reward for ChoiceWithPicks {
     }
 }
 
-/// One [`SingleTurnEval`] per family, run together; the merged report has
-/// the overall means and `<kind>/<key>` per family (e.g. `sync/correct`).
 pub struct PerKindEval {
     pub evals: Vec<(Kind, SingleTurnEval)>,
 }
@@ -397,7 +353,6 @@ impl Evaluator for PerKindEval {
     }
 }
 
-/// Size-weighted overall means plus per-family `<kind>/<key>` entries.
 pub fn merge(parts: Vec<(Kind, Eval)>, seconds: f64) -> Eval {
     let n: usize = parts.iter().map(|(_, e)| e.n).sum();
     let w = |e: &Eval| e.n as f64 / n.max(1) as f64;

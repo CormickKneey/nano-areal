@@ -1,5 +1,3 @@
-//! Backend-generic tensor handle with method syntax for model code.
-
 use std::fmt;
 
 use crate::attention::PagedMeta;
@@ -48,8 +46,6 @@ impl<B: Backend> Tensor<B> {
         self.inner
     }
 
-    // ---- construction / readback -------------------------------------------
-
     pub fn from_host(data: HostData<'_>, shape: &[usize]) -> Result<Self> {
         let n: usize = shape.iter().product();
         if n != data.len() {
@@ -85,7 +81,6 @@ impl<B: Backend> Tensor<B> {
         B::eval(&[&self.inner])
     }
 
-    /// See [`Backend::async_eval`].
     pub fn async_eval(&self) -> Result<()> {
         B::async_eval(&[&self.inner])
     }
@@ -110,8 +105,6 @@ impl<B: Backend> Tensor<B> {
         resolve_axis(self.rank(), axis)
     }
 
-    // ---- layout -----------------------------------------------------------------
-
     pub fn cast(&self, dtype: DType) -> Result<Self> {
         if self.dtype() == dtype {
             return Ok(self.clone());
@@ -132,7 +125,6 @@ impl<B: Backend> Tensor<B> {
         }
         B::permute(&self.inner, axes).map(Self::from_inner)
     }
-    /// Swap two axes.
     pub fn transpose(&self, a: isize, b: isize) -> Result<Self> {
         let (a, b) = (self.axis(a)?, self.axis(b)?);
         let mut axes: Vec<usize> = (0..self.rank()).collect();
@@ -160,8 +152,6 @@ impl<B: Backend> Tensor<B> {
         B::broadcast_to(&self.inner, shape).map(Self::from_inner)
     }
 
-    // ---- elementwise ----------------------------------------------------------
-
     pub fn unary(&self, op: UnaryOp) -> Result<Self> {
         B::unary(op, &self.inner).map(Self::from_inner)
     }
@@ -188,8 +178,6 @@ impl<B: Backend> Tensor<B> {
         self.mul(&Self::scalar(v, self.dtype())?)
     }
 
-    // ---- reductions ---------------------------------------------------------------
-
     pub fn reduce(&self, op: ReduceOp, axis: isize, keepdim: bool) -> Result<Self> {
         B::reduce(op, &self.inner, self.axis(axis)?, keepdim).map(Self::from_inner)
     }
@@ -206,8 +194,6 @@ impl<B: Backend> Tensor<B> {
         B::softmax(&self.inner, self.axis(axis)?).map(Self::from_inner)
     }
 
-    // ---- linear algebra / nn -------------------------------------------------------
-
     pub fn matmul(&self, rhs: &Self) -> Result<Self> {
         let (a, b) = (self.shape(), rhs.shape());
         if a.len() < 2 || b.len() < 2 || a[a.len() - 1] != b[b.len() - 2] {
@@ -215,14 +201,12 @@ impl<B: Backend> Tensor<B> {
         }
         B::matmul(&self.inner, &rhs.inner).map(Self::from_inner)
     }
-    /// Row gather (embedding lookup): `self (V, D)`, `ids (..)` -> `(.., D)`.
     pub fn gather(&self, ids: &Self) -> Result<Self> {
         if self.rank() != 2 || ids.dtype().is_float() {
             return Err(Error::shape(format!("gather table {:?} ids {}", self.shape(), ids.dtype())));
         }
         B::gather(&self.inner, &ids.inner).map(Self::from_inner)
     }
-    /// `self (.., in) @ w(out, in)^T + b`.
     pub fn linear(&self, w: &Self, b: Option<&Self>) -> Result<Self> {
         let (x, ws) = (self.shape(), w.shape());
         if ws.len() != 2 || x.last() != ws.last() {
@@ -233,12 +217,10 @@ impl<B: Backend> Tensor<B> {
     pub fn rms_norm(&self, w: &Self, eps: f32) -> Result<Self> {
         B::rms_norm(&self.inner, &w.inner, eps).map(Self::from_inner)
     }
-    /// `(self + r, rms_norm(self + r))`; see [`Backend::add_rms_norm`].
     pub fn add_rms_norm(&self, r: &Self, w: &Self, eps: f32) -> Result<(Self, Self)> {
         let (s, n) = B::add_rms_norm(&self.inner, &r.inner, &w.inner, eps)?;
         Ok((Self::from_inner(s), Self::from_inner(n)))
     }
-    /// `rope(rms_norm(self))`; see [`Backend::rms_norm_rope`].
     pub fn rms_norm_rope(&self, w: &Self, eps: f32, cos: &Self, sin: &Self) -> Result<Self> {
         B::rms_norm_rope(&self.inner, &w.inner, eps, &cos.inner, &sin.inner).map(Self::from_inner)
     }
@@ -248,19 +230,14 @@ impl<B: Backend> Tensor<B> {
     pub fn rope(&self, cos: &Self, sin: &Self) -> Result<Self> {
         B::rope(&self.inner, &cos.inner, &sin.inner).map(Self::from_inner)
     }
-    /// `act(self) * up`; see [`Backend::glu`].
     pub fn glu(&self, act: UnaryOp, up: &Self) -> Result<Self> {
         B::glu(act, &self.inner, &up.inner).map(Self::from_inner)
     }
 
-    // ---- quantized weights ------------------------------------------------------------
-
-    /// Unpack `self (.., Kp)` (u32 codes); see [`Backend::dequantize`].
     pub fn dequantize(&self, scales: &Self, biases: &Self, spec: QuantSpec) -> Result<Self> {
         check_quant(self, scales, biases, spec)?;
         B::dequantize(&self.inner, &scales.inner, &biases.inner, spec).map(Self::from_inner)
     }
-    /// `self (.., K) @ dequantize(w (N, Kp))^T`; see [`Backend::quantized_matmul`].
     pub fn quantized_matmul(&self, w: &Self, scales: &Self, biases: &Self, spec: QuantSpec) -> Result<Self> {
         let k = check_quant(w, scales, biases, spec)?;
         if w.rank() != 2 || self.shape().last() != Some(&k) || self.dtype() != scales.dtype() {
@@ -274,7 +251,6 @@ impl<B: Backend> Tensor<B> {
         }
         B::quantized_matmul(&self.inner, &w.inner, &scales.inner, &biases.inner, spec).map(Self::from_inner)
     }
-    /// `self (.., N) @ dequantize(w (N, Kp))`; see [`Backend::quantized_matmul_rev`].
     pub fn quantized_matmul_rev(&self, w: &Self, scales: &Self, biases: &Self, spec: QuantSpec) -> Result<Self> {
         let k = check_quant(w, scales, biases, spec)?;
         if w.rank() != 2 || self.shape().last() != Some(&w.shape()[0]) || self.dtype() != scales.dtype() {
@@ -288,7 +264,6 @@ impl<B: Backend> Tensor<B> {
         }
         B::quantized_matmul_rev(&self.inner, &w.inner, &scales.inner, &biases.inner, spec).map(Self::from_inner)
     }
-    /// Quantized embedding lookup: `self (V, Kp)`, `ids (..)` -> `(.., K)`.
     pub fn quantized_gather(&self, scales: &Self, biases: &Self, ids: &Self, spec: QuantSpec) -> Result<Self> {
         check_quant(self, scales, biases, spec)?;
         if self.rank() != 2 || ids.dtype().is_float() {
@@ -297,10 +272,6 @@ impl<B: Backend> Tensor<B> {
         B::quantized_gather(&self.inner, &scales.inner, &biases.inner, &ids.inner, spec).map(Self::from_inner)
     }
 
-    // ---- paged KV ---------------------------------------------------------------------
-
-    /// `self (N, ..)` with rows `idx (T,)` replaced by `src (T, ..)`; see
-    /// [`Backend::scatter_rows`].
     pub fn scatter_rows(&self, idx: &Self, src: &Self) -> Result<Self> {
         crate::attention::check_scatter(
             &self.shape(),
@@ -314,13 +285,11 @@ impl<B: Backend> Tensor<B> {
     }
 }
 
-/// Validate packed operands `(w, scales, biases)`; returns the logical `K`.
 fn check_quant<B: Backend>(w: &Tensor<B>, scales: &Tensor<B>, biases: &Tensor<B>, spec: QuantSpec) -> Result<usize> {
     let (ws, ss, bs) = (w.shape(), scales.shape(), biases.shape());
     spec.check((&ws, w.dtype()), (&ss, scales.dtype()), (&bs, biases.dtype()))
 }
 
-/// Scaled dot-product attention; see [`Backend::sdpa`].
 pub fn sdpa<B: Backend>(
     q: &Tensor<B>,
     k: &Tensor<B>,
@@ -331,8 +300,6 @@ pub fn sdpa<B: Backend>(
     B::sdpa(q.inner(), k.inner(), v.inner(), scale, mask).map(Tensor::from_inner)
 }
 
-/// Causal attention of a packed step over paged pools; see
-/// [`Backend::paged_attention`].
 pub fn paged_attention<B: Backend>(
     q: &Tensor<B>,
     k_pool: &Tensor<B>,

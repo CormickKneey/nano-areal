@@ -1,10 +1,3 @@
-//! Environments: where trajectories come from.
-//!
-//! An [`Environment`] rolls out one advantage group per call, talking to the
-//! engine through its [`EngineHandle`] (in-process, no HTTP). Single-turn
-//! verifiable tasks are [`SingleTurn`]; agents with their own loop implement
-//! [`Environment`] directly (multi-turn chaining: [`EpisodeBuilder`](crate::EpisodeBuilder)).
-
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -23,47 +16,32 @@ use crate::trajectory::Trajectory;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// What a rollout knows about the run.
 #[derive(Clone)]
 pub struct RolloutCtx {
     pub engine: EngineHandle,
-    /// Rollouts are numbered 0, 1, 2, ... in start order.
     pub index: u64,
-    /// The run seed (derive sampling seeds from it and `index`).
     pub seed: u64,
-    /// The trainer's version when the rollout started.
     pub version: u64,
 }
 
 pub trait Environment: Send + Sync + 'static {
-    /// Roll out group `ctx.index`: trajectories sharing an advantage group,
-    /// rewards set. `None` skips the index (e.g. an unusable task).
     fn rollout(&self, ctx: RolloutCtx) -> BoxFuture<'_, Result<Option<Vec<Trajectory>>>>;
 }
 
-/// A prepared prompt and its reference answer.
 #[derive(Clone, Debug)]
 pub struct Task {
     pub id: String,
-    /// Rendered, tokenized prompt (placeholders expanded).
     pub prompt: Vec<u32>,
     pub media: Vec<MediaItem>,
     pub answer: String,
 }
 
-/// A task source. `get` may be slow (decoding, resizing); it runs on a
-/// blocking thread.
 pub trait Tasks: Send + Sync + 'static {
     fn len(&self) -> usize;
     fn get(&self, i: usize) -> Result<Task>;
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// The `n` prompts of one advantage group on task `i`, each with its own
-    /// reference answer. Default: `n` copies of [`get`](Self::get). Override
-    /// to vary the presentation within a group, e.g. rotate multiple-choice
-    /// options so every letter is right equally often and a positional prior
-    /// earns no net advantage.
     fn group(&self, i: usize, n: usize) -> Result<Vec<Task>> {
         Ok(vec![self.get(i)?; n])
     }
@@ -78,7 +56,6 @@ impl Tasks for Vec<Task> {
     }
 }
 
-/// Completion ids to text (special tokens skipped).
 pub trait Detokenize: Send + Sync + 'static {
     fn decode(&self, ids: &[u32]) -> String;
 }
@@ -105,20 +82,15 @@ async fn load_group(tasks: &Arc<dyn Tasks>, i: usize, n: usize) -> Result<Vec<Ta
     }
 }
 
-/// `group_size` samples of one task per rollout (the prompts of
-/// [`Tasks::group`]); tasks are visited in a fresh seeded shuffle every epoch.
 pub struct SingleTurn {
     pub tasks: Arc<dyn Tasks>,
     pub reward: Arc<dyn Reward>,
     pub decode: Arc<dyn Detokenize>,
     pub group_size: usize,
-    /// Rollout sampling (its temperature must be the trainer's); the seed is
-    /// set per sample from the run seed.
     pub sampling: SamplingParams,
 }
 
 impl SingleTurn {
-    /// The task of rollout `index` under run `seed`.
     pub fn task_index(&self, seed: u64, index: u64) -> usize {
         let n = self.tasks.len();
         let (epoch, k) = (index / n as u64, (index % n as u64) as usize);
@@ -174,7 +146,6 @@ impl Environment for SingleTurn {
     }
 }
 
-/// One evaluated task (kept for the first few).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EvalExample {
     pub task: String,
@@ -183,34 +154,27 @@ pub struct EvalExample {
     pub reward: f64,
 }
 
-/// An evaluation at a pinned policy version.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Eval {
     pub version: u64,
     pub n: usize,
     pub reward: f64,
-    /// Means of the reward components.
     pub info: BTreeMap<String, f64>,
     pub seconds: f64,
     pub examples: Vec<EvalExample>,
 }
 
 pub trait Evaluator: Send + Sync + 'static {
-    /// Evaluate the policy the engine serves (the runner pins it meanwhile).
     fn evaluate<'a>(&'a self, engine: &'a EngineHandle) -> BoxFuture<'a, Result<Eval>>;
 }
 
-/// Mean reward over the first `limit` tasks, one sample each (greedy by
-/// default).
 pub struct SingleTurnEval {
     pub tasks: Arc<dyn Tasks>,
     pub reward: Arc<dyn Reward>,
     pub decode: Arc<dyn Detokenize>,
     pub sampling: SamplingParams,
     pub limit: Option<usize>,
-    /// Tasks in flight (bounds prepared media in memory).
     pub concurrency: usize,
-    /// Examples kept in the report.
     pub examples: usize,
 }
 

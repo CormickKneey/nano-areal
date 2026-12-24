@@ -1,12 +1,9 @@
-//! Shape helpers shared by backends.
-
 use crate::{Error, Result};
 
 pub fn numel(shape: &[usize]) -> usize {
     shape.iter().product()
 }
 
-/// Row-major (C-contiguous) strides in elements.
 pub fn strides(shape: &[usize]) -> Vec<usize> {
     let mut s = vec![1; shape.len()];
     for i in (0..shape.len().saturating_sub(1)).rev() {
@@ -15,7 +12,6 @@ pub fn strides(shape: &[usize]) -> Vec<usize> {
     s
 }
 
-/// NumPy broadcasting of two shapes.
 pub fn broadcast_shapes(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
     let n = a.len().max(b.len());
     let mut out = vec![0; n];
@@ -32,7 +28,6 @@ pub fn broadcast_shapes(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
     Ok(out)
 }
 
-/// Resolve a possibly negative axis against `rank`.
 pub fn axis(rank: usize, axis: isize) -> Result<usize> {
     let a = if axis < 0 { axis + rank as isize } else { axis };
     if a < 0 || a as usize >= rank {

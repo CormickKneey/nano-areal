@@ -1,13 +1,3 @@
-//! KV stores: where a model's keys and values live between steps.
-//!
-//! * [`DenseStore`] — one growing `(1, Hkv, len, D)` tensor pair per sequence
-//!   and layer. Simple and exact; the conformance baseline.
-//! * [`PagedStore`] — per-layer block pools addressed through block tables
-//!   ([`archon_core::Backend::paged_attention`]); the engine's store.
-//!
-//! Both implement [`archon_core::KvStore`], so model code, the engine and the
-//! conformance suites treat them interchangeably.
-
 mod dense;
 mod paged;
 
@@ -18,7 +8,6 @@ use std::collections::HashSet;
 
 use archon_core::{Error, Result, SeqId};
 
-/// Bookkeeping shared by the stores' open step.
 #[derive(Debug)]
 struct Step {
     batch: Vec<(SeqId, usize)>,

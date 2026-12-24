@@ -1,23 +1,3 @@
-// Paged decode attention, split-KV: body of an MLX `metal_kernel` (the
-// signature is generated from the inputs below; see `paged.rs`).
-//
-// Inputs:  q (T, Hq, D) · k_pool, v_pool (slots, Hkv, D) · tables (S, max_blocks)
-//          work (W, 4) = [q row, sequence, visible keys, partition] · params
-//          [block_size, max_blocks, Hkv, partition blocks] · scale
-// Outputs: pm, pl (W, Hq) f32 · pacc (W, Hq, D) f32 — per partition the
-//          running max, the softmax denominator and the unnormalized output
-//          (relative to pm); `archon_paged_merge` combines partitions.
-// Template: T (element type), D (head dim, multiple of 32), REP (Hq / Hkv),
-//           NSG (simdgroups per threadgroup).
-//
-// One threadgroup per (work item, kv head) serves the REP query heads
-// sharing that kv head over the blocks of one partition. Simdgroup `sg`
-// folds the partition's blocks sg, sg + NSG, .. into an online softmax
-// (lane holds elements lane + 32 e); the NSG partials then merge in a fixed
-// order. Partitions are a fixed number of blocks and the merge visits them
-// in order, so the reduction order depends only on the row's own key count
-// and (REP, D, block size), never on the rest of the batch: results are
-// batch-invariant. Softmax and accumulation in f32.
 
 constexpr int E = D / 32;
 const int r = threadgroup_position_in_grid.y;
@@ -94,8 +74,6 @@ for (int j = 0; j < REP; ++j) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-// Simdgroup 0 always holds the partition's first block, so `mx` is finite;
-// empty simdgroups carry m = -inf, l = 0 and weigh exp(-inf) = 0.
 for (int idx = sg * 32 + lane; idx < REP * D; idx += NSG * 32) {
   const int j = idx / D;
   const int d = idx % D;

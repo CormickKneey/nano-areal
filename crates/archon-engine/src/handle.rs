@@ -1,5 +1,3 @@
-//! [`EngineHandle`]: the engine on its own thread, fed through channels.
-
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,25 +15,15 @@ use crate::engine::{Engine, EngineInfo, EngineStats};
 use crate::request::{Event, FinishReason, Output, Request, RequestId, TokenOutput, Usage};
 
 enum Command {
-    Submit {
-        id: RequestId,
-        request: Request,
-        events: UnboundedSender<Event>,
-    },
+    Submit { id: RequestId, request: Request, events: UnboundedSender<Event> },
     Abort(RequestId),
-    /// A [`Job<B>`], type-erased so the handle is not generic.
     Job(Box<dyn Any + Send>),
-    /// A job run once no request is queued or running (or at `deadline`).
-    IdleJob {
-        job: Box<dyn Any + Send>,
-        deadline: Option<Instant>,
-    },
+    IdleJob { job: Box<dyn Any + Send>, deadline: Option<Instant> },
     Shutdown,
 }
 
 type Job<B> = Box<dyn FnOnce(&mut Engine<B>) + Send>;
 
-/// The result of [`EngineHandle::job`].
 pub struct JobResult<R>(oneshot::Receiver<R>);
 
 impl<R> JobResult<R> {
@@ -47,17 +35,11 @@ impl<R> JobResult<R> {
         self.0.await.map_err(|_| Self::lost())
     }
 
-    /// [`wait`](Self::wait) for synchronous callers (panics inside an async
-    /// runtime).
     pub fn blocking_wait(self) -> Result<R> {
         self.0.blocking_recv().map_err(|_| Self::lost())
     }
 }
 
-/// A running engine. One thread owns the model and every GPU call (MLX
-/// streams are per thread); callers on any thread or async task submit
-/// requests and read their event streams. Cloning shares the engine; it
-/// shuts down (aborting live requests) when the last clone drops.
 #[derive(Clone)]
 pub struct EngineHandle {
     inner: Arc<Inner>,
@@ -81,8 +63,6 @@ impl Drop for Inner {
 }
 
 impl EngineHandle {
-    /// Start the engine thread: `loader` builds the model on it, then the
-    /// engine serves until the handle drops. Load errors are returned here.
     pub fn spawn<B, F>(cfg: EngineConfig, loader: F) -> Result<Self>
     where
         B: Backend,
@@ -120,27 +100,17 @@ impl EngineHandle {
         &self.inner.info
     }
 
-    /// Stats as of the engine's last step.
     pub fn stats(&self) -> EngineStats {
         self.inner.stats.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// Queue `request`; its events arrive on the returned stream (an invalid
-    /// request yields a single [`Event::Error`]). Dropping the stream before
-    /// its last event aborts the request.
     pub fn submit(&self, request: Request) -> RequestStream {
         let id = RequestId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
         let (events, rx) = unbounded_channel();
-        // A stopped engine drops `events`, which ends the stream.
         let _ = self.inner.tx.send(Command::Submit { id, request, events });
         RequestStream { id, rx, tx: self.inner.tx.clone(), done: false }
     }
 
-    /// Run `f` on the engine thread between two steps (requests make no
-    /// progress meanwhile). `B` must be the engine's backend. Use it for
-    /// work that needs the engine's model or GPU stream: adapter swaps,
-    /// training micro-steps. `f` must not abort or finish requests (their
-    /// events would not be delivered); use [`RequestStream::abort`].
     pub fn job<B, R, F>(&self, f: F) -> JobResult<R>
     where
         B: Backend,
@@ -155,12 +125,6 @@ impl EngineHandle {
         JobResult(rx)
     }
 
-    /// Like [`job`](Self::job), but inference first: `f` runs only when no
-    /// request is queued or running, so serving never waits for it — unless
-    /// it has waited `max_wait` (then it runs between two steps, bounding
-    /// the starvation of e.g. training under constant traffic). Idle jobs
-    /// run one at a time in submission order, and requests that arrive
-    /// meanwhile go first.
     pub fn idle_job<B, R, F>(&self, max_wait: Option<Duration>, f: F) -> JobResult<R>
     where
         B: Backend,
@@ -176,13 +140,11 @@ impl EngineHandle {
         JobResult(rx)
     }
 
-    /// Serve `adapter` as policy `version` ([`Engine::set_adapter`]).
     pub fn set_adapter<B: Backend>(&self, adapter: Option<Arc<dyn Adapter<B>>>, version: u64) -> JobResult<Result<()>> {
         self.job(move |e: &mut Engine<B>| e.set_adapter(adapter, version))
     }
 }
 
-/// All events of a finished request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Completion {
     pub tokens: Vec<TokenOutput>,
@@ -196,8 +158,6 @@ impl Completion {
     }
 }
 
-/// Events of one submitted request: tokens, then exactly one
-/// [`Event::Finished`] or [`Event::Error`].
 pub struct RequestStream {
     id: RequestId,
     rx: UnboundedReceiver<Event>,
@@ -210,7 +170,6 @@ impl RequestStream {
         self.id
     }
 
-    /// The next event; `None` after the last one (or if the engine stopped).
     pub async fn recv(&mut self) -> Option<Event> {
         if self.done {
             return None;
@@ -220,8 +179,6 @@ impl RequestStream {
         e
     }
 
-    /// [`recv`](Self::recv) for synchronous callers (panics inside an async
-    /// runtime).
     pub fn blocking_recv(&mut self) -> Option<Event> {
         if self.done {
             return None;
@@ -231,13 +188,10 @@ impl RequestStream {
         e
     }
 
-    /// Ask the engine to stop the request; a [`FinishReason::Abort`] event
-    /// follows unless it already finished.
     pub fn abort(&self) {
         let _ = self.tx.send(Command::Abort(self.id));
     }
 
-    /// Wait for the whole request.
     pub async fn collect(mut self) -> Result<Completion> {
         let mut tokens = Vec::new();
         loop {
@@ -248,7 +202,6 @@ impl RequestStream {
         }
     }
 
-    /// [`collect`](Self::collect) for synchronous callers.
     pub fn blocking_collect(mut self) -> Result<Completion> {
         let mut tokens = Vec::new();
         loop {
@@ -295,13 +248,11 @@ fn serve<B: Backend>(mut engine: Engine<B>, rx: Receiver<Command>, stats: &Mutex
     };
     let mut idle: std::collections::VecDeque<(Box<dyn Any + Send>, Option<Instant>)> = Default::default();
     let run_job = |engine: &mut Engine<B>, job: Box<dyn Any + Send>| {
-        // Another backend's job is dropped, which fails its JobResult.
         if let Ok(job) = job.downcast::<Job<B>>() {
             job(engine);
         }
     };
     loop {
-        // Block only when idle with nothing deferred.
         let first = if engine.has_work() || !idle.is_empty() {
             match rx.try_recv() {
                 Ok(c) => Some(c),
@@ -339,8 +290,6 @@ fn serve<B: Backend>(mut engine: Engine<B>, rx: Receiver<Command>, stats: &Mutex
                 }
             }
         }
-        // One idle job per loop turn, so requests submitted while it ran are
-        // admitted before the next one.
         let due = idle.front().is_some_and(|(_, d)| d.is_some_and(|d| Instant::now() >= d));
         if (!engine.has_work() || due)
             && let Some((job, _)) = idle.pop_front()

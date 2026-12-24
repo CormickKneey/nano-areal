@@ -1,36 +1,4 @@
 #!/usr/bin/env python3
-"""Privacy-safe Hearthstone window-only RTMP live streamer (Bilibili / YouTube / Both).
-
-Captures ONLY the Hearthstone game window via `BGExecutor.app`
-(`GET <executor-url>/frame?width=1280&height=720&quality=82`) — zero desktop
-capture, zero macOS privacy leakage, and zero extra TCC prompts. Works equally
-well with a UTM macOS VM (`http://192.168.64.2:8765`) or local host executor
-(`http://127.0.0.1:8765`).
-
-Pipes steady-paced MJPEG frames + silent stereo AAC (`anullsrc`) into
-hardware-accelerated macOS VideoToolbox (`h264_videotoolbox`) -> FLV RTMP
-(or dual-push via ffmpeg `-f tee` muxer when `--provider both`).
-
-Secrets are loaded ONLY from environment variables or a `chmod 600` `.env` file
-(`--env-file`) and are ALWAYS redacted from logs and `--dry-run` output.
-
-Examples:
-  # Dry-run Bilibili with chmod 600 .env file:
-  ./scripts/bg_stream_live.py --provider bilibili --env-file ~/.bg-stream.env --dry-run
-
-  # Live stream UTM VM Hearthstone window to Bilibili:
-  ./scripts/bg_stream_live.py \
-      --provider bilibili \
-      --executor-url http://192.168.64.2:8765 \
-      --env-file ~/.bg-stream.env
-
-  # Dual-push to Bilibili + YouTube via ffmpeg tee muxer:
-  ./scripts/bg_stream_live.py \
-      --provider both \
-      --executor-url http://192.168.64.2:8765 \
-      --env-file ~/.bg-stream.env
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -74,11 +42,6 @@ def _strip_optional_quotes(value: str) -> str:
 def load_env_file(
     path: Path | str, *, check_permissions: bool = True
 ) -> dict[str, str]:
-    """Read KEY=VALUE pairs from a private (`chmod 600`) `.env` file.
-
-    Refuses group- or world-accessible files on POSIX (`mode & 0o077 != 0`) so
-    RTMP stream keys are never accidentally read from world-readable files.
-    """
     env_path = Path(path).expanduser()
     if not env_path.is_file():
         raise FileNotFoundError(f"Env file not found: {env_path}")
@@ -113,11 +76,6 @@ def merge_secret_env(
     env_file: Path | str | None = None,
     check_permissions: bool = True,
 ) -> dict[str, str]:
-    """Combine environment variables with an optional `chmod 600` `.env` file.
-
-    Explicit non-empty process environment variables take precedence over the
-    `.env` file; missing or empty keys fall back to `.env`.
-    """
     merged: dict[str, str] = {}
     if env_file is not None:
         merged.update(load_env_file(env_file, check_permissions=check_permissions))
@@ -134,11 +92,6 @@ def build_rtmp_url(
     *,
     provider: Literal["bilibili", "youtube"],
 ) -> str:
-    """Safely join an RTMP server URL with its stream key.
-
-    Supports both Bilibili query-string keys (`?streamname=live_...&key=...`)
-    and path-segment keys (YouTube `xxxx-xxxx-xxxx` or Bilibili `live_...`).
-    """
     clean_base = str(base_url or "").strip()
     clean_key = str(stream_key or "").strip()
     if not clean_base:
@@ -166,7 +119,6 @@ def build_rtmp_url(
 
 
 def _redact_single_rtmp_url(url: str) -> str:
-    """Redact stream key / query secrets from a single `rtmp(s)://` URL."""
     try:
         parts = urlsplit(url)
     except ValueError:
@@ -174,8 +126,6 @@ def _redact_single_rtmp_url(url: str) -> str:
     if parts.scheme.lower() not in ("rtmp", "rtmps") or not parts.netloc:
         return REDACTED
 
-    # Split path segments: keep the app prefix (first segment such as `live-bvc`
-    # or `live2`) and redact everything after it + any query/fragment.
     segments = [seg for seg in parts.path.split("/") if seg]
     if parts.query:
         app_path = "/" + "/".join(segments) + "/" if segments else "/"
@@ -194,11 +144,8 @@ _SENSITIVE_QUERY_KEYS = frozenset(
 
 
 def redact_secrets(text: str, secrets: Sequence[str] = ()) -> str:
-    """Redact RTMP stream keys and query secrets from URLs, tee specs, or logs."""
-    # 1. Structural RTMP URL redaction first (handles both FLV and tee specs).
     result = _RTMP_URL_RE.sub(lambda m: _redact_single_rtmp_url(m.group(1)), str(text))
 
-    # 2. Replace any remaining literal secret strings / sensitive query values.
     for secret in sorted(
         {s.strip() for s in secrets if s and s.strip()}, key=len, reverse=True
     ):
@@ -213,14 +160,11 @@ def redact_secrets(text: str, secrets: Sequence[str] = ()) -> str:
 
 
 def redact_command(cmd: Sequence[str], secrets: Sequence[str] = ()) -> list[str]:
-    """Return a copy of an argv list with all RTMP stream keys redacted."""
     return [redact_secrets(arg, secrets=secrets) for arg in cmd]
 
 
 @dataclass(frozen=True)
 class StreamTargets:
-    """Resolved RTMP destinations and raw secrets (for redaction only)."""
-
     provider: Provider
     targets: tuple[tuple[Literal["bilibili", "youtube"], str], ...]
     secrets: tuple[str, ...]
@@ -237,7 +181,6 @@ def resolve_stream_targets(
     provider: Provider,
     env: Mapping[str, str],
 ) -> StreamTargets:
-    """Resolve RTMP push URL(s) from env vars for `bilibili`, `youtube`, or `both`."""
     targets: list[tuple[Literal["bilibili", "youtube"], str]] = []
     secret_values: list[str] = []
 
@@ -293,7 +236,6 @@ def build_ffmpeg_command(
     ffmpeg_bin: str = "ffmpeg",
     loglevel: str = "warning",
 ) -> list[str]:
-    """Build hardware-accelerated VideoToolbox ffmpeg command (FLV or dual tee)."""
     if fps <= 0:
         raise ValueError(f"fps must be > 0, got {fps}")
     if output_fps <= 0:
@@ -374,14 +316,12 @@ def build_ffmpeg_command(
 
 
 def make_standby_jpeg(width: int = 1280, height: int = 720, quality: int = 80) -> bytes:
-    """Create a dark standby JPEG frame used during startup or Hearthstone restarts."""
     from PIL import Image, ImageDraw
 
     w = max(64, int(width))
     h = max(64, int(height))
     img = Image.new("RGB", (w, h), color=(14, 16, 22))
     draw = ImageDraw.Draw(img)
-    # Subtle minimal geometric standby indicator (no external font dependencies)
     cx, cy = w // 2, h // 2
     box_w, box_h = max(120, w // 6), max(40, h // 12)
     draw.rectangle(
@@ -400,7 +340,6 @@ def make_standby_jpeg(width: int = 1280, height: int = 720, quality: int = 80) -
 
 
 def extract_jpeg_from_response(resp: httpx.Response) -> bytes | None:
-    """Decode JPEG bytes from BGExecutor `/frame` (JSON `image_b64` or raw JPEG)."""
     content_type = (resp.headers.get("content-type") or "").lower()
     raw = resp.content
     if not raw:
@@ -423,13 +362,6 @@ def extract_jpeg_from_response(resp: httpx.Response) -> bytes | None:
 
 
 class FrameGrabber:
-    """Background HTTP poller fetching Hearthstone window JPEGs from BGExecutor.
-
-    Holds the last good frame across brief `/frame` hiccups (e.g. Hearthstone
-    restarting) and falls back to a dark standby frame if no frame has arrived
-    yet or after `standby_after_s` of uninterrupted failures.
-    """
-
     def __init__(
         self,
         *,
@@ -467,7 +399,6 @@ class FrameGrabber:
         return {"Authorization": f"Bearer {self.token}"}
 
     def fetch_once(self) -> bytes | None:
-        """Fetch a single window frame from BGExecutor `/frame`."""
         try:
             resp = self._client.get(
                 f"{self.executor_url}/frame",
@@ -507,7 +438,6 @@ class FrameGrabber:
         return None
 
     def current_frame(self, *, now: float | None = None) -> bytes:
-        """Return latest good JPEG frame, or dark standby frame if unavailable/stale."""
         ts = time.monotonic() if now is None else now
         with self._lock:
             if self._last_good is None:
@@ -525,7 +455,6 @@ class FrameGrabber:
         while not self._stop_event.is_set():
             t0 = time.monotonic()
             self.fetch_once()
-            # Back off slightly on repeated failures to avoid hammering a dead host
             with self._lock:
                 errs = self._consecutive_errors
             wait_s = min(2.0, 0.25 * errs) if errs >= 3 else interval
@@ -553,7 +482,6 @@ class FrameGrabber:
 
 
 def _drain_redacted_stderr(pipe: Any, secrets: Sequence[str]) -> None:
-    """Forward ffmpeg stderr lines to logger with stream keys strictly redacted."""
     try:
         for raw_line in iter(pipe.readline, b""):
             line = raw_line.decode("utf-8", errors="replace").rstrip()
@@ -574,7 +502,6 @@ def compute_backoff(
     base_s: float = 2.0,
     max_s: float = 60.0,
 ) -> float:
-    """Compute bounded exponential reconnect backoff in seconds."""
     exp = max(0, int(attempt) - 1)
     return min(float(max_s), float(base_s) * (2.0**exp))
 
@@ -590,14 +517,12 @@ def run_stream_supervisor(
     healthy_reset_s: float = 30.0,
     stop_event: threading.Event | None = None,
 ) -> int:
-    """Run ffmpeg and continuously pipe paced MJPEG frames with auto-reconnect."""
     stop = stop_event or threading.Event()
     interval = 1.0 / max(1.0, float(fps))
     attempt = 0
 
     grabber.start()
     try:
-        # Try one initial fetch before launching ffmpeg so stream starts on live frame
         grabber.fetch_once()
         while not stop.is_set():
             started_at = time.monotonic()
@@ -637,7 +562,6 @@ def run_stream_supervisor(
                     if delay > 0:
                         stop.wait(delay)
                     elif delay < -interval * 3:
-                        # Re-anchor clock after any scheduler stall
                         next_tick = now
             finally:
                 if proc.stdin is not None:

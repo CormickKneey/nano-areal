@@ -1,16 +1,3 @@
-//! RL policy losses — an exact port of v0.2 `nano_areal/archon/losses.py`
-//! (GRPO default; CISPO / GSPO / Dr.GRPO toggles; k3 KL penalty to a
-//! reference policy), with analytic gradients.
-//!
-//! Every loss is a sum of per-sequence terms once the batch-level constants
-//! (advantages, token count, sequence count) are fixed, so a trainer can
-//! compute `dL/dlogprob` one micro-batch at a time ([`sequence_terms`]) and
-//! the result equals the whole-batch [`policy_loss`].
-//!
-//! Gradients follow PyTorch's conventions at non-smooth points: `clamp`
-//! passes the gradient on the closed interval, `maximum` splits it evenly
-//! on ties.
-
 use archon_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +23,6 @@ impl LossKind {
         }
     }
 
-    /// Advantages are divided by the group std (all but Dr.GRPO).
     pub fn scales_advantages(self) -> bool {
         self != LossKind::DrGrpo
     }
@@ -52,14 +38,11 @@ impl std::str::FromStr for LossKind {
     }
 }
 
-/// What to do with a tail shorter than the group size.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Incomplete {
-    /// One batch-wide normalization so the step can still train.
     #[default]
     Batch,
-    /// The tail gets zero advantage.
     Zeros,
 }
 
@@ -68,7 +51,6 @@ pub struct LossConfig {
     pub kind: LossKind,
     pub clip_eps: f64,
     pub kl_coef: f64,
-    /// Contiguous group size for advantages (`None`/`<= 1`: whole batch).
     pub group_size: Option<usize>,
     pub on_incomplete: Incomplete,
 }
@@ -83,14 +65,9 @@ impl Default for LossConfig {
 pub struct AdvantageStats {
     pub incomplete_groups: usize,
     pub skipped_groups: usize,
-    /// `batch`, `group`, `group_ids` or `precomputed_complete_group`.
     pub scope: String,
 }
 
-/// Rewards -> advantages (see v0.2 `group_advantages`): explicit
-/// `group_ids` normalize each id (first-seen order; singletons get zero),
-/// otherwise contiguous groups of `group_size` with the [`Incomplete`]
-/// policy for a short tail; a group without spread gets zeros.
 pub fn group_advantages(
     rewards: &[f64],
     group_size: Option<usize>,
@@ -159,7 +136,6 @@ fn mean(x: &[f64]) -> f64 {
     x.iter().sum::<f64>() / x.len() as f64
 }
 
-/// Population standard deviation (0 for a single value).
 fn pstd(x: &[f64]) -> f64 {
     if x.len() < 2 {
         return 0.0;
@@ -181,18 +157,13 @@ fn normalize(row: &[f64], scale: bool) -> Vec<f64> {
     centered.map(|c| c / (s + 1e-8)).collect()
 }
 
-/// A rollout is too old (or from the future) for the trainer.
-/// `max_head_offpolicyness == 0` admits only the current version.
 pub fn is_offpolicy(version_gap: i64, max_head_offpolicyness: i64) -> bool {
     !(0 <= version_gap && version_gap <= max_head_offpolicyness)
 }
 
-/// Batch-level constants that make the loss a sum over sequences.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Norm {
-    /// `max(sum of all masks, 1)`.
     pub tokens: f64,
-    /// Number of sequences.
     pub seqs: usize,
 }
 
@@ -207,16 +178,11 @@ impl Norm {
     }
 }
 
-/// One sequence's contribution.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SeqTerms {
-    /// Contribution to the loss.
     pub loss: f64,
-    /// `dL/dlogprob` per token.
     pub grad: Vec<f64>,
-    /// `sum(kl * mask)` (unnormalized).
     pub kl_sum: f64,
-    /// `sum(ratio * mask)` with the loss's ratio for stats.
     pub ratio_sum: f64,
 }
 
@@ -224,7 +190,6 @@ fn clamp_grad(x: f64, lo: f64, hi: f64) -> (f64, f64) {
     (x.clamp(lo, hi), if (lo..=hi).contains(&x) { 1.0 } else { 0.0 })
 }
 
-/// `max(a, b)` and the weights of `da`, `db` (ties split evenly).
 fn max_grad(a: f64, b: f64) -> (f64, f64, f64) {
     if a > b {
         (a, 1.0, 0.0)
@@ -235,9 +200,6 @@ fn max_grad(a: f64, b: f64) -> (f64, f64, f64) {
     }
 }
 
-/// The loss terms of one sequence (all slices of equal length): policy,
-/// behavior (`old`) and reference logprobs, mask and the sequence's
-/// advantage.
 pub fn sequence_terms(
     cfg: &LossConfig,
     lp: &[f64],
@@ -253,8 +215,6 @@ pub fn sequence_terms(
     }
     let (lo, hi) = (1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps);
     let mut t = SeqTerms { grad: vec![0.0; n], ..Default::default() };
-    // per_token = (pg + kl_coef * kl * mask) * mask, as in v0.2; `dper` is
-    // the derivative of the bracket w.r.t. the token's own logprob.
     let mut per = vec![0.0; n];
     let mut dper = vec![0.0; n];
     for i in 0..n {
@@ -264,7 +224,6 @@ pub fn sequence_terms(
         per[i] = cfg.kl_coef * kl;
         dper[i] = cfg.kl_coef * (1.0 - lr.exp()) * mask[i];
     }
-    // GSPO's pg is shared by the sequence: d/dlp_i of sum_j pg * mask_j.
     let mut cross = vec![0.0; n];
     match cfg.kind {
         LossKind::Gspo => {
@@ -297,7 +256,6 @@ pub fn sequence_terms(
             }
         }
     }
-    // Masked tokens contribute nothing (also when their terms are not finite).
     let live = |i: &usize| mask[*i] != 0.0;
     let sum: f64 = (0..n).filter(live).map(|i| per[i] * mask[i]).sum();
     let w = if cfg.kind == LossKind::DrGrpo {
@@ -312,7 +270,6 @@ pub fn sequence_terms(
     Ok(t)
 }
 
-/// Batch statistics (v0.2 `stats`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LossStats {
     pub loss: f64,
@@ -325,7 +282,6 @@ pub struct LossStats {
 }
 
 impl LossStats {
-    /// Stats from summed per-sequence terms.
     pub fn new(
         cfg: &LossConfig,
         loss: f64,
@@ -347,20 +303,16 @@ impl LossStats {
     }
 }
 
-/// One batch of scored sequences (`masks[i].len() == lp[i].len()`).
 pub struct LossBatch<'a> {
     pub logprobs: &'a [Vec<f64>],
-    /// Behavior policy; `None` = the current policy (ratio 1).
     pub old: Option<&'a [Vec<f64>]>,
     pub reference: &'a [Vec<f64>],
     pub masks: &'a [Vec<f64>],
     pub rewards: &'a [f64],
     pub group_ids: Option<&'a [String]>,
-    /// Precomputed advantages (skip [`group_advantages`]).
     pub advantages: Option<&'a [f64]>,
 }
 
-/// Advantages for a batch: `group_advantages` or validated precomputed ones.
 pub fn batch_advantages(
     cfg: &LossConfig,
     rewards: &[f64],
@@ -377,7 +329,6 @@ pub fn batch_advantages(
     }
 }
 
-/// The whole-batch loss, `dL/dlogprob` per sequence and token, and stats.
 pub fn policy_loss(cfg: &LossConfig, b: &LossBatch<'_>) -> Result<(f64, Vec<Vec<f64>>, LossStats)> {
     if b.rewards.is_empty() {
         return Err(Error::invalid("Policy loss requires at least one trajectory"));
@@ -403,8 +354,6 @@ pub fn policy_loss(cfg: &LossConfig, b: &LossBatch<'_>) -> Result<(f64, Vec<Vec<
 
 #[cfg(test)]
 mod tests {
-    //! v0.2 S5 loss contract cases (tests/test_s5_losses.py), plus
-    //! finite-difference checks of the analytic gradients.
     use super::*;
 
     fn close(a: f64, b: f64) -> bool {
@@ -447,7 +396,6 @@ mod tests {
             policy_loss(c, &b).unwrap()
         }
 
-        /// Central differences of the loss w.r.t. every logprob.
         fn numeric(&self, c: &LossConfig) -> Vec<Vec<f64>> {
             let h = 1e-6;
             let mut out = Vec::new();
@@ -463,7 +411,6 @@ mod tests {
                             rewards: self.rewards.clone(),
                         };
                         x.lp[i][j] += d;
-                        // CISPO's clipped weight is detached: hold the ratio.
                         if c.kind == LossKind::Cispo {
                             x.old.as_mut().expect("set above")[i][j] += d;
                         }
@@ -483,15 +430,12 @@ mod tests {
             old: Some(vec![vec![0.0; 2]; 2]),
             reference: vec![vec![0.0; 2]; 2],
             masks: vec![vec![1.0; 2]; 2],
-            // Two-sequence batch: advantages [1, -1] -> scaled by rewards spread 2.
             rewards: vec![2.0, -1.0],
         }
     }
 
     #[test]
     fn surrogates_match_v02_values() {
-        // rewards [2, -1] normalize to [1, -1]; v0.2's cases used A = [2, -1]
-        // directly, so pass them precomputed.
         let c = exact_surrogate();
         let adv = [2.0, -1.0];
         let run = |kind| {
@@ -582,7 +526,6 @@ mod tests {
                 vec![-1.0, -0.21, -0.5, -0.8],
             ]),
             reference: vec![vec![-0.5, -1.0, -0.1, -1.0], vec![-0.6, -0.6, -1.2, -0.7], vec![-0.9, -0.3, -0.4, -1.0]],
-            // Fractional weights too: the mask multiplies once per term.
             masks: vec![vec![1.0, 0.5, 1.0, 0.0], vec![1.0, 1.0, 0.0, 0.0], vec![1.0, 0.25, 1.0, 1.0]],
             rewards: vec![1.0, -0.5, 0.25],
         };
@@ -612,7 +555,6 @@ mod tests {
         let (a, s) = group_advantages(&[1.0; 4], Some(2), true, Incomplete::Batch, None).unwrap();
         assert_eq!(a, vec![0.0; 4]);
         assert_eq!((s.skipped_groups, s.scope.as_str()), (2, "group"));
-        // Dr.GRPO does not skip (no std): centered zeros anyway.
         let (_, s) = group_advantages(&[1.0; 4], Some(2), false, Incomplete::Batch, None).unwrap();
         assert_eq!(s.skipped_groups, 0);
     }

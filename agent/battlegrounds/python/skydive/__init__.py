@@ -1,5 +1,3 @@
-"""Hearthstone Battlegrounds online-RL agent trained by the archon runtime."""
-
 from skydive.agent import (
     BattlegroundsAgent,
     DryRunMatchSimulator,

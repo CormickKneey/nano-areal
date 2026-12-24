@@ -1,30 +1,4 @@
 #!/usr/bin/env bash
-# macOS.utm guest isolation setup helper for Hearthstone Battlegrounds Online RL.
-#
-# Run this script INSIDE the macOS.utm VM so Hearthstone clicks, drags, and
-# screen capture stay 100% isolated from the host Mac's mouse and keyboard.
-#
-# What it does:
-#   1. Checks for the legacy sing-box TUN proxy (io.sagernet.sing-box.plist,
-#      /usr/local/bin/sing-box, /usr/local/etc/sing-box) and removes it +
-#      resets Ethernet DNS/IPv6 when `--remove-proxy` is passed (matching
-#      UTM/proxy-setup/uninstall.sh).
-#   2. Writes ~/Library/Preferences/Blizzard/Hearthstone/log.config with
-#      [Power] and [Zone] sections (`Verbose=true`, `FilePrinting=true`).
-#   3. Prints the VM's LAN IP (`en0`), auth token, and the exact host
-#      `scripts/run_bg_online_rl.py` command to connect from the host Mac.
-#   4. Optionally starts `scripts/bg_vm_executor.py` on `0.0.0.0:8765` with
-#      bearer `--token` authentication when `--start-executor` is passed.
-#
-# Examples:
-#   # Inspect proxy status, write log.config, and print host command:
-#   ./scripts/bg_utm_guest_setup.sh
-#
-#   # Remove sing-box proxy, write log.config, and launch VM executor:
-#   ./scripts/bg_utm_guest_setup.sh --remove-proxy --start-executor
-#
-#   # Launch with a fixed token and custom shared logs mount path:
-#   ./scripts/bg_utm_guest_setup.sh --token my-secret --shared-logs-dir /Volumes/UTMShare/Logs --start-executor
 
 set -euo pipefail
 

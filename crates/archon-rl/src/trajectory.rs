@@ -1,5 +1,3 @@
-//! Trajectories: what a rollout produced, as the trainer will score it.
-
 use std::collections::BTreeMap;
 
 use archon_core::{Error, Result};
@@ -12,9 +10,7 @@ use crate::flaws::{RlFlaw, active};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Finish {
-    /// Ended by an eos/stop token (or the agent ended the episode).
     Stop,
-    /// Cut off by its token limit.
     Length,
     Abort,
 }
@@ -29,53 +25,33 @@ impl From<FinishReason> for Finish {
     }
 }
 
-/// What a trajectory cut off by its token limit is worth.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Truncation {
-    /// Reward 0 (v0.2's contract: an unfinished answer earns nothing).
     #[default]
     ZeroReward,
-    /// Keep the environment's reward (tasks without a natural end).
     Keep,
 }
 
-/// One sequence for the trainer: a prompt and the tokens after it, each
-/// with the logprob and policy version it was sampled with.
-///
-/// Completion tokens with mask 0 were not sampled by the policy (tool or
-/// environment output between turns, see [`EpisodeBuilder`](crate::EpisodeBuilder)):
-/// their logprob is 0 and their version is the last sampled one.
 #[derive(Clone, Debug)]
 pub struct Trajectory {
     pub id: String,
-    /// The task it answers (dataset row, game, ...).
     pub task: String,
-    /// Advantage group: rewards are normalized within it.
     pub group: String,
-    /// Prompt followed by the completion.
     pub tokens: Vec<u32>,
     pub prompt_len: usize,
-    /// Media of the prompt, in placeholder order.
     pub media: Vec<MediaItem>,
-    /// Per completion token.
     pub mask: Vec<f32>,
     pub logprobs: Vec<f32>,
     pub versions: Vec<u64>,
     pub finish: Finish,
     pub reward: f64,
-    /// A precomputed advantage (e.g. a discounted return); all or none of a
-    /// step's trajectories set it.
     pub advantage: Option<f64>,
-    /// Reward components and other per-trajectory scalars (averaged in the
-    /// step metrics).
     pub info: BTreeMap<String, f64>,
-    /// Decoded completion, for inspection.
     pub text: String,
 }
 
 impl Trajectory {
-    /// A single-turn trajectory: `prompt` then the sampled `tokens`.
     pub fn sampled(
         id: String,
         task: String,
@@ -110,13 +86,10 @@ impl Trajectory {
         self.tokens.len().saturating_sub(self.prompt_len)
     }
 
-    /// The oldest policy version among the sampled tokens (`None`: nothing
-    /// sampled). Off-policyness is measured from it.
     pub fn head_version(&self) -> Option<u64> {
         self.versions.iter().zip(&self.mask).filter(|(_, m)| **m != 0.0).map(|(v, _)| *v).min()
     }
 
-    /// Sampled by more than one policy version (a partial rollout).
     pub fn mixed_versions(&self) -> bool {
         let mut it = self.versions.iter().zip(&self.mask).filter(|(_, m)| **m != 0.0).map(|(v, _)| *v);
         it.next().is_some_and(|first| it.any(|v| v != first))
@@ -126,7 +99,6 @@ impl Trajectory {
         self.finish == Finish::Length
     }
 
-    /// Apply `policy` to a truncated trajectory; returns whether it was.
     pub fn apply_truncation(&mut self, policy: Truncation) -> bool {
         let truncated = self.truncated();
         if truncated && policy == Truncation::ZeroReward && !active(RlFlaw::KeepTruncatedReward) {
@@ -153,8 +125,6 @@ impl Trajectory {
         Ok(())
     }
 
-    /// The training sample: behavior logprobs from the engine, the group as
-    /// the advantage group.
     pub fn to_sample(&self) -> Sample {
         Sample {
             tokens: self.tokens.clone(),
@@ -168,7 +138,6 @@ impl Trajectory {
         }
     }
 
-    /// The serialized form (media by content hash).
     pub fn record(&self, step: Option<u64>) -> Record {
         Record {
             id: self.id.clone(),
@@ -189,7 +158,6 @@ impl Trajectory {
         }
     }
 
-    /// Rebuild from a record, resolving its media with `media`.
     pub fn from_record(r: Record, mut media: impl FnMut(MediaHash) -> Result<MediaItem>) -> Result<Self> {
         let media = r.media.iter().map(|h| parse_hex(h).and_then(&mut media)).collect::<Result<_>>()?;
         let t = Self {
@@ -213,18 +181,15 @@ impl Trajectory {
     }
 }
 
-/// A [`Trajectory`] on disk (one `trajectories.jsonl` line).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     pub id: String,
-    /// The training step that consumed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<u64>,
     pub task: String,
     pub group: String,
     pub tokens: Vec<u32>,
     pub prompt_len: usize,
-    /// Content hashes (hex) of the media, see [`MediaDir`](crate::MediaDir).
     pub media: Vec<String>,
     pub mask: Vec<f32>,
     pub logprobs: Vec<f32>,
@@ -273,7 +238,6 @@ mod tests {
         t
     }
 
-    /// v0.2 `test_captured_truncation_contract`.
     #[test]
     fn truncation_zeroes_the_reward() {
         for (finish, truncated) in [(Finish::Length, true), (Finish::Stop, false)] {

@@ -1,24 +1,11 @@
-//! Affine group quantization in the MLX layout (mlx-community checkpoints).
-//!
-//! A quantized matrix `(.., K)` is stored as three tensors:
-//! * `w (.., K * bits / 32)` U32: `32 / bits` codes per word, the first code
-//!   in the least significant bits;
-//! * `scales`, `biases (.., K / group_size)`, one float pair per group of
-//!   `group_size` consecutive columns.
-//!
-//! Column `k` dequantizes to `scales[k / g] * q_k + biases[k / g]`, where
-//! `q_k = (w[k / per_word] >> (bits * (k % per_word))) & (2^bits - 1)`.
-
 use crate::{DType, Error, Result};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum QuantMode {
-    /// `scale * q + bias` per group (MLX `mode="affine"`).
     Affine,
 }
 
 impl QuantMode {
-    /// Parse an MLX `quantization.mode` string.
     pub fn parse(mode: &str) -> Result<Self> {
         match mode {
             "affine" => Ok(QuantMode::Affine),
@@ -35,7 +22,6 @@ pub struct QuantSpec {
 }
 
 impl QuantSpec {
-    /// Code widths whose codes tile a 32-bit word exactly.
     pub const BITS: [u32; 3] = [2, 4, 8];
     pub const GROUP_SIZES: [usize; 3] = [32, 64, 128];
 
@@ -50,8 +36,6 @@ impl QuantSpec {
         Ok(Self { bits, group_size, mode: QuantMode::Affine })
     }
 
-    /// The spec implied by stored shapes for a matrix with `cols` logical
-    /// columns: `packed` words and `groups` scale columns per row.
     pub fn infer(cols: usize, packed: usize, groups: usize) -> Result<Self> {
         let bad = || {
             Error::weights(format!("no affine quantization stores {cols} columns as {packed} words / {groups} groups"))
@@ -71,7 +55,6 @@ impl QuantSpec {
         (1u32 << self.bits) - 1
     }
 
-    /// Words per row for `cols` logical columns.
     pub fn packed_cols(self, cols: usize) -> Result<usize> {
         if cols.is_multiple_of(self.group_size) {
             Ok(cols / self.per_word())
@@ -80,9 +63,6 @@ impl QuantSpec {
         }
     }
 
-    /// Validate packed operands and return the logical column count `K`.
-    /// requires: `w (.., Kp)` U32, `scales`/`biases (.., K / g)` of one float
-    /// dtype, equal leading dims, `Kp * per_word == K`.
     pub fn check(self, w: (&[usize], DType), scales: (&[usize], DType), biases: (&[usize], DType)) -> Result<usize> {
         let bad = |why: &str| {
             Err(Error::shape(format!(
@@ -110,8 +90,6 @@ impl QuantSpec {
     }
 }
 
-/// Dequantize rows of packed `words` (`rows * K / per_word`) on the host,
-/// exactly (in f64). `scales`/`biases` hold `rows * K / group_size` values.
 pub fn dequantize_host(spec: QuantSpec, words: &[u32], scales: &[f32], biases: &[f32], k: usize) -> Result<Vec<f64>> {
     let (pw, g) = (spec.per_word(), spec.group_size);
     let kp = spec.packed_cols(k)?;
@@ -142,7 +120,6 @@ mod tests {
 
     #[test]
     fn infers_spec_from_shapes() {
-        // Qwen3-VL-4B 4-bit q_proj: 2560 columns, 320 words, 40 groups.
         assert_eq!(QuantSpec::infer(2560, 320, 40).unwrap(), QuantSpec::affine(4, 64).unwrap());
         assert_eq!(QuantSpec::infer(256, 64, 2).unwrap(), QuantSpec::affine(8, 128).unwrap());
         assert!(QuantSpec::infer(2560, 240, 40).is_err(), "3-bit packing is not word-aligned");

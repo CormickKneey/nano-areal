@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""Make fixtures/tiny-qwen3-vl and fixtures/tiny-qwen2.5-omni servable HF
-checkpoint directories.
-
-Adds the text-side files the tiny random models lack: a byte-level BPE
-tokenizer whose special tokens sit at the ids the tiny configs use (vision
-498-501, Omni audio 502-504, all ids < vocab 512), the real chat template,
-and processor configs scaled to the tiny ViT (patch 8, merge 2) — for Omni
-plus the Whisper feature-extractor keys of the released checkpoint.
-Standard library only; output is deterministic.
-
-    python3 tools/fixtures/gen_tiny_serving.py
-"""
 from __future__ import annotations
 
 import json
@@ -22,8 +10,6 @@ TEMPLATE_SRC = ROOT / "fixtures" / "processor" / "qwen3-vl" / "processor" / "cha
 OMNI_OUT = ROOT / "fixtures" / "tiny-qwen2.5-omni"
 OMNI_SRC = ROOT / "fixtures" / "processor" / "qwen2.5-omni" / "processor"
 
-# (id, content, special) — Qwen2 marks the tool/think tags non-special so they
-# survive skip_special_tokens.
 SPECIAL = [
     (256, "<|endoftext|>", True),
     (257, "<|im_start|>", True),
@@ -56,7 +42,6 @@ OMNI_SPECIAL = [
 
 
 def bytes_to_unicode() -> dict[int, str]:
-    """GPT-2 byte -> printable character table (ByteLevel pre-tokenizer)."""
     bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
     cs = bs[:]
     n = 0
@@ -136,7 +121,6 @@ def tokenizer_config(special: list) -> dict:
 
 
 def processor_config(kind: str) -> dict:
-    # Tiny ViT: patch 8, merge 2 -> one merged token per 16x16 pixels.
     common = {
         "patch_size": 8,
         "temporal_patch_size": 2,
@@ -154,8 +138,6 @@ def processor_config(kind: str) -> dict:
 
 
 def omni_processor_config() -> dict:
-    # The released Whisper keys; Qwen2-VL image keys scaled to the tiny ViT.
-    # (Videos use the Omni processor's fixed 128..768 * 28 * 28 pixel range.)
     cfg = json.loads((OMNI_SRC / "preprocessor_config.json").read_text())
     cfg.update({"patch_size": 8, "min_pixels": 32 * 32, "max_pixels": 128 * 128,
                 "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]})

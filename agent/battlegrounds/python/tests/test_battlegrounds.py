@@ -1,5 +1,3 @@
-"""Comprehensive unit & integration tests for skydive."""
-
 from __future__ import annotations
 
 import asyncio
@@ -73,9 +71,6 @@ from skydive.telemetry import (
     SupabaseTelemetryClient,
 )
 
-# ---------------------------------------------------------------------------
-# Realistic synthetic Battlegrounds Power.log fixture
-# ---------------------------------------------------------------------------
 
 def _gs(body: str, src: str = "GameState.DebugPrintPower") -> str:
     return f"D 18:00:01.0000001 {src}() - {body}"
@@ -195,19 +190,12 @@ REALISTIC_POWER_LOG_PHASE2 = "\n".join(
 ) + "\n"
 
 
-# ---------------------------------------------------------------------------
-# 1. Power.log Parser, Cards & Tailer Tests
-# ---------------------------------------------------------------------------
-
-
 def test_cards_offline_and_local_cache(tmp_path: Path):
     db_default = CardDatabase(cache_path=tmp_path / "nonexistent.json")
     assert db_default.get_name("CFM_315") == "Alleycat"
-    # Unknown card falls back gracefully to card_id offline
     unknown = db_default.resolve("BG99_CUSTOM_XYZ")
     assert unknown.name == "BG99_CUSTOM_XYZ"
 
-    # Local HearthstoneJSON cache overrides/extends metadata
     cache_file = tmp_path / "cards.json"
     cache_file.write_text(
         json.dumps(
@@ -260,7 +248,6 @@ def test_power_log_full_lifecycle():
     assert "Divine Shield" in s1.shop[1].keywords
     assert s1.shop_frozen is True
 
-    # Feed buy, play, hide, combat, turn 2, and game over
     events2 = parser.feed_lines(REALISTIC_POWER_LOG_PHASE2.splitlines())
     event_kinds = [e.kind for e in events2]
     assert "combat_ended" in event_kinds
@@ -274,7 +261,7 @@ def test_power_log_full_lifecycle():
     assert len(s2.board) == 1
     assert s2.board[0].name == "Alleycat"
     assert "Reborn" in s2.board[0].keywords
-    assert len(s2.shop) == 0  # Sellemental was hidden to SETASIDE
+    assert len(s2.shop) == 0
     assert s2.last_opponent_damage_dealt == 6
     assert s2.last_player_damage_taken == 2
     assert s2.last_combat_hp_delta == 4
@@ -304,7 +291,6 @@ def test_power_log_discover_choices():
     assert len(parser.state.discover_options) == 2
     assert parser.state.discover_options[0].name == "Alleycat"
 
-    # Discover masks all other legal actions
     legal = generate_legal_actions(parser.state)
     assert len(legal) == 2
     assert all(a.action_type == "DISCOVER" for a in legal)
@@ -332,7 +318,6 @@ def test_power_log_discovery_and_tailer(tmp_path: Path):
     assert any(e.kind == "game_started" for e in events)
     assert tailer.state.phase == "recruiting"
 
-    # Append phase 2 incrementally
     with new_log.open("a", encoding="utf-8") as fh:
         fh.write(REALISTIC_POWER_LOG_PHASE2)
     events2 = tailer.poll_once()
@@ -349,11 +334,6 @@ def test_check_log_config_readonly(tmp_path: Path):
     assert res["power_section"] is True
     assert res["file_printing"] is True
     assert res["ready"] is True
-
-
-# ---------------------------------------------------------------------------
-# 2. State Prompt, Legal Actions & Strict Parser Tests
-# ---------------------------------------------------------------------------
 
 
 def test_legal_actions_prompt_budget_and_strict_parser():
@@ -441,10 +421,8 @@ def test_legal_actions_prompt_budget_and_strict_parser():
         "END_TURN",
     } <= action_types
     assert [a.action_id for a in actions] == list(range(len(actions)))
-    # Deterministic on repeated calls
     assert generate_legal_actions(state) == actions
 
-    # Prompt stays strictly <= 1200 tokens even with many verbose playbook rules
     long_rules = [
         f"Heuristic #{i}: prioritize tempo and triple efficiency on tavern tiers."
         for i in range(40)
@@ -453,7 +431,6 @@ def test_legal_actions_prompt_budget_and_strict_parser():
     total_tokens = sum(estimate_tokens(m["content"]) for m in messages)
     assert total_tokens <= 1200
 
-    # Strict parser tests
     ok = parse_decision(
         "<think>Buy Deck Swabbie for economy.</think>\n<action>0</action>", actions
     )
@@ -471,36 +448,26 @@ def test_legal_actions_prompt_budget_and_strict_parser():
     assert missing_tag.action_id is None
 
 
-# ---------------------------------------------------------------------------
-# 3. Coordinate Geometry, Bezier & Action Translation Tests
-# ---------------------------------------------------------------------------
-
-
 def test_board_geometry_centering_and_commands():
     geom = BoardGeometry(1280, 720)
-    # 1 minion is centered at x=640
     assert geom.board_slot(0, 1) == Point(640.0, 400.0)
-    # Symmetry for 2..7 minions
     for count in range(2, 8):
         left = geom.board_slot(0, count)
         right = geom.board_slot(count - 1, count)
         assert abs((left.x + right.x) / 2.0 - 640.0) < 1e-6
         assert left.x < right.x
         assert left.y == right.y == 400.0
-    # Hand slots strictly increasing left-to-right
     for count in range(2, 11):
         xs = [geom.hand_slot(i, count).x for i in range(count)]
         assert xs == sorted(xs)
         assert len(set(xs)) == count
 
-    # Bezier path endpoints match start/end exactly
     p0, p1 = Point(400.0, 265.0), Point(640.0, 620.0)
     pts = bezier_path(p0, p1, steps=16)
     assert len(pts) == 17
     assert pts[0] == p0
     assert pts[-1] == p1
 
-    # Action-to-command conversion across action types
     state = BattlegroundsState(
         turn=1,
         phase="recruiting",
@@ -518,13 +485,7 @@ def test_board_geometry_centering_and_commands():
         assert 0 <= cmds[0].y1 <= 720
 
 
-# ---------------------------------------------------------------------------
-# 4. Reward Shaping, Credit Assignment & Loss Compatibility Tests
-# ---------------------------------------------------------------------------
-
-
 def test_rewards_and_turn_bucket_group_ids():
-    # Placement reward table exact values
     assert PLACEMENT_REWARDS == {
         1: 1.0,
         2: 0.6,
@@ -539,13 +500,11 @@ def test_rewards_and_turn_bucket_group_ids():
     assert placement_reward(8) == -1.0
     assert placement_reward(None) == 0.0
 
-    # Combat HP clipping to [-0.3, +0.3]
     assert combat_hp_reward(30, 0) == pytest.approx(0.3)
     assert combat_hp_reward(0, 30) == pytest.approx(-0.3)
     assert combat_hp_reward(9, 3) == pytest.approx(0.3)
     assert combat_hp_reward(6, 3) == pytest.approx(3 / 15)
 
-    # Discounted credit assignment + wasted gold + truncation penalties
     steps = [
         StepOutcome("r1", turn=1, step_idx=0, action_type="BUY"),
         StepOutcome(
@@ -562,14 +521,10 @@ def test_rewards_and_turn_bucket_group_ids():
     )
     assert set(r_map) == {"r1", "r2", "r3", "r4"}
     assert r_map["r4"] == pytest.approx(1.0)
-    # r1 got discounted terminal (0.9^3 = 0.729) + combat win (+0.3)
     assert r_map["r1"] == pytest.approx(0.9**3 + 0.3, abs=1e-5)
-    # r2: discounted terminal (0.81) - combat loss (0.3) - wasted gold (0.06)
     assert r_map["r2"] == pytest.approx(0.9**2 - 0.3 - 0.06, abs=1e-5)
-    # r3 got discounted terminal (0.9) - truncation penalty (0.2)
     assert r_map["r3"] == pytest.approx(0.9 - 0.2, abs=1e-5)
 
-    # Turn-bucket `group` ids for archon's /v1/rl/groups advantage normalization
     turns = [1, 4, 5, 8, 9, 12]
     gids = build_turn_group_ids(turns)
     assert gids == ["bg:early", "bg:early", "bg:mid", "bg:mid", "bg:late", "bg:late"]
@@ -578,23 +533,16 @@ def test_rewards_and_turn_bucket_group_ids():
     assert turn_bucket(9) == "late"
 
 
-# ---------------------------------------------------------------------------
-# 5. PlaybookStore SQLite Tests
-# ---------------------------------------------------------------------------
-
-
 def test_playbook_store_cap_ema_and_retirement(tmp_path: Path):
     db = tmp_path / "playbook.sqlite3"
     store = PlaybookStore(db, max_active_rules=15)
 
-    # Adding 17 rules keeps active count capped at 15
     added = [store.add_rule(f"Rule #{i}", confidence=0.5 + i * 0.01) for i in range(17)]
     active = store.get_active_rules()
     assert len(active) == 15
     retired = store.list_rules(status="retired")
     assert len(retired) == 2
 
-    # Repeated 8th-place finishes automatically retire an underperforming rule
     target = added[-1]
     for _ in range(5):
         store.record_match_outcome([target.id], placement=8)
@@ -604,14 +552,8 @@ def test_playbook_store_cap_ema_and_retirement(tmp_path: Path):
     assert updated_target.win_delta < -0.5
     assert updated_target.status == "retired"
 
-    # Supabase row contract check
     row = updated_target.to_supabase_row()
     assert tuple(row.keys()) == TABLE_COLUMNS["bg_playbook_rules"]
-
-
-# ---------------------------------------------------------------------------
-# 6. VMHttpExecutor <-> scripts/bg_vm_executor.py Real Loopback HTTP Test
-# ---------------------------------------------------------------------------
 
 
 def test_vm_http_executor_loopback_roundtrip():
@@ -629,12 +571,10 @@ def test_vm_http_executor_loopback_roundtrip():
             assert health["ok"] is True
             assert health["backend"] == "mock"
 
-            # Wrong bearer token must be rejected (401)
             rejected = await bad.click(100, 200)
             assert rejected.ok is False
             assert "401" in (rejected.error or "")
 
-            # Valid click, drag, and screenshot succeed
             c_res = await good.click(465, 165)
             assert c_res.ok is True
             d_res = await good.drag(500, 265, 640, 620, duration_ms=150)
@@ -657,11 +597,6 @@ def test_vm_http_executor_loopback_roundtrip():
         thread.join(timeout=5)
 
 
-# ---------------------------------------------------------------------------
-# 7. BattlegroundsAgent Dry-Run Episode through Mock OpenAI Server
-# ---------------------------------------------------------------------------
-
-
 def _user_text_of(body: dict[str, Any]) -> str:
     raw_content = body["messages"][-1]["content"]
     if isinstance(raw_content, list):
@@ -674,7 +609,6 @@ def _user_text_of(body: dict[str, Any]) -> str:
 
 
 def _mock_decision_content(user_text: str) -> str:
-    # Pick PLAY if available, then BUY, otherwise END_TURN
     chosen_id = 0
     for line in user_text.splitlines():
         if line.startswith("[") and "] PLAY " in line:
@@ -760,16 +694,6 @@ def _start_mock_openai() -> tuple[ThreadingHTTPServer, threading.Thread, str]:
 
 
 class _FakeArchon:
-    """In-process stand-in for `archon serve --train`: OpenAI chat + `/v1/rl/*`.
-
-    Mirrors archon's recording rules (base weights, `x-archon-record: 0` and
-    other temperatures are not recorded; untagged requests are recorded under
-    their response id), rejects sampling penalties with HTTP 400, and takes a
-    synchronous "training step" every `groups_per_step` submitted groups.
-    `step_lag` holds that many extra groups queued before a step is taken, to
-    mimic archon training in the background while the agent keeps playing.
-    """
-
     def __init__(
         self,
         *,
@@ -1008,7 +932,6 @@ def test_battlegrounds_agent_dry_run_and_telemetry_contract(tmp_path: Path):
     srv, thread, base_url = _start_mock_openai()
     db_path = tmp_path / "bg_test.sqlite3"
 
-    # Capture mocked Supabase PostgREST payloads
     pushed_requests: list[tuple[str, str, dict[str, Any]]] = []
 
     def _mock_supabase_transport(request: httpx.Request) -> httpx.Response:
@@ -1049,7 +972,6 @@ def test_battlegrounds_agent_dry_run_and_telemetry_contract(tmp_path: Path):
             assert agent.last_match_summary.placement in range(1, 9)
             assert len(executor.history) == len(rewards)
 
-            # Verify training step payload too
             await telemetry.insert_training_step(
                 step=1,
                 policy_version="v1",
@@ -1066,7 +988,6 @@ def test_battlegrounds_agent_dry_run_and_telemetry_contract(tmp_path: Path):
                 peak_memory_gb=1.2,
             )
 
-            # Verify exact column contract & CHECK constraints for ALL 5 Supabase tables
             tables_seen: set[str] = set()
             for method, table, payload in pushed_requests:
                 assert method == "POST"
@@ -1096,7 +1017,6 @@ def test_battlegrounds_agent_dry_run_and_telemetry_contract(tmp_path: Path):
                 tables_seen.add(table)
             assert tables_seen == set(TABLE_COLUMNS.keys())
 
-            # Verify local SQLite WAL persistence matches
             assert len(telemetry.read_table("bg_agent_status")) == 1
             assert len(telemetry.read_table("bg_matches")) == 1
             assert len(telemetry.read_table("bg_turns")) == len(rewards)
@@ -1162,7 +1082,6 @@ def test_telemetry_enforces_supabase_check_constraints(tmp_path: Path):
             http_client=mock_http,
         )
         try:
-            # Explicit defensive mappings + all canonical phases + unknown fallbacks
             phase_cases = [
                 ("offline", False, "offline"),
                 ("matching", True, "matching"),
@@ -1190,7 +1109,6 @@ def test_telemetry_enforces_supabase_check_constraints(tmp_path: Path):
                 assert row["phase"] == expected_phase
                 assert row["phase"] in expected_phases
 
-            # Defensive algorithm mapping (drgrpo -> dr_grpo) + all canonical names
             algo_cases = [
                 (1, "grpo", "grpo"),
                 (2, "dr_grpo", "dr_grpo"),
@@ -1234,7 +1152,6 @@ def test_telemetry_enforces_supabase_check_constraints(tmp_path: Path):
                     peak_memory_gb=1.0,
                 )
 
-            # Verify every remote HTTP payload satisfied Supabase CHECK constraints
             status_payloads = [
                 p for tbl, p in pushed_requests if tbl == "bg_agent_status"
             ]
@@ -1246,7 +1163,6 @@ def test_telemetry_enforces_supabase_check_constraints(tmp_path: Path):
             assert all(p["phase"] in expected_phases for p in status_payloads)
             assert all(p["algorithm"] in expected_algorithms for p in step_payloads)
 
-            # Verify local SQLite rows also match
             sqlite_steps = client.read_table("bg_training_steps")
             assert {r["algorithm"] for r in sqlite_steps} == expected_algorithms
             sqlite_status = client.read_table("bg_agent_status")
@@ -1280,7 +1196,6 @@ def test_telemetry_postgres_strict_type_coercions_and_error_detail(
             http_client=mock_http,
         )
         try:
-            # 1. bg_agent_status coercions
             status_1 = await client.upsert_agent_status(
                 phase="recruiting",
                 is_live=True,
@@ -1338,7 +1253,6 @@ def test_telemetry_postgres_strict_type_coercions_and_error_detail(
             assert status_3["stream_youtube_id"] == "dQw4w9WgXcQ"
             assert status_3["uptime_seconds"] == 42
 
-            # 2. bg_matches coercions
             match_none = await client.upsert_match(
                 match_id="m-none",
                 started_at="2026-12-18T00:00:00+00:00",
@@ -1365,7 +1279,6 @@ def test_telemetry_postgres_strict_type_coercions_and_error_detail(
             )
             assert match_named["hero_name"] == "The Lich King"
 
-            # 3. bg_turns coercions + upsert=False
             turn_defaults = await client.insert_turn(
                 match_id="m-none",
                 turn=1,
@@ -1426,7 +1339,6 @@ def test_telemetry_postgres_strict_type_coercions_and_error_detail(
             )
             assert turn_dict["action_probs"] == probs_dict
 
-            # 4. bg_training_steps precision rounding
             train_row = await client.insert_training_step(
                 step=1,
                 policy_version="v1",
@@ -1448,7 +1360,6 @@ def test_telemetry_postgres_strict_type_coercions_and_error_detail(
             assert train_row["duration_seconds"] == 12.35
             assert train_row["peak_memory_gb"] == 9.88
 
-            # Verify wire JSON types & Prefer header for bg_turns (upsert=False)
             turn_reqs = [c for c in captured if c[1] == "bg_turns"]
             assert len(turn_reqs) == 3
             for method, _table, body, prefer in turn_reqs:
@@ -1468,7 +1379,6 @@ def test_telemetry_postgres_strict_type_coercions_and_error_detail(
                 assert not isinstance(body["mmr"], bool)
                 assert body["current_board"] is not None
 
-            # Verify SQLite readback preserves integer types for uptime & latency
             sqlite_status = client.read_table("bg_agent_status")[0]
             assert isinstance(sqlite_status["uptime_seconds"], int)
             assert isinstance(sqlite_status["mmr"], int)
@@ -1478,7 +1388,6 @@ def test_telemetry_postgres_strict_type_coercions_and_error_detail(
             await client.aclose()
             await mock_http.aclose()
 
-        # 5. PostgREST >= 400 error visibility includes resp.text[:300]
         long_pg_error = (
             '{"code":"22P02","details":null,"hint":null,'
             '"message":"invalid input syntax for type bigint: \\"12.34\\" '
@@ -1552,7 +1461,6 @@ def test_agent_upserts_bg_matches_before_bg_turns_fk(tmp_path: Path):
             http_client=mock_http,
         )
         try:
-            # 1. Dry-run interactive simulator path
             agent_sim = BattlegroundsAgent(
                 executor=DryRunExecutor(),
                 telemetry=telemetry,
@@ -1566,7 +1474,6 @@ def test_agent_upserts_bg_matches_before_bg_turns_fk(tmp_path: Path):
             assert agent_sim.last_match_summary is not None
             sim_match_id = agent_sim.last_match_summary.match_id
 
-            # 2. Dry-run Power.log replay path
             agent_replay = BattlegroundsAgent(
                 executor=DryRunExecutor(),
                 telemetry=telemetry,
@@ -1584,7 +1491,6 @@ def test_agent_upserts_bg_matches_before_bg_turns_fk(tmp_path: Path):
                 api_key="test-key",
             )
 
-            # 3. Live tailer path
             log_dir = tmp_path / "live_logs" / "Hearthstone_2026_12_18_21_00_00"
             log_dir.mkdir(parents=True)
             power_log = log_dir / "Power.log"
@@ -1594,7 +1500,6 @@ def test_agent_upserts_bg_matches_before_bg_turns_fk(tmp_path: Path):
             class _LiveExecutor(DryRunExecutor):
                 async def execute_action(self, action: Any, state: Any) -> Any:
                     res = await super().execute_action(action, state)
-                    # Advance game to game_over after the first action
                     if len(self.history) == 1:
                         with power_log.open("a", encoding="utf-8") as fh:
                             fh.write(REALISTIC_POWER_LOG_PHASE2)
@@ -1615,11 +1520,8 @@ def test_agent_upserts_bg_matches_before_bg_turns_fk(tmp_path: Path):
             assert agent_live.last_match_summary is not None
             live_match_id = agent_live.last_match_summary.match_id
 
-            # Zero FK violations across all 3 paths
             assert telemetry.remote_errors == []
 
-            # For every match_id, first bg_matches upsert must precede first bg_turns
-            # insert, and a final bg_matches upsert must populate ended_at.
             for mid in (sim_match_id, "bg-replay-fk-test", live_match_id):
                 match_indices = [
                     i
@@ -1646,11 +1548,6 @@ def test_agent_upserts_bg_matches_before_bg_turns_fk(tmp_path: Path):
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=5)
-
-
-# ---------------------------------------------------------------------------
-# 8. Online RL Runner Dry-Run Cycle & Step 0 Smoke Check Tests
-# ---------------------------------------------------------------------------
 
 
 def test_online_rl_runner_dry_run_against_fake_archon(
@@ -1720,8 +1617,6 @@ def test_online_rl_runner_dry_run_against_fake_archon(
         assert summary["policy_version"] == 1
         assert len(played) == 3
 
-        # One /v1/rl/groups submission per match: ids == the match's response
-        # ids, rewards == the agent's rewards, groups == turn buckets
         assert len(fake.submissions) == 3
         for submission, (rewards, ms) in zip(fake.submissions, played):
             assert submission["task"] == "battlegrounds"
@@ -1736,8 +1631,6 @@ def test_online_rl_runner_dry_run_against_fake_archon(
         assert all_groups <= {"bg:early", "bg:mid", "bg:late"}
         assert {"bg:early", "bg:mid"} <= all_groups
 
-        # Every policy call is a recorded, untagged request at the train
-        # temperature with no sampling penalties; all were submitted
         policy = fake.policy_requests()
         assert len(policy) == summary["episodes_submitted"]
         assert {c["id"] for c in policy} == {
@@ -1759,7 +1652,6 @@ def test_online_rl_runner_dry_run_against_fake_archon(
         assert fake.open == set()
         assert fake.discarded_ids() == []
 
-    # groups_per_step=2 -> 3 matches made 1 training step, logged once
     assert len(summary["training_steps"]) == 1
     step = summary["training_steps"][0]
     assert step["step"] == 1
@@ -1774,7 +1666,6 @@ def test_online_rl_runner_dry_run_against_fake_archon(
         fake.submissions[1]["episodes"]
     )
 
-    # Verify persisted shutdown status uses 'offline' (never 'stopped')
     telemetry = SupabaseTelemetryClient(tmp_path / "bg_run" / "battlegrounds.sqlite3")
     status_rows = telemetry.read_table("bg_agent_status")
     assert len(status_rows) == 1
@@ -1785,7 +1676,6 @@ def test_online_rl_runner_dry_run_against_fake_archon(
     assert len(step_rows) == 1
     assert step_rows[0]["algorithm"] == "dr_grpo"
 
-    # --dataset-dir records each match under archon's live policy version
     episodes_jsonl = read_jsonl_records(tmp_path / "custom_sft_ds" / "episodes.jsonl")
     assert [e["policy_version"] for e in episodes_jsonl] == ["v0", "v0", "v1"]
 
@@ -1864,7 +1754,7 @@ def test_archon_client_request_shape_auth_and_errors():
                 await client.submit_group([{"id": "nan", "reward": float("nan")}])
         finally:
             await client.aclose()
-            assert not http.is_closed  # a caller-provided client is not closed
+            assert not http.is_closed
             await http.aclose()
 
     asyncio.run(_run())
@@ -1887,7 +1777,6 @@ def test_archon_client_request_shape_auth_and_errors():
     }
     assert json.loads(seen[3].content) == {"ids": ["a", "b"]}
 
-    # No api key -> no Authorization header
     def _no_auth(request: httpx.Request) -> httpx.Response:
         assert "authorization" not in request.headers
         return httpx.Response(200, json={"version": 0, "steps": 0})
@@ -1922,12 +1811,10 @@ def test_smoke_check_readonly(tmp_path: Path):
     assert "accessibility_trusted" in report
     assert "hearthstone_window" in report
     assert isinstance(report["hearthstone_window"]["found"], bool)
-    # Read-only guarantee: log.config untouched
     assert fake_cfg.read_text(encoding="utf-8") == "[Power]\nFilePrinting=True\n"
     assert report["archon"]["error"] == "skipped"
     assert "mlx_vlm" not in report and "torch" not in report["python_stack"]["modules"]
 
-    # Archon probe: GET /health + /v1/models (with auth)
     with _FakeArchon(api_key="k") as fake:
         probed = run_smoke_check(
             hs_path=fake_hs,
@@ -1953,11 +1840,6 @@ def test_smoke_check_readonly(tmp_path: Path):
         assert "HTTP 401" in bad_key["archon"]["error"]
     unreachable = _check_archon("http://127.0.0.1:9", None)
     assert unreachable["healthy"] is False and unreachable["error"]
-
-
-# ---------------------------------------------------------------------------
-# 9. Dynamic Hearthstone Window Detection, Accessibility & Multi-Dir Logs
-# ---------------------------------------------------------------------------
 
 
 class _MockQuartz:
@@ -2020,19 +1902,16 @@ def test_detect_hearthstone_window_bounds_and_accessibility(
     monkeypatch: pytest.MonkeyPatch,
 ):
     noise_and_real_windows = [
-        # System menu bar / Window Server noise
         {
             "kCGWindowLayer": 2147483630,
             "kCGWindowOwnerName": "Window Server",
             "kCGWindowBounds": {"X": 0.0, "Y": 0.0, "Width": 2560.0, "Height": 1440.0},
         },
-        # Another app at layer 0 (larger than Hearthstone, must be ignored)
         {
             "kCGWindowLayer": 0,
             "kCGWindowOwnerName": "Finder",
             "kCGWindowBounds": {"X": 0.0, "Y": 25.0, "Width": 2000.0, "Height": 1200.0},
         },
-        # Hearthstone non-zero layer overlay (must be ignored)
         {
             "kCGWindowLayer": 25,
             "kCGWindowOwnerName": "Hearthstone",
@@ -2043,19 +1922,16 @@ def test_detect_hearthstone_window_bounds_and_accessibility(
                 "Height": 1080.0,
             },
         },
-        # Hearthstone tiny popup below 400x300 threshold (must be ignored)
         {
             "kCGWindowLayer": 0,
             "kCGWindowOwnerName": "Hearthstone",
             "kCGWindowBounds": {"X": 50.0, "Y": 50.0, "Width": 320.0, "Height": 200.0},
         },
-        # Smaller valid Hearthstone helper window
         {
             "kCGWindowLayer": 0,
             "kCGWindowOwnerName": "Hearthstone",
             "kCGWindowBounds": {"X": 40.0, "Y": 60.0, "Width": 640.0, "Height": 480.0},
         },
-        # Real observed Mac Mini windowed Hearthstone bounds
         {
             "kCGWindowLayer": 0,
             "kCGWindowOwnerName": "Hearthstone",
@@ -2071,11 +1947,10 @@ def test_detect_hearthstone_window_bounds_and_accessibility(
     geom = detect_hearthstone_window_bounds(_MockQuartz(noise_and_real_windows))
     assert geom is not None
     assert geom.width == 1428.0
-    assert geom.height == 963.0  # 991.0 - 28.0 titlebar
+    assert geom.height == 963.0
     assert geom.offset_x == 288.0
-    assert geom.offset_y == 175.0  # 147.0 + 28.0 titlebar
+    assert geom.offset_y == 175.0
 
-    # Fullscreen window at y == 0 skips titlebar subtraction
     fullscreen_q = _MockQuartz(
         [
             {
@@ -2097,7 +1972,6 @@ def test_detect_hearthstone_window_bounds_and_accessibility(
     assert fs_geom.offset_x == 0.0
     assert fs_geom.offset_y == 0.0
 
-    # Localized Chinese owner name matches
     cn_q = _MockQuartz(
         [
             {
@@ -2119,7 +1993,6 @@ def test_detect_hearthstone_window_bounds_and_accessibility(
     assert cn_geom.offset_x == 100.0
     assert cn_geom.offset_y == 108.0
 
-    # No matching window returns None
     assert (
         detect_hearthstone_window_bounds(
             _MockQuartz(
@@ -2140,7 +2013,6 @@ def test_detect_hearthstone_window_bounds_and_accessibility(
         is None
     )
 
-    # Accessibility check returns None on non-macOS
     monkeypatch.setattr("skydive.executor.sys.platform", "linux")
     assert check_accessibility_trusted() is None
 
@@ -2158,7 +2030,6 @@ def test_detect_hearthstone_window_info_offscreen_fallback():
         },
     }
 
-    # 1. On-screen window reports on_screen=True and stops after OnScreenOnly
     onscreen_q = _MockQuartz(windows=[hs_win], all_windows=[hs_win])
     info_on = detect_hearthstone_window_info(onscreen_q)
     assert info_on is not None
@@ -2172,7 +2043,6 @@ def test_detect_hearthstone_window_info_offscreen_fallback():
     }
     assert onscreen_q.window_list_calls == [_MockQuartz.kCGWindowListOptionOnScreenOnly]
 
-    # 2. Off-screen (another Space): OnScreenOnly returns [], falls back to All
     offscreen_q = _MockQuartz(windows=[], all_windows=[hs_win])
     info_off = detect_hearthstone_window_info(offscreen_q)
     assert info_off is not None
@@ -2188,7 +2058,6 @@ def test_detect_hearthstone_window_info_offscreen_fallback():
         _MockQuartz.kCGWindowListOptionOnScreenOnly,
         _MockQuartz.kCGWindowListOptionAll,
     ]
-    # detect_hearthstone_window_bounds also succeeds via the same fallback
     offscreen_bounds = detect_hearthstone_window_bounds(
         _MockQuartz(
             windows=[
@@ -2210,7 +2079,6 @@ def test_detect_hearthstone_window_info_offscreen_fallback():
     assert offscreen_bounds.width == 1428.0
     assert offscreen_bounds.height == 963.0
 
-    # 3. Absent from both OnScreenOnly and All -> returns None
     empty_q = _MockQuartz(windows=[], all_windows=[])
     assert detect_hearthstone_window_info(empty_q) is None
     assert empty_q.window_list_calls == [
@@ -2254,8 +2122,6 @@ def test_bg_vm_executor_screencapture_uses_temp_files_and_fallback(
         },
     }
 
-    # Build a PointerBackend operating in quartz mode (without CGWindowListCreateImage
-    # so _capture_live_jpeg exercises step 2 and step 3 screencapture paths)
     backend = bg_vm.PointerBackend(mock=True)
     backend.mock = False
     backend._quartz = _MockQuartz(windows=[], all_windows=[hs_win])
@@ -2283,14 +2149,12 @@ def test_bg_vm_executor_screencapture_uses_temp_files_and_fallback(
 
     monkeypatch.setattr(bg_vm.subprocess, "run", _fake_run)
 
-    # 1. screenshot() uses a .png temp file, returns bytes, and cleans up the file
     shot = backend.screenshot()
     assert shot == png_bytes
     assert len(recorded_cmds) == 1
     assert recorded_cmds[0][:4] == ["screencapture", "-x", "-t", "png"]
     assert not temp_paths_seen[-1].exists()
 
-    # 2. capture_frame() finds off-screen window and captures via -l <wid> temp .jpg
     recorded_cmds.clear()
     temp_paths_seen.clear()
     frame_ok = backend.capture_frame(width=160, height=90, quality=75)
@@ -2307,7 +2171,6 @@ def test_bg_vm_executor_screencapture_uses_temp_files_and_fallback(
     ]
     assert all(not p.exists() for p in temp_paths_seen)
 
-    # 3. Non-zero window capture (-l <wid>) falls through to full-display step 3
     recorded_cmds.clear()
     temp_paths_seen.clear()
     fail_window_capture = True
@@ -2319,7 +2182,6 @@ def test_bg_vm_executor_screencapture_uses_temp_files_and_fallback(
     assert all("-" not in c for c in recorded_cmds)
     assert all(not p.exists() for p in temp_paths_seen)
 
-    # 4. Also verify LocalMacExecutor.screenshot() & capture_frame() never pass "-"
     local_cmds: list[list[str]] = []
     local_tmp_paths: list[Path] = []
 
@@ -2340,7 +2202,7 @@ def test_bg_vm_executor_screencapture_uses_temp_files_and_fallback(
         assert out_path.exists()
         local_tmp_paths.append(out_path)
         if "-l" in cmd:
-            return _FakeAsyncProc(1)  # force fallback to full-display screenshot()
+            return _FakeAsyncProc(1)
         out_path.write_bytes(png_bytes)
         return _FakeAsyncProc(0)
 
@@ -2394,7 +2256,6 @@ def test_local_mac_executor_auto_geometry_refresh_and_health(
     )
 
     async def _run():
-        # 1. Default geometry=None -> auto_detect_window=True
         executor = LocalMacExecutor(min_jitter_ms=0, max_jitter_ms=0)
         assert executor.auto_detect_window is True
         monkeypatch.setattr(executor, "_import_quartz", lambda: mock_quartz)
@@ -2423,7 +2284,6 @@ def test_local_mac_executor_auto_geometry_refresh_and_health(
         ]
         assert mouse_downs[-1] == (expected_pt.x, expected_pt.y)
 
-        # 2. Moving the window updates geometry dynamically on the next action
         mock_quartz.windows = [
             {
                 "kCGWindowLayer": 0,
@@ -2445,7 +2305,6 @@ def test_local_mac_executor_auto_geometry_refresh_and_health(
             "offset_y": 78.0,
         }
 
-        # 3. Explicit geometry -> auto_detect_window=False (geometry stays pinned)
         fixed_geom = BoardGeometry(1600.0, 900.0, 10.0, 20.0)
         fixed_exec = LocalMacExecutor(
             geometry=fixed_geom, min_jitter_ms=0, max_jitter_ms=0
@@ -2464,7 +2323,6 @@ def test_local_mac_executor_auto_geometry_refresh_and_health(
 def test_discover_default_power_log_multi_dir_and_tailer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
-    # Verify default fallback list includes the two /Volumes/workspace paths
     assert Path("/Volumes/workspace/Hearthstone/Logs") in DEFAULT_POWER_LOG_DIRS
     assert Path("/Volumes/workspace/Game/Hearthstone/Logs") in DEFAULT_POWER_LOG_DIRS
 
@@ -2488,12 +2346,10 @@ def test_discover_default_power_log_multi_dir_and_tailer(
     log_ws.write_text(REALISTIC_POWER_LOG, encoding="utf-8")
     os.utime(log_ws, (3000, 3000))
 
-    # Picks newest by mtime across all existing directories
     assert (
         discover_default_power_log([dir_missing, dir_home, dir_ws, dir_game]) == log_ws
     )
 
-    # Monkeypatch DEFAULT_POWER_LOG_DIRS to test Tailer & smoke check defaults
     monkeypatch.setattr(
         "skydive.power_log.DEFAULT_POWER_LOG_DIRS",
         (dir_home, dir_ws, dir_game),
@@ -2501,18 +2357,15 @@ def test_discover_default_power_log_multi_dir_and_tailer(
     assert discover_default_power_log() == log_ws
     assert discover_latest_power_log(None) == log_ws
 
-    # PowerLogTailer(None) uses discover_default_power_log()
     tailer_default = PowerLogTailer(None)
     assert tailer_default.current_log_path() == log_ws
     events = tailer_default.poll_once()
     assert any(e.kind == "game_started" for e in events)
     assert tailer_default.state.phase == "recruiting"
 
-    # Explicit watch_path continues to watch only the specified directory
     tailer_explicit = PowerLogTailer(dir_home)
     assert tailer_explicit.current_log_path() == log_home
 
-    # bg_smoke_check uses discover_default_power_log() when power_log_dir is None
     monkeypatch.setattr(
         "scripts.bg_smoke_check.check_accessibility_trusted", lambda: True
     )
@@ -2541,11 +2394,6 @@ def test_discover_default_power_log_multi_dir_and_tailer(
     out = capsys.readouterr().out
     assert "Accessibility trust" in out
     assert "1428x963 at (288, 175)" in out
-
-
-# ---------------------------------------------------------------------------
-# 10. Open-Skydive Phase 1 + Phase 2: Full-Duplex, BGExecutor.app & Multimodal
-# ---------------------------------------------------------------------------
 
 
 def _solid_jpeg(
@@ -2598,43 +2446,37 @@ def test_frame_diff_gate_and_rolling_buffer():
         max_idle_interval_s=4.0,
     )
     f_dark = _solid_jpeg((30, 30, 30))
-    f_slight = _solid_jpeg((45, 45, 45))  # ~15/255 = 0.059 (>= 0.025, < 0.12)
-    f_bright = _solid_jpeg((230, 230, 230))  # ~185/255 = 0.725 (>= 0.12 -> scene_cut)
+    f_slight = _solid_jpeg((45, 45, 45))
+    f_bright = _solid_jpeg((230, 230, 230))
 
-    # Initial frame is always accepted, not a scene cut
     r0 = gate.evaluate(f_dark, timestamp=10.0)
     assert r0.accepted is True
     assert r0.scene_cut is False
     assert r0.reason == "initial"
 
-    # Identical frame within idle window is skipped
     r1 = gate.evaluate(f_dark, timestamp=10.5)
     assert r1.accepted is False
     assert r1.scene_cut is False
     assert r1.reason == "static"
     assert r1.diff < 0.005
 
-    # Moderate visual motion accepted without scene-cut interrupt
     r2 = gate.evaluate(f_slight, timestamp=11.0)
     assert r2.accepted is True
     assert r2.scene_cut is False
     assert r2.reason == "motion"
     assert 0.025 <= r2.diff < 0.12
 
-    # Sudden major scene transition triggers scene_cut interrupt!
     r3 = gate.evaluate(f_bright, timestamp=11.4)
     assert r3.accepted is True
     assert r3.scene_cut is True
     assert r3.reason == "scene_cut"
     assert r3.diff >= 0.12
 
-    # Static frame after max_idle_interval_s is force-accepted
     r4 = gate.evaluate(f_bright, timestamp=16.0)
     assert r4.accepted is True
     assert r4.scene_cut is False
     assert r4.reason == "max_idle"
 
-    # RollingFrameBuffer caps at max_frames=2
     buf = RollingFrameBuffer(max_frames=2)
     for i, data in enumerate((f_dark, f_slight, f_bright)):
         buf.push(
@@ -2683,11 +2525,9 @@ def test_visual_ui_grounding_parser_and_overlay():
     assert wait.kind == "wait"
     assert ui_action_to_overlay(wait) is None
 
-    # Comma-separated coords work cleanly
     comma = parse_ui_action("<ui_action>CLICK 0.25, 0.75</ui_action>")
     assert comma.valid is True and comma.x1 == 0.25 and comma.y1 == 0.75
 
-    # Reject out-of-range, missing tag, unknown verb, and wrong arg counts
     assert parse_ui_action("<ui_action>CLICK 1.25 0.5</ui_action>").valid is False
     assert (
         parse_ui_action("<ui_action>DRAG -0.1 0.2 0.3 0.4</ui_action>").valid is False
@@ -2701,7 +2541,7 @@ def test_duplex_stream_controller_decoupled_perception_and_barge_in():
     from skydive.duplex import DuplexStreamController, FrameDiffGate
 
     f_a = _solid_jpeg((20, 20, 20))
-    f_b = _solid_jpeg((240, 240, 240))  # huge jump -> scene cut
+    f_b = _solid_jpeg((240, 240, 240))
     frames = [f_a, f_a, f_b, f_b, f_b]
 
     def _provider(_w: int, _h: int, _q: int, step: int) -> bytes:
@@ -2725,10 +2565,7 @@ def test_duplex_stream_controller_decoupled_perception_and_barge_in():
             on_decision=_on_decision,
         )
         async with controller:
-            # First frame captured
             await asyncio.sleep(0.03)
-            # Launch a long-running drag; the perception loop hits f_b scene cut and
-            # fires Barge-In interrupt while drag is in-flight!
             async with controller.action_guard():
                 res = await executor.drag(300.0, 260.0, 640.0, 620.0)
             assert res.ok is True
@@ -2759,7 +2596,6 @@ def test_bg_executor_app_bundle_and_daemon_frame_interrupt(tmp_path: Path):
         build_bg_executor_app,
     )
 
-    # 1. Build standalone BGExecutor.app bundle in tmp_path
 
     app_out = tmp_path / "BGExecutor.app"
     log_path = tmp_path / "bg-executor.log"
@@ -2800,7 +2636,6 @@ def test_bg_executor_app_bundle_and_daemon_frame_interrupt(tmp_path: Path):
                 )
                 assert verify_proc.returncode == 0, verify_proc.stderr
 
-    # Verify Objective-C Cocoa menu-bar host template uses NSTask + native TCC prompts
     objc_src = _render_objc_cocoa_host(
         python_path="/usr/bin/python3",
         script_path="/tmp/bg_vm_executor.py",
@@ -2826,7 +2661,6 @@ def test_bg_executor_app_bundle_and_daemon_frame_interrupt(tmp_path: Path):
     assert "NSScreenCaptureUsageDescription" in plist
     assert "NSAppleEventsUsageDescription" in plist
 
-    # Also verify shell-stub fallback builds cleanly
     shell_app = tmp_path / "BGExecutorShell.app"
     built_shell = build_bg_executor_app(shell_app, use_shell_stub=True, codesign=False)
     assert built_shell["is_macho"] is False
@@ -2835,7 +2669,6 @@ def test_bg_executor_app_bundle_and_daemon_frame_interrupt(tmp_path: Path):
         encoding="utf-8"
     ).startswith("#!/bin/sh")
 
-    # Verify bg_vm_executor.py enables SO_REUSEADDR for clean restarts
     assert VMExecutorHTTPServer.allow_reuse_address is True
     rebind_srv1 = create_vm_server("127.0.0.1", 0, mock=True)
     rebind_port = rebind_srv1.server_address[1]
@@ -2846,7 +2679,6 @@ def test_bg_executor_app_bundle_and_daemon_frame_interrupt(tmp_path: Path):
     finally:
         rebind_srv2.server_close()
 
-    # 2. Test bg_vm_executor.py /health, /frame, /drag & /interrupt over loopback
     token = "skydive-secret"
     server = create_vm_server(
         "127.0.0.1", 0, token=token, mock=True, mock_step_delay_s=0.03
@@ -2867,7 +2699,6 @@ def test_bg_executor_app_bundle_and_daemon_frame_interrupt(tmp_path: Path):
             assert "hearthstone_window" in health
             assert "active_action_id" in health
 
-            # /frame returns 640x360 JPEG + bounds + latency
             frame = await good.capture_frame(width=640, height=360, quality=70)
             assert frame is not None
             assert frame.width == 640 and frame.height == 360
@@ -2875,7 +2706,6 @@ def test_bg_executor_app_bundle_and_daemon_frame_interrupt(tmp_path: Path):
             with Image.open(io.BytesIO(frame.jpeg_bytes)) as img:
                 assert img.size == (640, 360)
 
-            # Raw /frame auth check
             async with httpx.AsyncClient(
                 base_url=f"http://127.0.0.1:{port}", trust_env=False
             ) as raw_http:
@@ -2890,7 +2720,6 @@ def test_bg_executor_app_bundle_and_daemon_frame_interrupt(tmp_path: Path):
                 assert body["width"] == 320 and body["height"] == 180
                 assert len(base64.b64decode(body["image_b64"])) > 100
 
-            # Start slow drag and abort mid-flight via POST /interrupt
             drag_task = asyncio.create_task(
                 good.drag(400.0, 265.0, 640.0, 620.0, duration_ms=400)
             )
@@ -2926,7 +2755,6 @@ def test_bg_executor_app_non_macos_c_stub_fallback(
 
     from scripts.build_bg_executor_app import build_bg_executor_app
 
-    # Simulate non-darwin environment: skips Cocoa ObjC compile and falls back
     monkeypatch.setattr("scripts.build_bg_executor_app.sys.platform", "linux")
     fallback_app = tmp_path / "BGExecutorFallback.app"
     built = build_bg_executor_app(fallback_app, codesign=False)
@@ -2957,7 +2785,6 @@ def test_multimodal_messages_duplex_hud_and_drgrpo_runner(tmp_path: Path):
             if isinstance(block, dict) and block.get("type") == "image_url"
         ]
 
-    # 1. Multimodal prompt builders emit OpenAI image_url blocks archon accepts
     jpeg = _solid_jpeg((110, 140, 190))
     data_url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
     hybrid_msgs = build_hybrid_multimodal_prompt(
@@ -2972,7 +2799,6 @@ def test_multimodal_messages_duplex_hud_and_drgrpo_runner(tmp_path: Path):
     visual_msgs = build_visual_ui_prompt(data_url, phase="lobby")
     assert _image_urls(visual_msgs) == [data_url]
 
-    # 2. Multimodal-aware fake archon for a --duplex --multimodal-train dry-run
     received_image_requests: list[str] = []
 
     def _responder(body: dict[str, Any]) -> str:
@@ -3015,14 +2841,12 @@ def test_multimodal_messages_duplex_hud_and_drgrpo_runner(tmp_path: Path):
         assert all(
             url.startswith("data:image/jpeg;base64,") for url in received_image_requests
         )
-        # Hybrid (image + log) policy calls are recorded and submitted
         submitted = {e["id"] for e in fake.submissions[0]["episodes"]}
         policy = fake.policy_requests()
         assert submitted == {c["id"] for c in policy}
         assert all(_image_urls(c["body"]["messages"]) for c in policy)
         assert fake.open == set()
 
-        # Verify zero-migration duplex + overlay HUD schema in SQLite bg_turns
         telemetry = SupabaseTelemetryClient(
             tmp_path / "mm_run" / "battlegrounds.sqlite3"
         )
@@ -3035,7 +2859,6 @@ def test_multimodal_messages_duplex_hud_and_drgrpo_runner(tmp_path: Path):
             assert snap["duplex"]["multimodal_train"] is True
             assert snap["duplex"]["visual_mode"] == "hybrid"
 
-        # Verify Visual UI Grounding step executes pixel-mapped click + HUD overlay
         from openai import AsyncOpenAI
 
         from skydive.duplex import DuplexStreamController
@@ -3061,8 +2884,8 @@ def test_multimodal_messages_duplex_hud_and_drgrpo_runner(tmp_path: Path):
                 assert len(exec_dry.history) == 1
                 cmd = exec_dry.history[0]
                 assert cmd.kind == "click"
-                assert cmd.x1 == pytest.approx(600.0)  # 100 + 0.50 * 1000
-                assert cmd.y1 == pytest.approx(410.0)  # 50 + 0.72 * 500
+                assert cmd.x1 == pytest.approx(600.0)
+                assert cmd.y1 == pytest.approx(410.0)
                 duplex_meta = ctrl.telemetry_dict(
                     multimodal_train=True, visual_mode="visual"
                 )
@@ -3079,7 +2902,6 @@ def test_multimodal_messages_duplex_hud_and_drgrpo_runner(tmp_path: Path):
         assert "repetition_penalty" not in ui_call["body"]
         assert fake.rejected == []
 
-        # Verify bg_agent_status.current_board carries duplex + overlay on steps
         status_boards: list[dict[str, Any]] = []
 
         def _capture_status_transport(request: httpx.Request) -> httpx.Response:
@@ -3124,18 +2946,12 @@ def test_multimodal_messages_duplex_hud_and_drgrpo_runner(tmp_path: Path):
                 _assert_valid_duplex_overlay(board["duplex"])
 
 
-# ---------------------------------------------------------------------------
-# 11. Live Power.log from_end, Duplex Visual UI Lobby/GameOver & Native Bridge
-# ---------------------------------------------------------------------------
-
-
 def test_native_pointer_bridge_client_and_backend(monkeypatch: pytest.MonkeyPatch):
     import socket
     import tempfile
 
     import scripts.bg_vm_executor as bg_vm
 
-    # Keep AF_UNIX path well below macOS's 104-byte sun_path limit.
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="bg-bridge-") as sock_dir:
         sock_path = Path(sock_dir) / "native.sock"
         recorded_requests: list[dict[str, Any]] = []
@@ -3193,7 +3009,6 @@ def test_native_pointer_bridge_client_and_backend(monkeypatch: pytest.MonkeyPatc
         accept_thread.start()
 
         try:
-            # 1. Unset / missing socket env returns None
             monkeypatch.delenv("BG_NATIVE_POINTER_SOCK", raising=False)
             assert bg_vm.NativePointerBridgeClient.from_env() is None
             monkeypatch.setenv(
@@ -3201,7 +3016,6 @@ def test_native_pointer_bridge_client_and_backend(monkeypatch: pytest.MonkeyPatc
             )
             assert bg_vm.NativePointerBridgeClient.from_env() is None
 
-            # 2. Point env to live mock AF_UNIX bridge & verify reconnect resilience
             monkeypatch.setenv("BG_NATIVE_POINTER_SOCK", str(sock_path))
             client = bg_vm.NativePointerBridgeClient.from_env()
             assert client is not None
@@ -3212,16 +3026,14 @@ def test_native_pointer_bridge_client_and_backend(monkeypatch: pytest.MonkeyPatc
                 "accessibility_trusted": True,
                 "screen_recording_ready": True,
             }
-            # Server closed after first reply; second call must reconnect cleanly
             h2 = client.health()
             assert h2["ok"] is True
             client.close()
 
-            # 3. PointerBackend uses native-cocoa-bridge even if local AX check is False
             monkeypatch.setattr(bg_vm, "check_accessibility_trusted", lambda: False)
             monkeypatch.setattr(bg_vm, "check_screen_recording_ready", lambda: False)
             backend = bg_vm.PointerBackend(mock=False)
-            backend._quartz = None  # Force pure native-cocoa-bridge path
+            backend._quartz = None
             try:
                 assert backend.backend_name == "native-cocoa-bridge"
                 health = backend.health_info()
@@ -3230,7 +3042,6 @@ def test_native_pointer_bridge_client_and_backend(monkeypatch: pytest.MonkeyPatc
                 assert health["accessibility_trusted"] is True
                 assert health["screen_recording_ready"] is True
 
-                # Click over native bridge: moves + down + up
                 recorded_requests.clear()
                 click_res = backend.click(412.5, 518.0, label="Play", step_delay_ms=0.0)
                 assert click_res["ok"] is True
@@ -3245,7 +3056,6 @@ def test_native_pointer_bridge_client_and_backend(monkeypatch: pytest.MonkeyPatc
                 assert len(ups) == 1
                 assert (ups[0]["x"], ups[0]["y"]) == (412.5, 518.0)
 
-                # Drag over native bridge: moves + down + drags + up
                 recorded_requests.clear()
                 drag_res = backend.drag(
                     300.0, 260.0, 640.0, 620.0, duration_ms=10, step_delay_ms=0.0
@@ -3263,7 +3073,6 @@ def test_native_pointer_bridge_client_and_backend(monkeypatch: pytest.MonkeyPatc
                 assert drag_posts[-1]["event"] == "up"
                 assert drag_posts[-1]["x"] == 640.0 and drag_posts[-1]["y"] == 620.0
 
-                # Interrupt mid-drag must abort and still send mouse-up over bridge
                 recorded_requests.clear()
                 drag_box: dict[str, Any] = {}
 
@@ -3274,7 +3083,6 @@ def test_native_pointer_bridge_client_and_backend(monkeypatch: pytest.MonkeyPatc
 
                 drag_thread = threading.Thread(target=_slow_drag)
                 drag_thread.start()
-                # Wait until mouse down has been posted (drag in progress)
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline:
                     if any(
@@ -3294,7 +3102,6 @@ def test_native_pointer_bridge_client_and_backend(monkeypatch: pytest.MonkeyPatc
             finally:
                 backend.close()
 
-            # 4. Fallback to direct Quartz when BG_NATIVE_POINTER_SOCK is unset
             monkeypatch.delenv("BG_NATIVE_POINTER_SOCK", raising=False)
             mock_q = _MockQuartz(windows=[])
             q_backend = bg_vm.PointerBackend(mock=True)
@@ -3323,7 +3130,6 @@ def test_live_power_log_from_end_and_duplex_visual_ui_grounding(
 ):
     from scripts.run_bg_online_rl import build_power_log_tailer, should_tail_from_end
 
-    # 1. Verify run_bg_online_rl PowerLogTailer from_end policy & --from-beginning flag
     assert should_tail_from_end("vm") is True
     assert should_tail_from_end("local") is True
     assert should_tail_from_end("vm", from_beginning=True) is False
@@ -3334,7 +3140,6 @@ def test_live_power_log_from_end_and_duplex_visual_ui_grounding(
     log_dir = tmp_path / "hs_logs" / "Hearthstone_2026_12_19_08_00_00"
     log_dir.mkdir(parents=True)
     power_log = log_dir / "Power.log"
-    # Pre-populate with an old completed match (simulating earlier tutorial/game)
     power_log.write_text(
         REALISTIC_POWER_LOG + REALISTIC_POWER_LOG_PHASE2, encoding="utf-8"
     )
@@ -3355,7 +3160,6 @@ def test_live_power_log_from_end_and_duplex_visual_ui_grounding(
     assert dry_tailer is not None and dry_tailer.from_end is False
     assert build_power_log_tailer("dry-run", None) is None
 
-    # Verify CLI --from-beginning + run_online_rl instantiation
     parser = build_arg_parser()
     assert parser.parse_args(["--mode", "vm"]).from_beginning is False
     assert (
@@ -3445,8 +3249,6 @@ def test_live_power_log_from_end_and_duplex_visual_ui_grounding(
 
     monkeypatch.undo()
 
-    # 2. Verify live --duplex BattlegroundsAgent enters Visual UI Grounding in
-    #    both "lobby" (from_end=True) and stale "game_over" (between matches)
     ui_prompts_seen: list[str] = []
 
     class _DuplexLiveMockHandler(BaseHTTPRequestHandler):
@@ -3529,7 +3331,6 @@ def test_live_power_log_from_end_and_duplex_visual_ui_grounding(
             res = await super().click(x, y)
             if not self._in_match_action:
                 self.ui_clicks += 1
-                # UI click in lobby or post-game launches a new Battlegrounds match!
                 with self.log_file.open("a", encoding="utf-8") as fh:
                     fh.write("\n" + REALISTIC_POWER_LOG)
             return res
@@ -3541,7 +3342,6 @@ def test_live_power_log_from_end_and_duplex_visual_ui_grounding(
             finally:
                 self._in_match_action = False
             self.match_actions += 1
-            # Finish the match after its first recruiting decision
             with self.log_file.open("a", encoding="utf-8") as fh:
                 fh.write("\n" + REALISTIC_POWER_LOG_PHASE2)
             return res
@@ -3568,7 +3368,6 @@ def test_live_power_log_from_end_and_duplex_visual_ui_grounding(
             action_settle_s=0.02,
         )
         try:
-            # Match 1: starts in "lobby" (old log skipped by from_end=True)
             await agent.run(
                 {"mode": "vm"},
                 base_url=f"http://127.0.0.1:{mock_port}/v1",
@@ -3578,8 +3377,6 @@ def test_live_power_log_from_end_and_duplex_visual_ui_grounding(
             assert exec_live.match_actions == 1
             assert live_tailer.state.phase == "game_over"
 
-            # Match 2: starts with stale tailer.state.phase == "game_over"; must
-            # enter Visual UI Grounding to click back into a new match!
             await agent.run(
                 {"mode": "vm"},
                 base_url=f"http://127.0.0.1:{mock_port}/v1",
@@ -3706,7 +3503,6 @@ def test_lobby_safety_guardrails_main_menu_collection_and_danger_zone():
         ui_action_to_overlay,
     )
 
-    # Prompt includes <screen> schema and 1-shot example
     assert "<screen>" in VISUAL_UI_SYSTEM_PROMPT
     assert "MAIN_MENU" in VISUAL_UI_SYSTEM_PROMPT
     assert "COLLECTION_OR_OTHER" in VISUAL_UI_SYSTEM_PROMPT
@@ -3714,7 +3510,6 @@ def test_lobby_safety_guardrails_main_menu_collection_and_danger_zone():
     ui_msgs = build_visual_ui_prompt("data:image/jpeg;base64,AAAA", phase="lobby")
     assert "MAIN_MENU" in ui_msgs[-1]["content"][-1]["text"]
 
-    # 1. MAIN_MENU misclick (0.49, 0.34) -> deterministic Battlegrounds (0.50, 0.375)
     raw_main = parse_ui_action(
         "<think>Main menu open, clicking Battlegrounds.</think>\n"
         "<screen>MAIN_MENU</screen>\n"
@@ -3744,13 +3539,11 @@ def test_lobby_safety_guardrails_main_menu_collection_and_danger_zone():
     assert tel_main["overlay"]["screen"] == "MAIN_MENU"
     assert tel_main["last_think"] == guarded_main.think_text
 
-    # Inactive outside lobby / game_over
     untouched = apply_lobby_safety_guardrail(raw_main, phase="recruiting")
     assert untouched.x1 == pytest.approx(0.49)
     assert untouched.y1 == pytest.approx(0.34)
     assert untouched.guardrail_applied is False
 
-    # 2. COLLECTION_OR_OTHER -> deterministic safe escape Back (0.91, 0.92)
     raw_coll = parse_ui_action(
         "<think>Accidentally opened Tavern Brawl deck editor.</think>\n"
         "<screen>COLLECTION_OR_OTHER</screen>\n"
@@ -3766,7 +3559,6 @@ def test_lobby_safety_guardrails_main_menu_collection_and_danger_zone():
     assert guarded_coll.label == "SAFE ESCAPE -> Back from Collection/Other"
     assert guarded_coll.guardrail_applied is True
 
-    # 3. Danger-zone bottom strip (y >= 0.78) hard block -> WAIT
     assert is_danger_zone(0.50, DANGER_ZONE_MIN_Y) is True
     assert is_danger_zone(0.15, 0.88) is True
     assert is_danger_zone(0.50, 0.779) is False
@@ -3784,7 +3576,6 @@ def test_lobby_safety_guardrails_main_menu_collection_and_danger_zone():
         assert "Blocked danger-zone" in blocked.think_text
         assert "WAIT" in blocked.think_text
 
-    # POPUP danger-zone clicks in lobby redirect to safe top dismiss area (0.50, 0.12)
     popup_danger = parse_ui_action(
         "<think>Clicking bottom icon on popup.</think>\n"
         "<screen>POPUP</screen>\n"
@@ -3797,7 +3588,6 @@ def test_lobby_safety_guardrails_main_menu_collection_and_danger_zone():
     assert popup_redirected.y1 == pytest.approx(0.12)
     assert popup_redirected.guardrail_applied is True
 
-    # Bottom-bar Play button IS allowed on BG_LOBBY
     bg_lobby_play = parse_ui_action(
         "<think>Ready in Battlegrounds lobby; click Play.</think>\n"
         "<screen>BG_LOBBY</screen>\n"
@@ -3819,7 +3609,6 @@ def test_guaranteed_cot_think_text_fallback_and_duplex_last_think(tmp_path: Path
     )
     from skydive.state_prompt import SYSTEM_PROMPT
 
-    # SYSTEM_PROMPT includes 1-shot example
     assert "Example:" in SYSTEM_PROMPT
     assert "<think>" in SYSTEM_PROMPT and "<action>" in SYSTEM_PROMPT
 
@@ -3827,7 +3616,6 @@ def test_guaranteed_cot_think_text_fallback_and_duplex_last_think(tmp_path: Path
     actions = generate_legal_actions(sim.state)
     first_action = actions[0]
 
-    # 1. parse_decision() fallback: prose before <action> (no <think> tags)
     long_prose = "A" * 450
     pre_tag_dec = parse_decision(f"{long_prose}\n<action>0</action>", actions)
     assert pre_tag_dec.valid is True
@@ -3835,24 +3623,20 @@ def test_guaranteed_cot_think_text_fallback_and_duplex_last_think(tmp_path: Path
     assert len(pre_tag_dec.think_text) == 400
     assert pre_tag_dec.think_text == "A" * 400
 
-    # 2. parse_decision() fallback: bare <action> tag only -> synthesized non-empty note
     bare_dec = parse_decision("<action>0</action>", actions)
     assert bare_dec.valid is True
     assert bare_dec.think_text != ""
     assert first_action.label in bare_dec.think_text
 
-    # Empty <think></think> also falls back to synthesized non-empty note
     empty_think_dec = parse_decision("<think>   </think>\n<action>0</action>", actions)
     assert empty_think_dec.valid is True
     assert empty_think_dec.think_text != ""
     assert first_action.label in empty_think_dec.think_text
 
-    # Even completely empty response yields non-empty think_text
     empty_dec = parse_decision("", actions)
     assert empty_dec.valid is False
     assert empty_dec.think_text != ""
 
-    # 3. parse_ui_action() fallback: prose before <screen>/<ui_action> (no <think> tags)
     ui_pre = parse_ui_action(
         "I see the Play button in the Battlegrounds lobby.\n"
         "<screen>BG_LOBBY</screen>\n"
@@ -3862,12 +3646,10 @@ def test_guaranteed_cot_think_text_fallback_and_duplex_last_think(tmp_path: Path
     assert ui_pre.screen == "BG_LOBBY"
     assert ui_pre.think_text == "I see the Play button in the Battlegrounds lobby."
 
-    # Truncated to 400 chars when pre-tag prose is very long
     ui_long = parse_ui_action(f"{'B' * 500}\n<ui_action>WAIT</ui_action>")
     assert ui_long.valid is True
     assert len(ui_long.think_text) == 400
 
-    # 4. parse_ui_action() fallback: bare tags only -> synthesized non-empty note
     ui_bare = parse_ui_action(
         "<screen>BG_LOBBY</screen>\n<ui_action>CLICK 0.65 0.72</ui_action>"
     )
@@ -3880,15 +3662,12 @@ def test_guaranteed_cot_think_text_fallback_and_duplex_last_think(tmp_path: Path
     assert ui_empty.valid is False
     assert ui_empty.think_text != ""
 
-    # 5. build_duplex_telemetry carries last_think
     tel = build_duplex_telemetry(
         visual_mode="visual",
         last_think="Navigating MAIN_MENU -> Battlegrounds.",
     )
     assert tel["last_think"] == "Navigating MAIN_MENU -> Battlegrounds."
 
-    # 6. End-to-end: DuplexStreamController + BattlegroundsAgent populate last_think
-    #    on BOTH lobby visual UI steps (including guardrails) and in-match turns
     class _BareOutputHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -3903,13 +3682,11 @@ def test_guaranteed_cot_think_text_fallback_and_duplex_last_think(tmp_path: Path
                 else str(user_content)
             )
             if "Current UI phase:" in user_text:
-                # Omit <think> and misclick above Battlegrounds on MAIN_MENU
                 content = (
                     "<screen>MAIN_MENU</screen>\n"
                     "<ui_action>CLICK 0.49 0.34</ui_action>"
                 )
             else:
-                # Omit <think> on in-match action
                 chosen_id = 0
                 for line in user_text.splitlines():
                     if line.startswith("[") and "] END_TURN" in line:
@@ -4016,7 +3793,6 @@ def test_guaranteed_cot_think_text_fallback_and_duplex_last_think(tmp_path: Path
                 base_url=f"http://127.0.0.1:{port}/v1",
                 api_key="test-key",
             )
-            # Guardrail redirected MAIN_MENU click to normalized (0.50, 0.375)
             assert len(executor.click_pixels) == 1
             px, py = executor.click_pixels[0]
             geom = executor.geometry
@@ -4033,7 +3809,6 @@ def test_guaranteed_cot_think_text_fallback_and_duplex_last_think(tmp_path: Path
         srv.server_close()
         thread.join(timeout=5)
 
-    # Every bg_agent_status heartbeat carries non-empty last_think
     visual_heartbeats = [
         s["current_board"]["duplex"]
         for s in status_payloads
@@ -4059,7 +3834,6 @@ def test_guaranteed_cot_think_text_fallback_and_duplex_last_think(tmp_path: Path
     for hb in hybrid_heartbeats:
         assert isinstance(hb["last_think"], str) and len(hb["last_think"]) > 0
 
-    # bg_turns think_text is never empty even when model omitted <think>
     assert len(turn_payloads) >= 1
     for turn in turn_payloads:
         assert isinstance(turn["think_text"], str) and len(turn["think_text"]) > 0
@@ -4076,7 +3850,6 @@ def test_utm_guest_setup_script_syntax_and_log_config(tmp_path: Path):
     assert script_path.is_file()
     assert os.access(script_path, os.X_OK), "bg_utm_guest_setup.sh must be executable"
 
-    # 1. bash -n syntax check
     syntax = subprocess.run(
         ["bash", "-n", str(script_path)],
         capture_output=True,
@@ -4085,7 +3858,6 @@ def test_utm_guest_setup_script_syntax_and_log_config(tmp_path: Path):
     )
     assert syntax.returncode == 0, syntax.stderr
 
-    # 2. Dry-run --remove-proxy --start-executor prints uninstall & host command
     dry = subprocess.run(
         [
             "bash",
@@ -4120,7 +3892,6 @@ def test_utm_guest_setup_script_syntax_and_log_config(tmp_path: Path):
     ):
         assert expected in dry.stdout, f"Missing {expected!r} in script output"
 
-    # 3. Writing log.config into an isolated temp path produces valid Power+Zone config
     log_cfg = tmp_path / "Blizzard" / "Hearthstone" / "log.config"
     write_res = subprocess.run(
         [
@@ -4153,7 +3924,6 @@ def test_live_resilience_to_transient_upstream_422_and_500(tmp_path: Path):
 
     from skydive.duplex import DuplexStreamController
 
-    # Resilient step_visual_ui_grounding + _run_live survive transient 422/500
     call_counts = {"visual": 0, "match": 0}
 
     class _FlakyLiveHandler(BaseHTTPRequestHandler):
@@ -4264,7 +4034,6 @@ def test_live_resilience_to_transient_upstream_422_and_500(tmp_path: Path):
         tailer = PowerLogTailer(log_file, poll_interval_s=0.01, from_end=True)
         ex = _FlakyExecutor(log_file)
         ctrl = DuplexStreamController(ex, tailer=tailer, capture_hz=20.0)
-        # Direct step_visual_ui_grounding returns ok=False instead of raising on 422
         direct_client = AsyncOpenAI(
             base_url=f"http://127.0.0.1:{flaky_port}/v1",
             api_key="test-key",
@@ -4280,7 +4049,6 @@ def test_live_resilience_to_transient_upstream_422_and_500(tmp_path: Path):
         finally:
             await direct_client.close()
 
-        # Reset visual call count so _run_live itself hits both 422 and 500 and recovers
         call_counts["visual"] = 0
         call_counts["match"] = 0
         agent = BattlegroundsAgent(
@@ -4325,12 +4093,10 @@ def test_bg_intro_tutorial_guardrails_scoped_danger_zone_and_stuck_loop(
         parse_ui_action,
     )
 
-    # 1. Prompt distinguishes BG_INTRO / TUTORIAL_POPUP without (0.50, 0.375) bias
     assert "BG_INTRO" in VISUAL_UI_SYSTEM_PROMPT
     assert "TUTORIAL_POPUP" in VISUAL_UI_SYSTEM_PROMPT
     assert "0.50 0.375" not in VISUAL_UI_SYSTEM_PROMPT
 
-    # 2. BG_INTRO -> deterministic 出发！ (0.70, 0.90)
     raw_intro = parse_ui_action(
         "<think>Bartender Bob splash screen with Let's Go button.</think>\n"
         "<screen>BG_INTRO</screen>\n"
@@ -4344,7 +4110,6 @@ def test_bg_intro_tutorial_guardrails_scoped_danger_zone_and_stuck_loop(
     assert g_intro.label == "NAV BG_INTRO -> Let's Go (出发！)"
     assert g_intro.guardrail_applied is True
 
-    # 3. TUTORIAL_POPUP -> deterministic 好！ (0.50, 0.72) in lobby AND recruiting
     raw_tut = parse_ui_action(
         "<think>Tutorial dialog with 好！ button blocking board.</think>\n"
         "<screen>TUTORIAL_POPUP</screen>\n"
@@ -4358,7 +4123,6 @@ def test_bg_intro_tutorial_guardrails_scoped_danger_zone_and_stuck_loop(
         assert g_tut.label == "DISMISS TUTORIAL_POPUP -> OK (好！)"
         assert g_tut.guardrail_applied is True
 
-    # 4. Scoped is_danger_zone(x, y, screen=...)
     assert is_danger_zone(0.70, 0.90, screen="BG_INTRO") is False
     assert is_danger_zone(0.805, 0.795, screen="BG_LOBBY") is False
     assert is_danger_zone(0.50, 0.77, screen="HERO_SELECT") is False
@@ -4378,7 +4142,6 @@ def test_bg_intro_tutorial_guardrails_scoped_danger_zone_and_stuck_loop(
     assert (g_play.x1, g_play.y1) == BG_LOBBY_PLAY_COORDS
     assert g_play.guardrail_applied is False
 
-    # 5. Stuck-loop safeguard breaks >=3 repeated low-diff clicks on same coord
     class _StuckLobbyHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -4441,7 +4204,6 @@ def test_bg_intro_tutorial_guardrails_scoped_danger_zone_and_stuck_loop(
         results: list[dict[str, Any]] = []
         try:
             for _ in range(3):
-                # Force-capture static frame (diff=1.0 on #1, diff=0.0 on #2 and #3)
                 await ctrl.perceive_once()
                 res = await ctrl.step_visual_ui_grounding(
                     client, "default", phase="lobby"
@@ -4465,7 +4227,6 @@ def test_bg_intro_tutorial_guardrails_scoped_danger_zone_and_stuck_loop(
     assert (seq[2]["parsed"].x1, seq[2]["parsed"].y1) == BG_LOBBY_PLAY_COORDS
     assert "StuckGuard" in seq[2]["think_text"]
 
-    # 6. Stalled recruiting turn triggers in-match TUTORIAL_POPUP dismissal (好！)
     log_file = tmp_path / "Power.log"
     log_file.write_text(REALISTIC_POWER_LOG, encoding="utf-8")
 
@@ -4534,7 +4295,6 @@ def test_bg_intro_tutorial_guardrails_scoped_danger_zone_and_stuck_loop(
             if not self._in_match_exec:
                 self.modal_dismissed = True
                 self.dismiss_coords.append((x, y))
-                # Dismissing modal unblocks the match and finishes it
                 with self.path.open("a", encoding="utf-8") as fh:
                     fh.write("\n" + REALISTIC_POWER_LOG_PHASE2)
             return res
@@ -4547,7 +4307,6 @@ def test_bg_intro_tutorial_guardrails_scoped_danger_zone_and_stuck_loop(
                 self._in_match_exec = False
 
     async def _run_modal_recovery() -> None:
-        # PowerLogTailer resumes the active in-progress match automatically!
         tailer = PowerLogTailer(log_file, poll_interval_s=0.01, from_end=True)
         ex = _ModalBlockedExecutor(log_file)
         ctrl = DuplexStreamController(ex, tailer=tailer, capture_hz=20.0)
@@ -4579,8 +4338,6 @@ def test_bg_intro_tutorial_guardrails_scoped_danger_zone_and_stuck_loop(
 
 
 def test_power_log_tailer_active_game_resume_vs_completed_skip(tmp_path: Path):
-    # 1. Old completed game (STATE=COMPLETE) followed by active in-progress game:
-    #    from_end=True (resume_active_game=True) must skip old game & resume active!
     old_finished_game = "\n".join(
         [
             _gs("CREATE_GAME"),
@@ -4609,14 +4366,12 @@ def test_power_log_tailer_active_game_resume_vs_completed_skip(tmp_path: Path):
     assert resumed_tailer.state.hero.name == "The Lich King"
     assert len(resumed_tailer.state.shop) == 2
 
-    # 2. Old completed game with STATE=COMPLETE only -> seeks to EOF, no replay
     completed_state_log = tmp_path / "completed_state_Power.log"
     completed_state_log.write_text(old_finished_game, encoding="utf-8")
     tailer_done_state = PowerLogTailer(completed_state_log, from_end=True)
     assert tailer_done_state.poll_once() == []
     assert tailer_done_state.state.phase == "lobby"
 
-    # 3. Old completed game ending with PLAYSTATE=LOST -> seeks to EOF, no replay
     completed_playstate_log = tmp_path / "completed_playstate_Power.log"
     completed_playstate_log.write_text(
         REALISTIC_POWER_LOG + REALISTIC_POWER_LOG_PHASE2, encoding="utf-8"
@@ -4625,7 +4380,6 @@ def test_power_log_tailer_active_game_resume_vs_completed_skip(tmp_path: Path):
     assert tailer_done_ps.poll_once() == []
     assert tailer_done_ps.state.phase == "lobby"
 
-    # 4. resume_active_game=False skips even an active game and starts at EOF
     tailer_no_resume = PowerLogTailer(
         active_log, from_end=True, resume_active_game=False
     )
@@ -4643,8 +4397,6 @@ def test_grounded_sampling_archon_headers_and_visual_ui_params():
         parse_ui_action,
     )
 
-    # step_visual_ui_grounding sends grounded sampling (t=0.15, top_p=0.9) on
-    # archon's base weights, opted out of RL recording, with no penalties
     def _responder(_body: dict[str, Any]) -> str:
         return (
             "<think>Battlegrounds lobby with 开始 button visible.</think>\n"
@@ -4663,7 +4415,6 @@ def test_grounded_sampling_archon_headers_and_visual_ui_params():
 
     with _FakeArchon(responder=_responder) as fake:
         res = asyncio.run(_run_visual_step(fake.url))
-        # An explicit repetition_penalty != 1.0 is forwarded and archon rejects it
         rejected = asyncio.run(_run_visual_step(fake.url, repetition_penalty=1.05))
         policy_res = asyncio.run(_run_visual_step(fake.url, use_base_model=False))
         seen = list(fake.chat)
@@ -4685,13 +4436,10 @@ def test_grounded_sampling_archon_headers_and_visual_ui_params():
     assert "x-archon-adapter" not in seen[1]["headers"]
     assert seen[1]["headers"]["x-archon-record"] == "0"
     assert seen[1]["outcome"] == "skipped_opt_out"
-    # Inferred BG_LOBBY preserves safe visually-grounded VLM coords directly
     assert res["ok"] is True
     assert res["screen"] == "BG_LOBBY"
     assert (res["parsed"].x1, res["parsed"].y1) == (0.782, 0.743)
 
-    # Mis-tagged BG_INTRO mentioning 开始 re-tags BG_LOBBY and keeps safe VLM coords;
-    # out-of-region clicks fall back to aspect-projected BG_LOBBY_PLAY_COORDS
     mistagged = parse_ui_action(
         '<think>Shows a "开始" button.</think>\n'
         "<screen>BG_INTRO</screen>\n"
@@ -4726,14 +4474,11 @@ def test_auto_focus_hearthstone_and_hero_select_game_over_transitions(
     )
     from skydive.power_log import DiscoverOption
 
-    # 1. Local vs remote VM URL detection
     assert is_local_vm_url("http://127.0.0.1:8765") is True
     assert is_local_vm_url("http://localhost:8765") is True
     assert is_local_vm_url("http://192.168.64.5:8765") is False
     assert VMRemoteExecutor is VMHttpExecutor
 
-    # 2. activate_hearthstone_app runs non-blocking `open -a` when unfocused, skips
-    #    subprocess when Hearthstone is already frontmost
     spawned_cmds: list[tuple[str, ...]] = []
     frontmost_state = {"name": "Orca"}
 
@@ -4761,13 +4506,11 @@ def test_auto_focus_hearthstone_and_hero_select_game_over_transitions(
         assert ok is True
         assert spawned_cmds == [("open", "-a", "Hearthstone")]
 
-        # Already frontmost -> no subprocess spawned
         frontmost_state["name"] = "Hearthstone"
         ok2 = await activate_hearthstone_app(settle_s=0.0)
         assert ok2 is True
         assert len(spawned_cmds) == 1
 
-        # VMHttpExecutor with auto_focus_hearthstone=True focuses before /click
         frontmost_state["name"] = "Orca"
 
         def _vm_transport(request: httpx.Request) -> httpx.Response:
@@ -4790,14 +4533,12 @@ def test_auto_focus_hearthstone_and_hero_select_game_over_transitions(
         finally:
             await ex.aclose()
 
-        # Remote VM URL defaults to auto_focus_hearthstone=False
         remote_ex = VMHttpExecutor("http://192.168.64.5:8765")
         assert remote_ex.auto_focus_hearthstone is False
         await remote_ex.aclose()
 
     asyncio.run(_test_focus())
 
-    # 3. HERO_SELECT DISCOVER emits 2 clicks: hero portrait + Confirm (确认)
     hero_state = BattlegroundsState(
         turn=0,
         phase="hero_select",
@@ -4816,7 +4557,6 @@ def test_auto_focus_hearthstone_and_hero_select_game_over_transitions(
     assert cmds[1].y1 == pytest.approx(554.0)
     assert "Confirm" in cmds[1].description
 
-    # 4. GAME_OVER banner & post-game POPUP click -> Click to Continue (0.50, 0.55)
     go_raw = parse_ui_action(
         "<think>Post-game placement banner showing 点击继续.</think>\n"
         "<screen>GAME_OVER</screen>\n"
@@ -4850,7 +4590,6 @@ def test_visual_game_over_fallback_stale_resume_live_turns_and_buy_play(
         extract_placement_from_text,
     )
 
-    # 1. Placement extraction & CONCEDED game_over parsing
     assert extract_placement_from_text("Desaturated crest shows 第七名 (+0).") == 7
     assert extract_placement_from_text("Finished 1st place victory!") == 1
     assert extract_placement_from_text("You placed #4 in Battlegrounds") == 4
@@ -4864,7 +4603,6 @@ def test_visual_game_over_fallback_stale_resume_live_turns_and_buy_play(
     assert any(ev.kind == "game_over" for ev in evs)
     assert parser.state.phase == "game_over"
 
-    # 2. PowerLogTailer skips stale (>120s unmodified) unfinished games on startup
     stale_log = tmp_path / "stale_Power.log"
     stale_log.write_text(REALISTIC_POWER_LOG, encoding="utf-8")
     old_mtime = time.time() - 300.0
@@ -4873,8 +4611,6 @@ def test_visual_game_over_fallback_stale_resume_live_turns_and_buy_play(
     assert stale_tailer.poll_once() == []
     assert stale_tailer.state.phase == "lobby"
 
-    # 3. Shop includes BATTLEGROUND_SPELL cards; BUY targets hero (0.50, 0.77) and
-    #    VMHttpExecutor uses reliable click-pickup + click-drop
     spell_shop_log = "\n".join(
         [
             REALISTIC_POWER_LOG.rstrip("\n"),
@@ -4905,7 +4641,6 @@ def test_visual_game_over_fallback_stale_resume_live_turns_and_buy_play(
     expected_slot0 = geom.shop_slot(0, 3)
     assert (buy_cmds[0].x1, buy_cmds[0].y1) == (expected_slot0.x, expected_slot0.y)
 
-    # Verify VMHttpExecutor uses click-pickup + click-drop for BUY & PLAY
     vm_calls: list[tuple[str, dict[str, Any]]] = []
 
     def _pickup_transport(request: httpx.Request) -> httpx.Response:
@@ -4935,14 +4670,6 @@ def test_visual_game_over_fallback_stale_resume_live_turns_and_buy_play(
 
     asyncio.run(_test_pickup_drop())
 
-    # 4. Live end-to-end test:
-    #    - Starts with placeholder hero (Bartender Bob / TB_BaconShop_HERO_PH),
-    #      then resolves to Mr. Bigglesworth (TB_BaconShop_HERO_70) -> bg_matches!
-    #    - Persists bg_turns IMMEDIATELY during live recruiting turn!
-    #    - Enters combat and freezes Power.log (NO STATE=COMPLETE / NO PLAYSTATE=LOST)
-    #      with PLAYER_LEADERBOARD_PLACE=7 -> after power_idle_check_s, visual check
-    #      detects GAME_OVER ("第七名"), clicks (0.20, 0.50) twice, finalizes match with
-    #      placement=7 and hero="Mr. Bigglesworth", and returns trajectory rewards!
     live_log = tmp_path / "live_elim_Power.log"
     placeholder_start = "\n".join(
         [
@@ -5058,8 +4785,6 @@ def test_visual_game_over_fallback_stale_resume_live_turns_and_buy_play(
                 res = await super().execute_action(action, state)
             finally:
                 self._in_match = False
-            # Resolve real hero + record 7th place + enter frozen fatal combat
-            # (NO STATE=COMPLETE and NO PLAYSTATE=LOST!)
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(
                     "\n".join(
@@ -5109,7 +4834,6 @@ def test_visual_game_over_fallback_stale_resume_live_turns_and_buy_play(
             action_settle_s=0.02,
             power_idle_check_s=0.08,
         )
-        # Spy on _finalize_match to verify bg_turns was ALREADY populated mid-match!
         orig_finalize = agent._finalize_match
 
         async def _spy_finalize(**kwargs: Any) -> dict[str, float]:
@@ -5126,7 +4850,6 @@ def test_visual_game_over_fallback_stale_resume_live_turns_and_buy_play(
                 base_url=f"http://127.0.0.1:{elim_port}/v1",
                 api_key="test-key",
             )
-            # Dismissed GAME_OVER crest with two clicks at (0.20, 0.50)
             assert len(ex.dismiss_clicks) == 2
             gx, gy = GAME_OVER_CONTINUE_COORDS
             for cx, cy in ex.dismiss_clicks:
@@ -5151,7 +4874,6 @@ def test_visual_game_over_fallback_stale_resume_live_turns_and_buy_play(
 
     assert len(rewards) == 1
     assert live_turn_count_before_finalize["count"] == 1
-    # Verify SQLite has 1 non-duplicated bg_turns row and resolved hero in bg_matches
     with sqlite3.connect(db_path) as conn:
         turns_rows = conn.execute(
             "SELECT think_text, step_reward FROM bg_turns"
@@ -5165,12 +4887,10 @@ def test_visual_game_over_fallback_stale_resume_live_turns_and_buy_play(
         assert match_row[0] == "TB_BaconShop_HERO_70"
         assert match_row[1] == 7
         assert match_row[2] is not None
-    # Verify Supabase received live POST bg_turns and PATCH bg_turns (no duplicate POST)
     turn_posts = [p for p in remote_posts if p[0] == "POST" and p[1] == "bg_turns"]
     turn_patches = [p for p in remote_posts if p[0] == "PATCH" and p[1] == "bg_turns"]
     assert len(turn_posts) == 1
     assert len(turn_patches) == 1
-    # Verify bg_matches was updated as soon as real hero resolved
     match_posts = [p[2] for p in remote_posts if p[1] == "bg_matches"]
     assert any(m.get("hero_card_id") == "TB_BaconShop_HERO_70" for m in match_posts)
 
@@ -5189,7 +4909,6 @@ def test_multimatch_zero_traj_continue_2confirm_gameover_stuck_discover_and_subs
     from skydive.duplex import DuplexStreamController
     from skydive.power_log import DiscoverOption
 
-    # 1. --max-trajs-per-match CLI default & subsample_trajectories()
     parser = build_arg_parser()
     assert parser.parse_args([]).max_trajs_per_match == 16
     assert parser.parse_args(["--max-trajs-per-match", "8"]).max_trajs_per_match == 8
@@ -5202,25 +4921,17 @@ def test_multimatch_zero_traj_continue_2confirm_gameover_stuck_discover_and_subs
     assert len(sub_16) == 16
     assert sub_16[0].response_id == "r0"
     assert sub_16[-1].response_id == "r39"
-    # Unlimited (0) keeps all
     assert len(subsample_trajectories(batch_40, 0)) == 40
 
-    # Reward-contrast preservation when only one interior decision differs
     flat_with_spike = [_mk_step(i, 0.0) for i in range(10)]
     flat_with_spike[2] = _mk_step(2, 1.0)
     sub_4 = subsample_trajectories(flat_with_spike, 4)
     assert len(sub_4) == 4
     assert len({round(t.reward, 4) for t in sub_4}) > 1
 
-    # 2. Multi-match live runner continues cleanly on 0-decision stale matches
-    #    (does NOT break early; completes all --max-matches=2), subsamples per
-    #    match and discards non-selected / orphaned response ids in archon
     match_plan: list[list[tuple[int, float]]] = [
-        # Match 1: 3 decisions (turn, reward) -> 2 kept by --max-trajs-per-match 2
         [(1, 0.4), (5, 0.8), (9, -0.2)],
-        # Stale match that ended while paused: 0 decisions
         [],
-        # Match 2: 3 decisions
         [(2, -0.2), (3, 0.6), (4, 0.1)],
     ]
     seen_drain_flags: list[bool] = []
@@ -5259,7 +4970,7 @@ def test_multimatch_zero_traj_continue_2confirm_gameover_stuck_discover_and_subs
 
             rids = [await _decide() for _ in plan]
             if plan:
-                await _decide()  # an orphaned decision (e.g. superseded)
+                await _decide()
             rewards = {rid: r for rid, (_t, r) in zip(rids, plan)}
             self.last_match_summary = SimpleNamespace(
                 placement=3 if plan else None,
@@ -5277,7 +4988,6 @@ def test_multimatch_zero_traj_continue_2confirm_gameover_stuck_discover_and_subs
 
     dummy_log = tmp_path / "runner_Power.log"
     dummy_log.write_text("", encoding="utf-8")
-    # archon trains in the background: a match's step lands one match later
     with _FakeArchon(api_key="sekret", step_lag=1) as fake:
         run_args = parser.parse_args(
             [
@@ -5309,7 +5019,6 @@ def test_multimatch_zero_traj_continue_2confirm_gameover_stuck_discover_and_subs
         assert summary["placements"] == [3, 3]
         assert summary["policy_version"] == 1
         assert seen_drain_flags == [True, True, True]
-        # The step seen after match 2 trained match 1 only
         assert len(summary["training_steps"]) == 1
         step_row = summary["training_steps"][0]
         assert step_row["step"] == 1
@@ -5333,7 +5042,6 @@ def test_multimatch_zero_traj_continue_2confirm_gameover_stuck_discover_and_subs
             m2["rids"][0],
             m2["rids"][2],
         ]
-        # Non-selected + orphaned ids are discarded, so nothing stays open
         assert sorted(fake.discarded_ids()) == sorted(
             [m1["rids"][1], m1["issued"][-1], m2["rids"][1], m2["issued"][-1]]
         )
@@ -5345,7 +5053,6 @@ def test_multimatch_zero_traj_continue_2confirm_gameover_stuck_discover_and_subs
         )
         assert any(path == "/v1/rl/groups" for path, _ in fake.auth_headers)
 
-    # PowerLogTailer.drain_stale_if_ended drains leftover game_over appended on pause
     pause_log = tmp_path / "pause_Power.log"
     pause_log.write_text(REALISTIC_POWER_LOG, encoding="utf-8")
     pause_tailer = PowerLogTailer(pause_log, from_end=True)
@@ -5357,7 +5064,6 @@ def test_multimatch_zero_traj_continue_2confirm_gameover_stuck_discover_and_subs
     assert pause_tailer.state.phase == "game_over"
     assert pause_tailer.poll_once() == []
 
-    # 3. 5+ discover slots + Stuck DISCOVER recovery (Confirm on #2, clear after #3)
     geom = BoardGeometry()
     pts_6 = [geom.discover_slot(i, 6) for i in range(6)]
     assert all(pts_6[i].x < pts_6[i + 1].x for i in range(5))
@@ -5411,7 +5117,6 @@ def test_multimatch_zero_traj_continue_2confirm_gameover_stuck_discover_and_subs
     ) + "\n"
     disc_log.write_text(stuck_disc_lines, encoding="utf-8")
 
-    # 4. Visual GAME_OVER requires 2 consecutive confirmations (rejects 1st false pos)
     visual_checks = {"count": 0}
     actions_chosen: list[str] = []
 
@@ -5431,14 +5136,12 @@ def test_multimatch_zero_traj_continue_2confirm_gameover_stuck_discover_and_subs
             if "Current UI phase: game_over" in user_text:
                 visual_checks["count"] += 1
                 if visual_checks["count"] == 1:
-                    # Single transient false-positive GAME_OVER during dark animation!
                     content = (
                         "<think>Dark screen looks like 8th place.</think>\n"
                         "<screen>GAME_OVER</screen>\n"
                         "<ui_action>CLICK 0.20 0.50</ui_action>"
                     )
                 else:
-                    # 2nd confirmation sees IN_MATCH -> must reject false positive!
                     content = (
                         "<think>Back to active board, still in match.</think>\n"
                         "<screen>IN_MATCH</screen>\n"
@@ -5517,7 +5220,6 @@ def test_multimatch_zero_traj_continue_2confirm_gameover_stuck_discover_and_subs
             res = await super().execute_action(action, state)
             if action.action_type == "END_TURN" and not self._saw_end_turn:
                 self._saw_end_turn = True
-                # Enter combat so Power.log goes idle and triggers visual checks
                 with self.path.open("a", encoding="utf-8") as fh:
                     fh.write(
                         _gs("TAG_CHANGE Entity=TestHero tag=BACON_IN_COMBAT value=1")
@@ -5541,7 +5243,6 @@ def test_multimatch_zero_traj_continue_2confirm_gameover_stuck_discover_and_subs
             visual_gameover_confirmations=2,
         )
 
-        # Finish the match cleanly with 1st-place WON right after 2nd visual check
         async def _finish_after_rejection() -> None:
             while visual_checks["count"] < 2:
                 await asyncio.sleep(0.01)
@@ -5561,12 +5262,9 @@ def test_multimatch_zero_traj_continue_2confirm_gameover_stuck_discover_and_subs
         finally:
             await finisher
 
-        # Stuck DISCOVER attempted 3 times (with Confirm click on #2), then cleared
-        # and proceeded to END_TURN!
         assert actions_chosen.count("DISCOVER") == 3
         assert "END_TURN" in actions_chosen
         assert ex.confirm_clicks == 1
-        # Single transient GAME_OVER check was REJECTED (match won as 1st place!)
         assert visual_checks["count"] >= 2
         assert agent.last_match_summary is not None
         assert agent.last_match_summary.placement == 1
@@ -5577,7 +5275,6 @@ def test_multimatch_zero_traj_continue_2confirm_gameover_stuck_discover_and_subs
         disc_srv.shutdown()
         disc_srv.server_close()
         disc_thread.join(timeout=5)
-    # Silence unused import check for DiscoverOption by checking 5-opt signature
     assert DiscoverOption(201, "BG31_001", "Timewarped Elise", 0, "MINION").index == 0
 
 
@@ -5593,7 +5290,6 @@ def test_popup_auto_dismiss_and_ui_grounding_skips_archon_recording():
         parse_ui_action,
     )
 
-    # 1. Auto-dismiss POPUP (Daily Quests 你的任务) on WAIT or danger-zone click
     assert POPUP_DISMISS_COORDS == (0.50, 0.12)
     quest_wait = parse_ui_action(
         "<think>Daily quests overlay 你的任务 is shown.</think>\n"
@@ -5608,7 +5304,6 @@ def test_popup_auto_dismiss_and_ui_grounding_skips_archon_recording():
         assert dismissed.screen == "POPUP"
         assert dismissed.guardrail_applied is True
 
-    # Safe explicit non-danger click on POPUP passes through untouched
     safe_popup_click = parse_ui_action(
         "<think>Click centered claim button.</think>\n"
         "<screen>POPUP</screen>\n"
@@ -5619,7 +5314,6 @@ def test_popup_auto_dismiss_and_ui_grounding_skips_archon_recording():
     assert (passthrough.x1, passthrough.y1) == (0.50, 0.50)
     assert passthrough.guardrail_applied is False
 
-    # Post-game POPUP danger-zone click still redirects to GAME_OVER_CONTINUE_COORDS
     post_popup = parse_ui_action(
         "<think>Bottom banner.</think>\n"
         "<screen>POPUP</screen>\n"
@@ -5628,8 +5322,6 @@ def test_popup_auto_dismiss_and_ui_grounding_skips_archon_recording():
     post_guarded = apply_lobby_safety_guardrail(post_popup, phase="game_over")
     assert (post_guarded.x1, post_guarded.y1) == GAME_OVER_CONTINUE_COORDS
 
-    # 2. Lobby UI grounding runs on archon's base weights and is never recorded;
-    #    the in-match multimodal policy decision is recorded and submittable
     def _responder(body: dict[str, Any]) -> str:
         if "Current UI phase:" in _user_text_of(body):
             return (
@@ -5648,7 +5340,6 @@ def test_popup_auto_dismiss_and_ui_grounding_skips_archon_recording():
             max_retries=0,
         )
         try:
-            # Lobby visual UI grounding -> base weights, not recorded -> dismisses
             ex = DryRunExecutor()
             ctrl = DuplexStreamController(ex, capture_hz=10.0)
             ui_res = await ctrl.step_visual_ui_grounding(
@@ -5659,7 +5350,6 @@ def test_popup_auto_dismiss_and_ui_grounding_skips_archon_recording():
             assert (ui_res["parsed"].x1, ui_res["parsed"].y1) == POPUP_DISMISS_COORDS
             assert fake.open == set()
 
-            # Real in-match multimodal turn at the train temperature -> recorded
             frame = await ctrl.ensure_latest_frame(force=True)
             assert frame is not None
             decision = await openai_client.chat.completions.create(
@@ -5699,7 +5389,6 @@ def test_popup_auto_dismiss_and_ui_grounding_skips_archon_recording():
         assert ui_call["outcome"] == "skipped_base"
         assert match_call["outcome"] == "recorded"
         assert "x-archon-adapter" not in match_call["headers"]
-        # The UI grounding response id was never recorded -> reported missing
         assert result["trajectories"] == 1
         assert result["missing"] == [ui_call["id"]]
         assert fake.recorder["skipped_base"] == 1
@@ -5723,7 +5412,6 @@ def test_bg_stream_live_rtmp_building_redaction_and_frame_grabber(
     )
     yt_key = "abcd-efgh-ijkl-mnop-qrst"
 
-    # 1. Bilibili query-string & path-segment RTMP URL joining
     bili_url = stream_mod.build_rtmp_url(bili_base, bili_key, provider="bilibili")
     assert bili_url == f"{bili_base}{bili_key}"
     assert (
@@ -5742,7 +5430,6 @@ def test_bg_stream_live_rtmp_building_redaction_and_frame_grabber(
             "https://example.com/live", "secret", provider="bilibili"
         )
 
-    # 2. Single-provider & dual-push (-f tee) ffmpeg command building + redaction
     bili_targets = stream_mod.resolve_stream_targets(
         "bilibili",
         {"BILIBILI_RTMP_URL": bili_base, "BILIBILI_STREAM_KEY": bili_key},
@@ -5793,7 +5480,6 @@ def test_bg_stream_live_rtmp_building_redaction_and_frame_grabber(
         "|[f=flv]rtmp://a.rtmp.youtube.com/live2/***REDACTED***" in both_redacted
     )
 
-    # 3. chmod 600 .env file enforcement & CLI --dry-run
     env_file = tmp_path / "stream.env"
     env_file.write_text(
         f'export BILIBILI_RTMP_URL="{bili_base}"\n'
@@ -5831,8 +5517,6 @@ def test_bg_stream_live_rtmp_building_redaction_and_frame_grabber(
     assert "deadbeefcafebabe1234567890" not in out
     assert "***REDACTED***" in out
 
-    # 4. FrameGrabber decodes BGExecutor JSON /frame, holds last good frame on hiccup,
-    #    and reverts to dark standby frame after standby_after_s
     live_jpeg = make_synthetic_jpeg_frame(width=160, height=90, quality=75, step=3)
     state = {"fail": False}
 
@@ -5861,22 +5545,18 @@ def test_bg_stream_live_rtmp_building_redaction_and_frame_grabber(
         client=client,
     )
     try:
-        # Before first fetch -> dark standby JPEG
         standby = grabber.current_frame()
         assert standby[:2] == b"\xff\xd8"
         assert standby != live_jpeg
 
-        # Successful fetch -> live frame
         fetched = grabber.fetch_once()
         assert fetched == live_jpeg
         assert grabber.current_frame() == live_jpeg
 
-        # Brief hiccup -> holds last good frame
         state["fail"] = True
         assert grabber.fetch_once() is None
         assert grabber.current_frame() == live_jpeg
 
-        # Prolonged outage beyond standby_after_s -> falls back to standby
         assert grabber.current_frame(now=time.monotonic() + 20.0) == standby
     finally:
         grabber.stop()
@@ -5896,7 +5576,6 @@ def test_bg_vm_powerlog_mirror_directory_selection_and_tailer_compat(tmp_path: P
             f"1700000100 4096 {remote_dir}/Hearthstone_2026_12_19_14_00_00/Power.log",
             f"1700000500 8192 {remote_dir}/Hearthstone_2026_12_19_16_30_00/Power.log",
             f"1700000500 2048 {remote_dir}/Hearthstone_2026_12_19_17_05_00/Power.log",
-            # Unsafe / irrelevant paths must be ignored
             f"1700000999 9999 {remote_dir}/../etc/Power.log",
             f"1700000999 9999 {remote_dir}/Hearthstone_2026_12_19_18_00_00/Zone.log",
         ]
@@ -5904,7 +5583,6 @@ def test_bg_vm_powerlog_mirror_directory_selection_and_tailer_compat(tmp_path: P
     entries = mirror_mod.parse_remote_probe_output(probe_stdout, remote_dir)
     assert len(entries) == 3
 
-    # Tied mtime (1700000500) breaks in favor of newer Hearthstone_<timestamp> dir
     newest = mirror_mod.select_newest_remote_power_log(entries)
     assert newest is not None
     assert newest.subdir_name == "Hearthstone_2026_12_19_17_05_00"
@@ -5912,7 +5590,6 @@ def test_bg_vm_powerlog_mirror_directory_selection_and_tailer_compat(tmp_path: P
         newest.remote_path == f"{remote_dir}/Hearthstone_2026_12_19_17_05_00/Power.log"
     )
 
-    # Directory-name selector also rejects traversal and picks newest timestamp
     picked_dir = mirror_mod.select_newest_hearthstone_dir(
         [
             "Hearthstone_2026_12_19_09_00_00",
@@ -5923,14 +5600,12 @@ def test_bg_vm_powerlog_mirror_directory_selection_and_tailer_compat(tmp_path: P
     )
     assert picked_dir == "Hearthstone_2026_12_19_18_15_22"
 
-    # Local mirror path preserves <Hearthstone_timestamp>/Power.log structure
     local_logs = tmp_path / "vm-logs"
     local_target = mirror_mod.local_mirror_path_for(local_logs, newest)
     assert local_target == (
         local_logs.resolve() / "Hearthstone_2026_12_19_17_05_00" / "Power.log"
     )
 
-    # Rejects unsafe subdir names
     with pytest.raises(ValueError, match="Unsafe"):
         mirror_mod.local_mirror_path_for(
             local_logs,
@@ -5942,8 +5617,6 @@ def test_bg_vm_powerlog_mirror_directory_selection_and_tailer_compat(tmp_path: P
             ),
         )
 
-    # Resume offset: new -> (1, False), existing <= remote -> (size+1, False),
-    # shrank remote -> (1, True)
     assert mirror_mod.compute_resume_offset(local_target, remote_size=2048) == (
         1,
         False,
@@ -5957,8 +5630,6 @@ def test_bg_vm_powerlog_mirror_directory_selection_and_tailer_compat(tmp_path: P
     )
     assert mirror_mod.compute_resume_offset(local_target, remote_size=2) == (1, True)
 
-    # Mirrored subdir structure is directly discovered by discover_latest_power_log
-    # and PowerLogTailer, including rotation to a newer Hearthstone_* subdir
     assert discover_latest_power_log(local_logs) == local_target
     tailer = PowerLogTailer(local_logs, from_end=False)
     tailer.poll_once()
@@ -5995,7 +5666,6 @@ def test_stream_bilibili_room_validation_duplex_payload_and_remote_vm_focus_guar
         validate_bilibili_room_id,
     )
 
-    # 1. Strictly numeric Bilibili room ID validation
     assert validate_bilibili_room_id(None) is None
     assert validate_bilibili_room_id("22637261") == "22637261"
     assert validate_bilibili_room_id("  12345  ") == "12345"
@@ -6021,7 +5691,6 @@ def test_stream_bilibili_room_validation_duplex_payload_and_remote_vm_focus_guar
     with pytest.raises(SystemExit):
         parser.parse_args(["--stream-bilibili-room", "room-abc"])
 
-    # 2. duplex.stream telemetry contract (Bilibili, YouTube, Both)
     bili_stream = build_stream_telemetry(bilibili_room_id="22637261")
     assert bili_stream == {
         "provider": "bilibili",
@@ -6045,7 +5714,6 @@ def test_stream_bilibili_room_validation_duplex_payload_and_remote_vm_focus_guar
     duplex_tel = build_duplex_telemetry(enabled=True, stream=bili_stream)
     assert duplex_tel["stream"] == bili_stream
 
-    # 3. End-to-end bg_agent_status heartbeat carries current_board.duplex.stream
     with _FakeArchon() as fake:
         out_dir = tmp_path / "bili_rl_run"
         run_args = parser.parse_args(
@@ -6082,8 +5750,6 @@ def test_stream_bilibili_room_validation_duplex_payload_and_remote_vm_focus_guar
         "youtube_video_id": "ytLive12345",
     }
 
-    # 4. Remote VM URL (e.g. http://192.168.64.2:8765) NEVER runs host
-    #    `open -a Hearthstone` even when auto_focus_hearthstone=True is passed.
     spawned_cmds: list[tuple[str, ...]] = []
 
     class _FakeProc:
@@ -6118,7 +5784,6 @@ def test_stream_bilibili_room_validation_duplex_payload_and_remote_vm_focus_guar
             transport=httpx.MockTransport(_ok_transport),
         )
         try:
-            # Even if mutated directly, _ensure_hearthstone_focused guards remote URL
             remote_ex.auto_focus_hearthstone = True
             res_click = await remote_ex.click(640.0, 360.0)
             res_drag = await remote_ex.drag(100.0, 200.0, 300.0, 400.0)
@@ -6128,7 +5793,6 @@ def test_stream_bilibili_room_validation_duplex_payload_and_remote_vm_focus_guar
         finally:
             await remote_ex.aclose()
 
-        # Contrast: local 127.0.0.1 VM URL with auto_focus_hearthstone=True focuses
         local_ex = VMHttpExecutor(
             "http://127.0.0.1:8765",
             auto_focus_hearthstone=True,
@@ -6158,8 +5822,6 @@ def test_bg_vm_executor_server_side_hearthstone_focus_before_click_and_drag(
 
     from scripts import bg_vm_executor as bg_vm
 
-    # 1. activate_hearthstone_sync prioritizes /Applications/Hearthstone/Hearthstone.app
-    #    then falls back to /Volumes/workspace/... and `open -a Hearthstone`
     vm_app = tmp_path / "Applications" / "Hearthstone" / "Hearthstone.app"
     vm_app.mkdir(parents=True)
     host_app = tmp_path / "Volumes" / "workspace" / "Hearthstone" / "Hearthstone.app"
@@ -6182,7 +5844,6 @@ def test_bg_vm_executor_server_side_hearthstone_focus_before_click_and_drag(
     assert ok_vm is True
     assert run_calls == [["open", "-a", str(vm_app)]]
 
-    # Fallback to host app path when VM path does not exist
     run_calls.clear()
     ok_host = bg_vm.activate_hearthstone_sync(
         app_paths=(str(tmp_path / "missing.app"), str(host_app)), settle_s=0.0
@@ -6190,7 +5851,6 @@ def test_bg_vm_executor_server_side_hearthstone_focus_before_click_and_drag(
     assert ok_host is True
     assert run_calls == [["open", "-a", str(host_app)]]
 
-    # Fallback to `open -a Hearthstone` when no bundle paths exist
     run_calls.clear()
     ok_name = bg_vm.activate_hearthstone_sync(
         app_paths=(str(tmp_path / "missing1.app"), str(tmp_path / "missing2.app")),
@@ -6199,7 +5859,6 @@ def test_bg_vm_executor_server_side_hearthstone_focus_before_click_and_drag(
     assert ok_name is True
     assert run_calls == [["open", "-a", "Hearthstone"]]
 
-    # Already frontmost -> skips subprocess
     run_calls.clear()
     frontmost["name"] = "炉石传说"
     assert (
@@ -6207,7 +5866,6 @@ def test_bg_vm_executor_server_side_hearthstone_focus_before_click_and_drag(
     )
     assert run_calls == []
 
-    # Non-darwin skips cleanly
     monkeypatch.setattr(bg_vm.sys, "platform", "linux")
     frontmost["name"] = "Google Chrome"
     assert (
@@ -6216,8 +5874,6 @@ def test_bg_vm_executor_server_side_hearthstone_focus_before_click_and_drag(
     assert run_calls == []
     monkeypatch.setattr(bg_vm.sys, "platform", "darwin")
 
-    # 2. PointerBackend activates Hearthstone BEFORE posting /click & /drag events,
-    #    throttles to at most once per focus_throttle_s (3s), and is strictly non-fatal
     timeline: list[str] = []
 
     class _FakeBridge:
@@ -6246,7 +5902,6 @@ def test_bg_vm_executor_server_side_hearthstone_focus_before_click_and_drag(
 
     monkeypatch.setattr(bg_vm.subprocess, "run", _ordered_run)
 
-    # Verify production default when PYTEST_CURRENT_TEST is unset
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     prod_backend = bg_vm.PointerBackend(
         mock=False,
@@ -6257,7 +5912,6 @@ def test_bg_vm_executor_server_side_hearthstone_focus_before_click_and_drag(
     assert prod_backend.auto_focus_hearthstone is True
     assert bg_vm.PointerBackend(mock=True).auto_focus_hearthstone is False
 
-    # Click while Battle.net covers Hearthstone -> focus runs BEFORE any pointer post
     frontmost["name"] = "Battle.net"
     res1 = prod_backend.click(960.0, 450.0, step_delay_ms=0.0)
     assert res1["ok"] is True
@@ -6266,27 +5920,23 @@ def test_bg_vm_executor_server_side_hearthstone_focus_before_click_and_drag(
     assert timeline[0] == f"focus:{vm_app}"
     assert "post:down" in timeline
 
-    # Rapid drag 1s later (< 3s throttle) -> does NOT spam `open -a`
     fake_clock["t"] = 101.0
     frontmost["name"] = "Google Chrome"
     res2 = prod_backend.drag(400.0, 300.0, 600.0, 500.0, step_delay_ms=0.0)
     assert res2["ok"] is True
     assert len(run_calls) == 1
 
-    # Drag after 3s throttle window elapses -> focuses Hearthstone again
     fake_clock["t"] = 104.5
     res3 = prod_backend.drag(400.0, 300.0, 600.0, 500.0, step_delay_ms=0.0)
     assert res3["ok"] is True
     assert len(run_calls) == 2
 
-    # When Hearthstone is frontmost -> no `open -a` spawned even past throttle window
     fake_clock["t"] = 110.0
     frontmost["name"] = "Hearthstone"
     res4 = prod_backend.click(960.0, 450.0, step_delay_ms=0.0)
     assert res4["ok"] is True
     assert len(run_calls) == 2
 
-    # Non-fatal when `open -a` raises OSError
     def _failing_run(*_args: Any, **_kwargs: Any) -> Any:
         raise OSError("open binary unavailable")
 
@@ -6308,7 +5958,6 @@ def test_live_frame_500_resilience_and_episode_error_recovery(
     from skydive.duplex import DuplexStreamController
     from skydive.executor import make_synthetic_jpeg_frame
 
-    # 1. Transient /frame 500s do NOT crash DuplexStreamController or _run_live
     frame_calls = {"count": 0}
     valid_jpeg = make_synthetic_jpeg_frame(width=160, height=90, quality=70, step=1)
 
@@ -6408,7 +6057,6 @@ def test_live_frame_500_resilience_and_episode_error_recovery(
                 tailer=tailer,
                 capture_hz=40.0,
             )
-            # First direct ensure_latest_frame hits HTTP 500 -> returns None, no crash
             assert await ctrl.ensure_latest_frame() is None
             assert ctrl.consecutive_frame_failures == 1
 
@@ -6440,9 +6088,6 @@ def test_live_frame_500_resilience_and_episode_error_recovery(
         srv.server_close()
         t.join(timeout=2.0)
 
-    # 2. run_online_rl catches unexpected agent.run exceptions in live/vm mode,
-    #    discards the failed attempt's recorded decisions in archon and retries
-    #    cleanly on the next match instead of crashing the 7x24 daemon.
     ep_attempts = {"n": 0}
 
     class _FlakyEpisodeAgent:
@@ -6522,7 +6167,6 @@ def test_launch_hearthstone_endpoint_and_disconnect_popup_auto_relaunch(
         parse_ui_action,
     )
 
-    # 1. DISCONNECT_POPUP screen parsing & safety guardrail
     assert "DISCONNECT_POPUP" in VALID_UI_SCREENS
     parsed_disc = parse_ui_action(
         "<think>游戏连接中断 / Closed popup shown.</think>\n"
@@ -6542,7 +6186,6 @@ def test_launch_hearthstone_endpoint_and_disconnect_popup_auto_relaunch(
     )
     assert alias_disc.screen == "DISCONNECT_POPUP"
 
-    # 2. POST /launch-hearthstone on bg_vm_executor.py (force_restart=False & True)
     fake_bnet = tmp_path / "Battle.net"
     fake_bnet.write_text("#!/bin/sh\n", encoding="utf-8")
 
@@ -6581,13 +6224,11 @@ def test_launch_hearthstone_endpoint_and_disconnect_popup_auto_relaunch(
     async def _call_launch_endpoint() -> None:
         ex = VMHttpExecutor(f"http://127.0.0.1:{port}", token="tok123")
         try:
-            # Not running -> spawns Battle.net --exec=launch WTCG without pkill
             ok1 = await ex.launch_hearthstone(force_restart=False)
             assert ok1 is True
             assert run_cmds == []
             assert popen_cmds == [[str(fake_bnet), "--exec=launch WTCG"]]
 
-            # force_restart=True -> pkill -x Hearthstone + spawns Battle.net launcher
             ok2 = await ex.launch_hearthstone(force_restart=True)
             assert ok2 is True
             assert run_cmds == [["pkill", "-x", "Hearthstone"]]
@@ -6602,8 +6243,6 @@ def test_launch_hearthstone_endpoint_and_disconnect_popup_auto_relaunch(
         srv.server_close()
         srv_thread.join(timeout=2.0)
 
-    # 3. BattlegroundsAgent._run_live triggers force_restart=True on DISCONNECT_POPUP
-    #    and throttles repeat relaunches within 90s
     disconnect_calls = {"n": 0}
     stop_evt = asyncio.Event()
 
@@ -6678,11 +6317,9 @@ def test_launch_hearthstone_endpoint_and_disconnect_popup_auto_relaunch(
         vlm_srv.server_close()
         vlm_thread.join(timeout=2.0)
 
-    # Two DISCONNECT_POPUP frames within 90s -> relaunched exactly once (throttled!)
     assert disconnect_calls["n"] >= 2
     assert dry_exec.launch_history == [True]
 
-    # 4. 5 consecutive /frame failures while idle triggers launch_hearthstone(False)
     fail_stop = asyncio.Event()
     fail_launches: list[bool] = []
 
@@ -6735,7 +6372,6 @@ def test_bg_vm_powerlog_mirror_clean_find_probe_without_powerlog(
     shell_bin = shutil.which("zsh") or shutil.which("sh")
     assert shell_bin is not None
 
-    # 1. Missing directory -> exit 0, empty stdout, zero "no matches found" stderr
     missing_dir = tmp_path / "does_not_exist"
     probe_missing = mirror_mod.build_remote_probe_command(str(missing_dir))
     assert "find " in probe_missing
@@ -6749,7 +6385,6 @@ def test_bg_vm_powerlog_mirror_clean_find_probe_without_powerlog(
     assert res_missing.stdout.strip() == ""
     assert "no matches found" not in res_missing.stderr.lower()
 
-    # 2. Existing Logs dir with NO Power.log yet -> exit 0, empty stdout, no zsh error
     empty_logs = tmp_path / "Logs"
     (empty_logs / "Hearthstone_2026_12_19_22_00_00").mkdir(parents=True)
     probe_empty = mirror_mod.build_remote_probe_command(str(empty_logs))
@@ -6764,7 +6399,6 @@ def test_bg_vm_powerlog_mirror_clean_find_probe_without_powerlog(
     assert "no matches found" not in res_empty.stderr.lower()
     assert mirror_mod.parse_remote_probe_output(res_empty.stdout, str(empty_logs)) == []
 
-    # 3. Once Match 1 creates Power.log, find probe returns it cleanly
     power_log = empty_logs / "Hearthstone_2026_12_19_22_00_00" / "Power.log"
     power_log.write_text("CREATE_GAME\n", encoding="utf-8")
     res_found = subprocess.run(
@@ -6778,7 +6412,6 @@ def test_bg_vm_powerlog_mirror_clean_find_probe_without_powerlog(
     assert len(entries) == 1
     assert entries[0].subdir_name == "Hearthstone_2026_12_19_22_00_00"
 
-    # 4. Daemon logs INFO once (no spam) while polling cleanly with no Power.log yet
     daemon = mirror_mod.PowerLogMirrorDaemon(
         ssh_target="x@192.168.64.2",
         remote_logs_dir=str(empty_logs),
@@ -6820,7 +6453,6 @@ def test_game_over_popup_stuck_loop_rotates_all_five_safe_targets_including_main
         parse_ui_action,
     )
 
-    # 1. Deterministic MAIN_MENU classification still targets (0.50, 0.375)
     main_menu_action = apply_lobby_safety_guardrail(
         parse_ui_action(
             "<think>On Hearthstone main menu.</think>\n"
@@ -6832,8 +6464,6 @@ def test_game_over_popup_stuck_loop_rotates_all_five_safe_targets_including_main
     assert (main_menu_action.x1, main_menu_action.y1) == BATTLEGROUNDS_MENU_COORDS
     assert main_menu_action.screen == "MAIN_MENU"
 
-    # 2. Misclassified GAME_OVER stuck-loop on relaunched MAIN_MENU cycles through
-    #    all 5 safe unstuck targets in exact order, including (0.50, 0.375)
     ctrl = DuplexStreamController(DryRunExecutor(), stuck_click_threshold=3)
     raw_game_over = apply_lobby_safety_guardrail(
         parse_ui_action(
@@ -6871,8 +6501,6 @@ def test_game_over_popup_stuck_loop_rotates_all_five_safe_targets_including_main
         "COLLECTION_OR_OTHER",
     ]
 
-    # 3. POPUP and TUTORIAL_POPUP stuck-loops also visit (0.50, 0.375) while
-    #    skipping their own already-stuck coordinate
     for screen_name, own_coords in (
         ("POPUP", POPUP_DISMISS_COORDS),
         ("TUTORIAL_POPUP", TUTORIAL_OK_COORDS),
@@ -6901,7 +6529,6 @@ def test_game_over_popup_stuck_loop_rotates_all_five_safe_targets_including_main
 def test_sft_dataset_recorder_multimodal_staging_backfill_and_text_fallback(
     tmp_path: Path,
 ) -> None:
-    """Verify multimodal staging, JPEG save, text fallback, backfill, and I/O safety."""
     from skydive.dataset import (
         DATASET_SCHEMA_VERSION,
         BattlegroundsSFTDatasetRecorder,
@@ -6949,7 +6576,6 @@ def test_sft_dataset_recorder_multimodal_staging_backfill_and_text_fallback(
     assert rec1["turn_reward"] is None
     assert rec1["match_final_reward"] is None
 
-    # Turn 2: text-only fallback (no image_bytes) + invalid action
     rec2 = recorder.record_turn(
         match_id="bg-match-01",
         turn=2,
@@ -6971,12 +6597,10 @@ def test_sft_dataset_recorder_multimodal_staging_backfill_and_text_fallback(
     assert isinstance(rec2["messages"][1]["content"], str)
     assert rec2["messages"][1]["content"].startswith("Turn 2 | Gold 4/4")
 
-    # Crash-safe live staging file exists immediately before finalize
     live_path = dataset_dir / "episodes_live" / "bg-match-01.jsonl"
     assert live_path.is_file()
     assert len(read_jsonl_records(live_path)) == 2
 
-    # Finalize match: backfills placement, is_top4, turn_reward, match_final_reward
     ep = recorder.finalize_match(
         match_id="bg-match-01",
         started_at="2026-12-19T10:00:00+00:00",
@@ -7013,7 +6637,6 @@ def test_sft_dataset_recorder_multimodal_staging_backfill_and_text_fallback(
     assert len(episodes) == 1
     assert episodes[0]["match_id"] == "bg-match-01"
 
-    # Non-fatal I/O failure: unwritable path (file blocking directory) must not crash
     blocker = tmp_path / "not_a_dir"
     blocker.write_text("occupied", encoding="utf-8")
     broken = BattlegroundsSFTDatasetRecorder(blocker / "child_ds")
@@ -7045,7 +6668,6 @@ def test_sft_dataset_recorder_multimodal_staging_backfill_and_text_fallback(
 def test_sft_dataset_agent_records_only_gameplay_not_lobby_ui(
     tmp_path: Path,
 ) -> None:
-    """Verify BattlegroundsAgent records gameplay turns (not lobby UI grounding)."""
     from skydive.dataset import (
         BattlegroundsSFTDatasetRecorder,
         read_jsonl_records,
@@ -7100,7 +6722,6 @@ def test_sft_dataset_agent_records_only_gameplay_not_lobby_ui(
         assert img_file.is_file() and img_file.stat().st_size > 0
     assert list((dataset_dir / "episodes_live").glob("*.jsonl")) == []
 
-    # Live path: lobby visual UI grounding must NOT pollute sft_turns.jsonl
     live_ds = tmp_path / "live_sft_ds"
     live_recorder = BattlegroundsSFTDatasetRecorder(
         live_ds, model_name="mock-vlm", mode="vm", duplex=True
@@ -7117,7 +6738,6 @@ def test_sft_dataset_agent_records_only_gameplay_not_lobby_ui(
         ) -> dict[str, Any]:
             ui_calls["n"] += 1
             if ui_calls["n"] == 1:
-                # Simulate clicking Play -> Hearthstone enters recruiting phase
                 with power_log.open("a", encoding="utf-8") as fh:
                     fh.write(REALISTIC_POWER_LOG + "\n")
             return {
@@ -7176,7 +6796,6 @@ def test_sft_dataset_agent_records_only_gameplay_not_lobby_ui(
     assert ui_calls["n"] >= 1
     live_turns = read_jsonl_records(live_ds / "sft_turns.jsonl")
     assert len(live_turns) >= 1
-    # Every recorded turn must be an actual gameplay phase, never lobby/menu UI click
     assert all(t["phase"] in ("recruiting", "hero_select") for t in live_turns)
     assert all("BG_LOBBY" not in t["raw_response"] for t in live_turns)
 
@@ -7185,7 +6804,6 @@ def test_sft_dataset_exporter_filtering_match_split_and_formats(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Verify stats, incomplete recovery, filters, match split, and 3 formats."""
     from scripts.export_bg_sft_dataset import (
         compute_dataset_stats,
         export_dataset,
@@ -7206,7 +6824,6 @@ def test_sft_dataset_exporter_filtering_match_split_and_formats(
     )
     jpg = make_synthetic_jpeg_frame(width=64, height=36, step=3)
 
-    # 6 finalized matches across placements 1..8 and versions v0..v2
     match_specs = [
         ("m1", 1, "v0", 0.9, True, True),
         ("m2", 2, "v1", 0.7, True, True),
@@ -7248,7 +6865,6 @@ def test_sft_dataset_exporter_filtering_match_split_and_formats(
             policy_version=pv,
         )
 
-    # Plus 1 crashed/incomplete match left in episodes_live/
     rec.record_turn(
         match_id="m_live_crash",
         turn=1,
@@ -7266,7 +6882,6 @@ def test_sft_dataset_exporter_filtering_match_split_and_formats(
         image_bytes=jpg,
     )
 
-    # 1. Stats (default finalized-only vs --include-incomplete)
     stats = compute_dataset_stats(ds_dir, include_incomplete=False)
     assert stats["matches_finalized"] == 6
     assert stats["matches_incomplete"] == 1
@@ -7275,7 +6890,7 @@ def test_sft_dataset_exporter_filtering_match_split_and_formats(
     assert abs(stats["top4_rate"] - (4 / 6)) < 1e-5
     assert stats["total_turns"] == 18
     assert stats["valid_actions_count"] == 16
-    assert stats["image_files_count"] == 13  # 4 multimodal matches * 3 + 1 live crash
+    assert stats["image_files_count"] == 13
     assert stats["policy_version_distribution"] == {"v0": 3, "v1": 6, "v2": 9}
     assert stats["disk_size_bytes"] > 0
 
@@ -7284,7 +6899,6 @@ def test_sft_dataset_exporter_filtering_match_split_and_formats(
     assert stats_inc["total_turns"] == 19
     assert stats_inc["recovered_incomplete_turns"] == 1
 
-    # 2. CLI --stats output contains key metrics
     rc = export_main(["--dataset-dir", str(ds_dir), "--stats"])
     assert rc == 0
     stdout = capsys.readouterr().out
@@ -7292,7 +6906,6 @@ def test_sft_dataset_exporter_filtering_match_split_and_formats(
     assert "Top-4:   4/6" in stdout
     assert "Policy versions (turns): v0=3, v1=6, v2=9" in stdout
 
-    # 3. Export Top-4 + valid-only + min-reward + match-level split in OpenAI format
     out_openai = tmp_path / "exp_openai"
     res_openai = export_dataset(
         dataset_dir=ds_dir,
@@ -7310,7 +6923,6 @@ def test_sft_dataset_exporter_filtering_match_split_and_formats(
     assert res_openai["val_turns"] == len(val_openai)
     assert len(train_openai) > 0 and len(val_openai) > 0
 
-    # Strict match-level split: zero overlap of match_ids between train and val
     train_mids = {r["match_id"] for r in train_openai}
     val_mids = {r["match_id"] for r in val_openai}
     assert train_mids.isdisjoint(val_mids)
@@ -7334,7 +6946,6 @@ def test_sft_dataset_exporter_filtering_match_split_and_formats(
     assert info_openai["battlegrounds_sft_train"]["formatting"] == "openai"
     assert info_openai["battlegrounds_sft_val"]["file_name"] == "val.jsonl"
 
-    # 4. ShareGPT format + --include-incomplete recovery
     out_sg = tmp_path / "exp_sharegpt"
     rc_sg = export_main(
         [
@@ -7368,7 +6979,6 @@ def test_sft_dataset_exporter_filtering_match_split_and_formats(
     assert info_sg["battlegrounds_sft_train"]["formatting"] == "sharegpt"
     assert info_sg["battlegrounds_sft_train"]["columns"]["messages"] == "conversations"
 
-    # 5. TRL format
     out_trl = tmp_path / "exp_trl"
     export_dataset(
         dataset_dir=ds_dir,
@@ -7383,7 +6993,6 @@ def test_sft_dataset_exporter_filtering_match_split_and_formats(
     assert mm_trl["messages"][1]["content"][0] == {"type": "image"}
     assert mm_trl["messages"][1]["content"][1]["type"] == "text"
 
-    # 6. Single-match split never leaks across train/val
     single_turns = [r for r in trl_rows if r["match_id"] == "m1"]
     tr_s, va_s = split_turns_by_match(single_turns, val_ratio=0.5)
     assert len(tr_s) == len(single_turns) and va_s == []
@@ -7392,7 +7001,6 @@ def test_sft_dataset_exporter_filtering_match_split_and_formats(
 def test_disconnect_prompt_and_stuck_recovery_force_restart_deadman(
     tmp_path: Path,
 ) -> None:
-    """Verify reconnect prompt, 5-target force_restart deadman, and diff reset."""
     from types import SimpleNamespace
 
     from skydive.duplex import (
@@ -7405,7 +7013,6 @@ def test_disconnect_prompt_and_stuck_recovery_force_restart_deadman(
         make_synthetic_jpeg_frame,
     )
 
-    # 1. Visual grounding prompt explicitly lists CN/EN reconnect-failed & Wi-Fi X cues
     for token in (
         "重新连接失败",
         "无法重新连接",
@@ -7424,7 +7031,6 @@ def test_disconnect_prompt_and_stuck_recovery_force_restart_deadman(
     )
     assert parsed_reconnect.screen == "DISCONNECT_POPUP"
 
-    # 2. Genuine screen change (diff >= 0.05) resets consecutive_stuck_recoveries
     ctrl_reset = DuplexStreamController(
         DryRunExecutor(),
         stuck_click_threshold=2,
@@ -7436,13 +7042,11 @@ def test_disconnect_prompt_and_stuck_recovery_force_restart_deadman(
         "<screen>GAME_OVER</screen>\n"
         "<ui_action>CLICK 0.50 0.50</ui_action>"
     )
-    # Trigger 3 stuck recoveries on a frozen screen (diff=0.0)
     for _ in range(6):
         ctrl_reset._apply_stuck_click_safeguard(frozen_action, frame_diff=0.0)
     assert ctrl_reset.consecutive_stuck_recoveries == 3
     assert ctrl_reset._stuck_recovery_idx == 3
 
-    # A genuine screen transition (diff=0.08 >= 0.05) resets stuck counters cleanly
     _, triggered = ctrl_reset._apply_stuck_click_safeguard(
         frozen_action, frame_diff=0.08
     )
@@ -7450,9 +7054,6 @@ def test_disconnect_prompt_and_stuck_recovery_force_restart_deadman(
     assert ctrl_reset.consecutive_stuck_recoveries == 0
     assert ctrl_reset._stuck_recovery_idx == 0
 
-    # 3. Exhausting all 5 stuck-recovery targets on a frozen screen triggers
-    #    needs_force_restart=True -> executor.launch_hearthstone(force_restart=True)
-    #    and respects stuck_force_restart_throttle_s cooldown!
     relaunch_calls: list[bool] = []
     frame_jpeg = make_synthetic_jpeg_frame(width=64, height=36, step=1)
 
@@ -7505,7 +7106,6 @@ def test_disconnect_prompt_and_stuck_recovery_force_restart_deadman(
         jpeg_bytes=frame_jpeg, width=64, height=36, timestamp=time.monotonic()
     )
 
-    # First 4 recoveries (8 calls with threshold=2) must NOT request force_restart yet
     for i in range(8):
         ctrl_deadman.frame_buffer.push(frozen_frame, diff=0.0, scene_cut=False)
         res = asyncio.run(
@@ -7518,7 +7118,6 @@ def test_disconnect_prompt_and_stuck_recovery_force_restart_deadman(
 
     assert ctrl_deadman.consecutive_stuck_recoveries == 4
 
-    # Calls 9 & 10 hit the 5th stuck-recovery target -> needs_force_restart=True!
     ctrl_deadman.frame_buffer.push(frozen_frame, diff=0.0, scene_cut=False)
     res9 = asyncio.run(
         ctrl_deadman.step_visual_ui_grounding(fake_client, "mock-vlm", phase="lobby")
@@ -7532,9 +7131,6 @@ def test_disconnect_prompt_and_stuck_recovery_force_restart_deadman(
     assert res10["consecutive_stuck_recoveries"] == 5
     assert res10["needs_force_restart"] is True
 
-    # 4. End-to-end BattlegroundsAgent live lobby loop:
-    #    - 1st deadman exhaustion invokes launch_hearthstone(force_restart=True)
-    #    - 2nd deadman exhaustion immediately after is throttled by 180s cooldown
     power_log = tmp_path / "deadman_Power.log"
     power_log.write_text("", encoding="utf-8")
     tailer = PowerLogTailer(power_log, from_end=False, poll_interval_s=0.005)
@@ -7546,10 +7142,8 @@ def test_disconnect_prompt_and_stuck_recovery_force_restart_deadman(
             self, *args: Any, **kwargs: Any
         ) -> dict[str, Any]:
             grounding_steps["n"] += 1
-            # Push a fresh frozen frame every step so agent keeps advancing
             self.frame_buffer.push(frozen_frame, diff=0.0, scene_cut=False)
             res = await super().step_visual_ui_grounding(*args, **kwargs)
-            # Stop after enough steps for 2 full 5-recovery deadman cycles (20 calls)
             if grounding_steps["n"] >= 22:
                 stop_event.set()
             return res
@@ -7633,7 +7227,6 @@ def test_disconnect_prompt_and_stuck_recovery_force_restart_deadman(
         srv_frozen.shutdown()
         srv_frozen.server_close()
 
-    # Two deadman cycles occurred (22 steps >= 20); 180s throttle limits to 1 restart
     assert grounding_steps["n"] >= 20
     assert relaunch_calls == [True]
     assert agent_ctrl.consecutive_stuck_recoveries < 5
@@ -7642,8 +7235,6 @@ def test_disconnect_prompt_and_stuck_recovery_force_restart_deadman(
 def test_calibrated_coordinates_upgrade_timewarped_and_pickup_drop():
     from skydive.power_log import TimewarpedOffer
 
-    # Verify normalized button coordinates against real 1920x1200 (t11_s0087.jpg)
-    # 16:10 calibration AND aspect-projected 1280x720 (16:9) scaling
     for w, h in ((1920.0, 1200.0), (1440.0, 900.0)):
         geom = BoardGeometry(w, h)
         up = geom.upgrade_button()
@@ -7652,14 +7243,10 @@ def test_calibrated_coordinates_upgrade_timewarped_and_pickup_drop():
         hp = geom.hero_power_button()
         end = geom.end_turn_button()
 
-        # UPGRADE must hit real button center (~0.400, 0.182), strictly inside
-        # real t11_s0087.jpg button bbox x=[0.370, 0.432], y=[0.130, 0.255]
         assert abs(up.x / w - 0.400) < 0.005
         assert abs(up.y / h - 0.182) < 0.008
         assert 0.375 <= up.x / w <= 0.425
 
-        # REFRESH (~0.597, 0.182), FREEZE (~0.658, 0.164),
-        # HERO_POWER (~0.591, 0.803), END_TURN (~0.842, 0.457)
         assert abs(ref.x / w - 0.597) < 0.006
         assert abs(ref.y / h - 0.182) < 0.008
         assert abs(frz.x / w - 0.658) < 0.006
@@ -7669,8 +7256,6 @@ def test_calibrated_coordinates_upgrade_timewarped_and_pickup_drop():
         assert abs(end.x / w - 0.842) < 0.006
         assert abs(end.y / h - 0.457) < 0.008
 
-        # Timewarped 5-card shop row (t15_s0003.jpg): centered at x=0.50, y=0.365,
-        # spacing ~0.082
         tw_pts = [geom.timewarped_slot(i, 5) for i in range(5)]
         assert abs(tw_pts[2].x / w - 0.500) < 1e-4
         assert abs((tw_pts[0].x + tw_pts[4].x) / (2.0 * w) - 0.500) < 1e-4
@@ -7680,7 +7265,6 @@ def test_calibrated_coordinates_upgrade_timewarped_and_pickup_drop():
         for sp in spacings:
             assert abs(sp - 0.082) < 0.003
 
-    # On 16:9 (1280x720 / 1920x1080), horizontal offsets contract by 1.6 / (16/9) = 0.9
     geom_16_9 = BoardGeometry(1280.0, 720.0)
     assert abs(geom_16_9.upgrade_button().x / 1280.0 - 0.410) < 0.003
     assert abs(geom_16_9.refresh_button().x / 1280.0 - 0.587) < 0.003
@@ -7688,7 +7272,6 @@ def test_calibrated_coordinates_upgrade_timewarped_and_pickup_drop():
     assert abs(geom_16_9.hero_power_button().x / 1280.0 - 0.582) < 0.003
     assert abs(geom_16_9.end_turn_button().x / 1280.0 - 0.808) < 0.003
 
-    # Verify BUY_TIMEWARPED uses click-pickup -> Hero (0.50, 0.77) on pickup-drop
     tw_state = BattlegroundsState(
         turn=9,
         phase="recruiting",
@@ -7750,7 +7333,6 @@ def test_power_log_tavern_upgrade_and_timewarped_tavern_lifecycle():
     assert "Timewarped" in SYSTEM_PROMPT
 
     parser = PowerLogParser()
-    # 1. Start game with real BG34 tags, local player id=5, Bob id=13
     init_lines = [
         _gs("CREATE_GAME"),
         _gs("    GameEntity EntityID=13"),
@@ -7796,8 +7378,6 @@ def test_power_log_tavern_upgrade_and_timewarped_tavern_lifecycle():
     assert s0.upgrade_cost == 4
     assert s0.gold == 5
 
-    # 2. Verify Tavern Upgrade T1 -> T2 -> T3 tracks PLAYER_TECH_LEVEL + TechUp button
-    #    even when TAG_CHANGE uses BattleTag ("灵光一现#51539") after PlayerName="你"
     upgrade_lines = [
         _gs("TAG_CHANGE Entity=灵光一现#51539 tag=RESOURCES_USED value=4"),
         _gs(
@@ -7818,7 +7398,6 @@ def test_power_log_tavern_upgrade_and_timewarped_tavern_lifecycle():
     assert s_up.upgrade_cost == 7
     assert s_up.gold == 1
 
-    # Upgrade to T3 via TechUp04 button + PLAYER_TECH_LEVEL on Player entity
     parser.feed_lines(
         [
             _gs("TAG_CHANGE Entity=灵光一现#51539 tag=PLAYER_TECH_LEVEL value=3"),
@@ -7834,7 +7413,6 @@ def test_power_log_tavern_upgrade_and_timewarped_tavern_lifecycle():
     assert parser.state.tavern_tier == 3
     assert parser.state.upgrade_cost == 8
 
-    # 3. Combat animation starts (PowerTaskList) + Timewarped Tavern (BG34 BlackMarket)
     tw_open_lines = [
         _gs(
             "    TAG_CHANGE Entity=GameEntity tag=BOARD_VISUAL_STATE value=2",
@@ -7917,7 +7495,6 @@ def test_power_log_tavern_upgrade_and_timewarped_tavern_lifecycle():
     assert parser.client_combat_animating is True
     assert parser.choice_waiting_for_ui is True
 
-    # Client finishes combat animation and opens Timewarped Tavern UI
     parser.feed_line(_gs("id=4 BEGIN", "ChoiceCardMgr.WaitThenShowChoices"))
     assert parser.is_ui_transitioning is False
 
@@ -7933,7 +7510,6 @@ def test_power_log_tavern_upgrade_and_timewarped_tavern_lifecycle():
     ]
     assert [c.cost for c in s_tw.timewarped_cards] == [2, 1, 1]
 
-    # Action masking: ONLY BUY_TIMEWARPED; ZERO locked normal-board actions
     tw_actions = generate_legal_actions(s_tw)
     assert [a.action_type for a in tw_actions] == [
         "BUY_TIMEWARPED",
@@ -7948,8 +7524,6 @@ def test_power_log_tavern_upgrade_and_timewarped_tavern_lifecycle():
     assert "TIMEWARPED Chronum=2/2" in prompt_txt
     assert "TimewarpedShop:" in prompt_txt
 
-    # 4. Buy 1-Chronum card (5340): Timewarped stays open with 1 Chronum left,
-    #    2-Chronum card (5338) is now unaffordable and masked out
     parser.feed_lines(
         [
             _gs(
@@ -7975,7 +7549,6 @@ def test_power_log_tavern_upgrade_and_timewarped_tavern_lifecycle():
     assert tw_actions2[0].action_type == "BUY_TIMEWARPED"
     assert tw_actions2[0].params["entity_id"] == 5342
 
-    # 5. Close Timewarped Tavern & restore normal gold + Bob shop
     parser.feed_lines(
         [
             _gs(
@@ -8001,7 +7574,6 @@ def test_power_log_tavern_upgrade_and_timewarped_tavern_lifecycle():
     assert {"BUY", "UPGRADE", "HERO_POWER", "END_TURN"}.issubset(norm_types)
     assert "BUY_TIMEWARPED" not in norm_types
 
-    # 6. Normal combat sync: PowerTaskList BOARD_VISUAL_STATE 2 -> 1 clears wait
     parser.feed_line(
         "D 11:25:00.0000000 PowerTaskList.DebugPrintPower() -     "
         "TAG_CHANGE Entity=GameEntity tag=BOARD_VISUAL_STATE value=2"
@@ -8017,7 +7589,6 @@ def test_power_log_tavern_upgrade_and_timewarped_tavern_lifecycle():
 
 
 def test_live_combat_anim_sync_noop_guard_and_no_ghost_matches(tmp_path: Path):
-    # --- Part A: Per-turn no-op guard prevents infinite dead clicks ---
     log_dir_a = tmp_path / "noop_logs" / "Hearthstone_2026_12_20_11_30_00"
     log_dir_a.mkdir(parents=True)
     power_log_a = log_dir_a / "Power.log"
@@ -8040,8 +7611,6 @@ def test_live_combat_anim_sync_noop_guard_and_no_ghost_matches(tmp_path: Path):
                 if line.strip().startswith("[")
             ]
             seen_action_menus.append(menu)
-            # Always try to pick action 0 (which is BUY [1] Alleycat first; once
-            # suppressed after 2 unchanged clicks, action 0 shifts to another action!)
             payload = {
                 "id": f"resp-{len(seen_action_menus)}",
                 "object": "chat.completion",
@@ -8080,7 +7649,6 @@ def test_live_combat_anim_sync_noop_guard_and_no_ghost_matches(tmp_path: Path):
         async def execute_action(self, action: Any, state: Any) -> Any:
             self.executed_actions.append(action)
             res = await super().execute_action(action, state)
-            # After 3 executed actions, end the match so we can inspect what happened
             if len(self.executed_actions) >= 3:
                 with power_log_a.open("a", encoding="utf-8") as fh:
                     fh.write(REALISTIC_POWER_LOG_PHASE2)
@@ -8111,14 +7679,11 @@ def test_live_combat_anim_sync_noop_guard_and_no_ghost_matches(tmp_path: Path):
         srv_a.server_close()
         t_a.join(timeout=5)
 
-    # First 2 attempts execute BUY [1] Alleycat with zero Power.log change;
-    # 3rd attempt MUST have suppressed Alleycat so it executes a DIFFERENT action!
     assert len(exec_a.executed_actions) == 3
     assert exec_a.executed_actions[0].label == exec_a.executed_actions[1].label
     assert exec_a.executed_actions[2].label != exec_a.executed_actions[0].label
     assert not any("Alleycat" in item for item in seen_action_menus[2])
 
-    # --- Part B: Combat/Timewarped animation sync waits for ChoiceCardMgr BEGIN ---
     log_dir_b = tmp_path / "tw_sync_logs" / "Hearthstone_2026_12_20_11_35_00"
     log_dir_b.mkdir(parents=True)
     power_log_b = log_dir_b / "Power.log"
@@ -8230,7 +7795,6 @@ def test_live_combat_anim_sync_noop_guard_and_no_ghost_matches(tmp_path: Path):
 
     asyncio.run(_run_part_b())
 
-    # --- Part C: No 0-turn ghost rows in bg_matches on stale/lobby CREATE_GAME ---
     log_dir_c = tmp_path / "ghost_logs" / "Hearthstone_2026_12_20_11_40_00"
     log_dir_c.mkdir(parents=True)
     power_log_c = log_dir_c / "Power.log"
@@ -8304,9 +7868,7 @@ def test_live_combat_anim_sync_noop_guard_and_no_ghost_matches(tmp_path: Path):
 
 
 def test_timewarped_exit_combat_cleanup_and_empty_offer_safety_invariant():
-    """Replay live L37377-L46929 Timewarped exit + post-combat tag-reset sequence."""
     parser = PowerLogParser()
-    # 1. Setup game + open Timewarped Tavern (BG34 BlackMarket, local pid=1, Bob pid=9)
     parser.feed_lines(
         [
             _gs("CREATE_GAME"),
@@ -8380,7 +7942,6 @@ def test_timewarped_exit_combat_cleanup_and_empty_offer_safety_invariant():
     assert parser.state.is_timewarped_shop is True
     assert [c.entity_id for c in parser.state.timewarped_cards] == [2508, 2509, 2511]
 
-    # 2. Exact live L37378-L37441: buy id=2509 into HAND and exit Timewarped Tavern
     parser.feed_lines(
         [
             _gs(
@@ -8414,9 +7975,6 @@ def test_timewarped_exit_combat_cleanup_and_empty_offer_safety_invariant():
     assert parser.state.is_timewarped_shop is False
     assert parser.state.timewarped_cards == []
 
-    # 3. Exact live L38055 & L41154-L41247: combat starts, then Hearthstone destroys
-    #    unbought offers (ZONE=REMOVEDFROMGAME) and resets card-def tags re-emitting
-    #    IS_A_SHOP_CHOICE_CARD=1 on REMOVEDFROMGAME entities during combat!
     parser.feed_lines(
         [
             _gs("    TAG_CHANGE Entity=GameEntity tag=BOARD_VISUAL_STATE value=2"),
@@ -8450,7 +8008,6 @@ def test_timewarped_exit_combat_cleanup_and_empty_offer_safety_invariant():
                 "zone=SETASIDE zonePos=0 cardId=BG37_Giant_896 player=1] "
                 "tag=IS_A_SHOP_CHOICE_CARD value=1"
             ),
-            # Return to Turn 26 normal recruiting (L41247, L41965, L42018)
             _gs("    TAG_CHANGE Entity=GameEntity tag=BOARD_VISUAL_STATE value=1"),
             _gs("    TAG_CHANGE Entity=GameEntity tag=TURN value=26"),
             _gs("TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_START_TRIGGERS"),
@@ -8465,7 +8022,6 @@ def test_timewarped_exit_combat_cleanup_and_empty_offer_safety_invariant():
             _gs("    tag=ATK value=4"),
             _gs("    tag=HEALTH value=4"),
             _gs("    tag=ZONE value=PLAY"),
-            # PowerTaskList client replay (L46449-L46930)
             _gs(
                 "    TAG_CHANGE Entity=[entityName=时空扭曲商贩元素 id=2508 "
                 "zone=SETASIDE zonePos=0 cardId=BG34_Giant_067 player=1] "
@@ -8492,7 +8048,6 @@ def test_timewarped_exit_combat_cleanup_and_empty_offer_safety_invariant():
     assert "BUY_TIMEWARPED" not in t26_types
     assert all("finish Timewarped Tavern" not in a.label for a in t26_actions)
 
-    # 4. BACON_TURNS_UNTIL_ALT_TAVERN > 0 and STEP=MAIN_COMBAT both clear active TW
     parser.feed_lines(
         [
             _gs(
@@ -8534,7 +8089,6 @@ def test_timewarped_exit_combat_cleanup_and_empty_offer_safety_invariant():
     parser.feed_line(_gs("TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_COMBAT"))
     assert parser.state.is_timewarped_shop is False
 
-    # 5. state_prompt.py safety invariant: empty timewarped_cards NEVER masks recruiting
     stale_tw_state = BattlegroundsState(
         turn=26,
         phase="recruiting",
@@ -8591,7 +8145,6 @@ def _make_test_jpeg(color: tuple[int, int, int]) -> bytes:
 
 
 def test_live_view_relay_read_only_health_frame_mjpeg_fanout_and_viewer_cap():
-    """Verify relay read-only boundary, /health, /frame.jpg, fan-out & viewer cap."""
     import base64
     from http import HTTPStatus
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8676,7 +8229,6 @@ def test_live_view_relay_read_only_health_frame_mjpeg_fanout_and_viewer_cap():
 
     try:
         with httpx.Client(timeout=3.0, trust_env=False) as client:
-            # 1. Read-only boundary: mutating methods -> 405, unknown GET -> 404
             for method, path in (
                 ("POST", "/click"),
                 ("POST", "/drag"),
@@ -8711,7 +8263,6 @@ def test_live_view_relay_read_only_health_frame_mjpeg_fanout_and_viewer_cap():
             opt_bad = client.options(f"{relay_url}/click")
             assert opt_bad.status_code == 404
 
-            # 2. /frame.jpg returns valid JPEG bytes and queries 960x540 q=72
             r_frame = client.get(f"{relay_url}/frame.jpg")
             assert r_frame.status_code == 200
             assert r_frame.headers.get("content-type") == "image/jpeg"
@@ -8730,7 +8281,6 @@ def test_live_view_relay_read_only_health_frame_mjpeg_fanout_and_viewer_cap():
                     "quality": ["72"],
                 }
 
-            # 3. /health reports upstream_ok, frame_age_ms, and active poll FPS
             r_health = client.get(f"{relay_url}/health")
             assert r_health.status_code == 200
             health = r_health.json()
@@ -8743,12 +8293,10 @@ def test_live_view_relay_read_only_health_frame_mjpeg_fanout_and_viewer_cap():
             assert health["max_viewers"] == 2
             assert health["current_poll_fps"] == pytest.approx(12.0)
 
-            # Adaptive throttling back to idle_fps once frame_active_window expires
             time.sleep(0.30)
             health_idle = client.get(f"{relay_url}/health").json()
             assert health_idle["current_poll_fps"] == pytest.approx(0.5)
 
-            # 4. /stream.mjpg multipart fan-out + viewer cap (max=2 -> 3rd gets 503)
             viewer_frames: list[list[bytes]] = [[], []]
             viewer_ready = [threading.Event(), threading.Event()]
             viewer_release = threading.Event()
@@ -8809,7 +8357,6 @@ def test_live_view_relay_read_only_health_frame_mjpeg_fanout_and_viewer_cap():
             assert viewer_ready[1].wait(timeout=3.0)
             assert not viewer_errors
 
-            # While 2 viewers are connected, a 3rd viewer must receive 503
             r_cap = client.get(f"{relay_url}/stream.mjpg")
             assert r_cap.status_code == 503
             health_live = client.get(f"{relay_url}/health").json()
@@ -8828,10 +8375,8 @@ def test_live_view_relay_read_only_health_frame_mjpeg_fanout_and_viewer_cap():
 
             with vm_lock:
                 calls_during_stream = vm_state["calls"] - calls_before_stream
-            # Single upstream poller shared across both viewers
             assert calls_during_stream >= 1
 
-            # Wait briefly for disconnect cleanup
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
                 if client.get(f"{relay_url}/health").json()["active_viewers"] == 0:
@@ -8839,7 +8384,6 @@ def test_live_view_relay_read_only_health_frame_mjpeg_fanout_and_viewer_cap():
                 time.sleep(0.05)
             assert client.get(f"{relay_url}/health").json()["active_viewers"] == 0
 
-            # 5. Transient upstream error: serves cached frame until stale threshold
             with vm_lock:
                 vm_state["fail"] = True
             assert hub.fetch_once() is None
@@ -8847,12 +8391,10 @@ def test_live_view_relay_read_only_health_frame_mjpeg_fanout_and_viewer_cap():
             assert h_err["ok"] is True
             assert h_err["upstream_ok"] is False
             assert h_err["consecutive_errors"] >= 1
-            # Still fresh (< 0.35s) -> serves cached JPEG
             r_cached = client.get(f"{relay_url}/frame.jpg")
             assert r_cached.status_code == 200
             assert r_cached.content[:2] == b"\xff\xd8"
 
-            # After stale_after_seconds -> returns 503 and reports frame_stale=True
             time.sleep(0.45)
             r_stale = client.get(f"{relay_url}/frame.jpg")
             assert r_stale.status_code == 503
@@ -8872,7 +8414,6 @@ def test_live_view_relay_read_only_health_frame_mjpeg_fanout_and_viewer_cap():
 def test_live_view_relay_trycloudflare_extraction_atomic_url_file_and_supervisor(
     tmp_path: Path,
 ):
-    """Verify trycloudflare regex, atomic url-file write/clear, and supervisor."""
     import stat
     import sys
 
@@ -8902,14 +8443,11 @@ def test_live_view_relay_trycloudflare_extraction_atomic_url_file_and_supervisor
     )
     assert written == "https://hearth-rl-live-42.trycloudflare.com/stream.mjpg"
     assert url_file.read_text(encoding="utf-8") == f"{written}\n"
-    # No leftover temp files in directory
     assert [p.name for p in url_file.parent.iterdir()] == ["live-stream-url.txt"]
 
     clear_stream_url_file(url_file)
     assert url_file.read_text(encoding="utf-8") == ""
 
-    # End-to-end supervisor test with a tiny fake cloudflared script:
-    # run #1 emits URL #1 and exits; run #2 emits URL #2 and stays alive until SIGTERM.
     state_counter = tmp_path / "cf_runs.txt"
     fake_cf = tmp_path / "fake_cloudflared.py"
     fake_cf.write_text(
@@ -8974,7 +8512,6 @@ def test_read_live_stream_url_mtime_cache_and_dynamic_heartbeat_publishing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Verify mtime-cached read_live_stream_url & zero-restart heartbeat updates."""
     from scripts.bg_live_view_relay import clear_stream_url_file, write_stream_url_file
     from scripts.run_bg_online_rl import build_arg_parser, run_online_rl
     from skydive.agent import BattlegroundsAgent
@@ -8988,7 +8525,6 @@ def test_read_live_stream_url_mtime_cache_and_dynamic_heartbeat_publishing(
         validate_live_stream_url,
     )
 
-    # 1. URL validation allow-list & rejections
     for ok_url in (
         "https://abc-123.trycloudflare.com/stream.mjpg",
         "https://live.cormick.tech/stream.mjpg",
@@ -9011,7 +8547,6 @@ def test_read_live_stream_url_mtime_cache_and_dynamic_heartbeat_publishing(
     ):
         assert validate_live_stream_url(bad_url) is None
 
-    # 2. mtime cache skips re-reading unchanged file & reloads on atomic rewrite
     url_file = tmp_path / "live-stream-url.txt"
     assert read_live_stream_url(url_file, None) is None
     assert (
@@ -9040,9 +8575,8 @@ def test_read_live_stream_url_mtime_cache_and_dynamic_heartbeat_publishing(
         read_live_stream_url(url_file, None)
         == "https://first-tunnel.trycloudflare.com/stream.mjpg"
     )
-    assert read_calls == 1  # served from mtime cache
+    assert read_calls == 1
 
-    # Atomic replace with new tunnel URL immediately invalidates cache
     write_stream_url_file(url_file, "https://second-tunnel.trycloudflare.com")
     assert (
         read_live_stream_url(url_file, None)
@@ -9050,12 +8584,10 @@ def test_read_live_stream_url_mtime_cache_and_dynamic_heartbeat_publishing(
     )
     assert read_calls == 2
 
-    # Clearing file returns None (standby)
     clear_stream_url_file(url_file)
     assert read_live_stream_url(url_file, None) is None
     assert read_calls == 3
 
-    # 3. build_stream_telemetry & build_duplex_telemetry carry live_mjpeg_url cleanly
     mjpeg_only = build_stream_telemetry(
         live_mjpeg_url="https://second-tunnel.trycloudflare.com/stream.mjpg"
     )
@@ -9077,7 +8609,6 @@ def test_read_live_stream_url_mtime_cache_and_dynamic_heartbeat_publishing(
     }
     assert build_duplex_telemetry(enabled=True, stream=combined)["stream"] == combined
 
-    # 4. Dynamic hot-reload inside BattlegroundsAgent heartbeats (zero restart)
     write_stream_url_file(url_file, "https://hb-one.trycloudflare.com")
     agent = BattlegroundsAgent(
         stream_bilibili_room="22637261",
@@ -9102,7 +8633,6 @@ def test_read_live_stream_url_mtime_cache_and_dynamic_heartbeat_publishing(
     assert "live_mjpeg_url" not in snap_3["duplex"]["stream"]
     assert snap_3["duplex"]["stream"]["bilibili_room_id"] == "22637261"
 
-    # 5. End-to-end run_bg_online_rl CLI flags & Supabase heartbeat publication
     parser = build_arg_parser()
     parsed_cli = parser.parse_args(
         [
@@ -9174,7 +8704,6 @@ def test_read_live_stream_url_mtime_cache_and_dynamic_heartbeat_publishing(
 
 
 def test_supabase_realtime_presence_ping_ttl_and_frame_size_bound():
-    """Verify Phoenix presence/ping TTL tracking, CLI flags, and <=200KB frame cap."""
     import base64
     import io
 
@@ -9190,7 +8719,6 @@ def test_supabase_realtime_presence_ping_ttl_and_frame_size_bound():
         prepare_broadcast_jpeg,
     )
 
-    # 1. CLI flags & defaults
     parser = build_arg_parser()
     args = parser.parse_args(
         [
@@ -9220,7 +8748,6 @@ def test_supabase_realtime_presence_ping_ttl_and_frame_size_bound():
     assert args.broadcast_quality == 62
     assert args.viewer_ttl_seconds == 15.0
 
-    # 2. WS URL builder & secret redaction
     full_ws, redacted_ws = build_supabase_realtime_ws_url(
         "https://demo-proj.supabase.co", "sb_secret_xyz"
     )
@@ -9233,7 +8760,6 @@ def test_supabase_realtime_presence_ping_ttl_and_frame_size_bound():
         "wss://demo-proj.supabase.co/realtime/v1/websocket?"
     )
 
-    # 3. Presence + viewer_ping TTL tracking (excluding self "relay-host")
     hub = FrameRelayHub(
         vm_url="http://127.0.0.1:1",
         active_fps=3.0,
@@ -9244,7 +8770,7 @@ def test_supabase_realtime_presence_ping_ttl_and_frame_size_bound():
         supabase_url="https://demo-proj.supabase.co",
         supabase_key="sb_secret_xyz",
         channel="bg-live-video",
-        broadcast_fps=9.0,  # clamped to max safe 4.0
+        broadcast_fps=9.0,
         viewer_ttl_seconds=20.0,
     )
     try:
@@ -9252,7 +8778,6 @@ def test_supabase_realtime_presence_ping_ttl_and_frame_size_bound():
         pub._connected = True
         t = 100.0
 
-        # Own presence key "relay-host" must NOT count as a viewer
         assert (
             pub.handle_message(
                 {
@@ -9265,7 +8790,6 @@ def test_supabase_realtime_presence_ping_ttl_and_frame_size_bound():
         )
         assert hub.current_poll_fps(now=t) == pytest.approx(0.25)
 
-        # Presence join -> 1 viewer, wakes VM demand to broadcast_fps
         assert (
             pub.handle_message(
                 {
@@ -9281,7 +8805,6 @@ def test_supabase_realtime_presence_ping_ttl_and_frame_size_bound():
         )
         assert hub.current_poll_fps(now=t) == pytest.approx(4.0)
 
-        # presence_diff join + viewer_ping (deduped for viewer-a, new for viewer-c)
         assert (
             pub.handle_message(
                 {
@@ -9327,7 +8850,6 @@ def test_supabase_realtime_presence_ping_ttl_and_frame_size_bound():
             == 3
         )
 
-        # Leave viewer-b -> 2 viewers
         assert (
             pub.handle_message(
                 {
@@ -9342,11 +8864,9 @@ def test_supabase_realtime_presence_ping_ttl_and_frame_size_bound():
             == 2
         )
 
-        # After TTL (t + 22.5 > t + 2.0 + 20.0), viewer-c expires; viewer-a remains
         assert pub.sync_demand(now=t + 22.5) == 1
         assert hub.current_poll_fps(now=t + 22.5) == pytest.approx(4.0)
 
-        # Leave viewer-a -> 0 viewers -> hub returns to idle_fps
         assert (
             pub.handle_message(
                 {
@@ -9362,7 +8882,6 @@ def test_supabase_realtime_presence_ping_ttl_and_frame_size_bound():
         )
         assert hub.current_poll_fps(now=t + 23.0) == pytest.approx(0.25)
 
-        # 4. Frame broadcast JSON contract & strict <= 200 KB base64 bound
         rng = np.random.default_rng(7)
         noisy = rng.integers(0, 256, size=(720, 1280, 3), dtype=np.uint8)
         raw_buf = io.BytesIO()
@@ -9391,7 +8910,6 @@ def test_supabase_realtime_presence_ping_ttl_and_frame_size_bound():
         assert decoded[:2] == b"\xff\xd8"
         assert decoded[-2:] == b"\xff\xd9"
 
-        # Tight cap triggers iterative quality/size reduction
         tight_b64, tw, th = prepare_broadcast_jpeg(
             big_jpeg, max_width=800, max_height=450, quality=80, max_b64_bytes=16000
         )
@@ -9402,7 +8920,6 @@ def test_supabase_realtime_presence_ping_ttl_and_frame_size_bound():
 
 
 def test_supabase_realtime_ws_idle_gating_broadcast_and_health_secret_safety():
-    """End-to-end Phoenix WS: idle gating, presence/ping broadcast, safe /health."""
     import base64
     from http import HTTPStatus
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9455,7 +8972,6 @@ def test_supabase_realtime_ws_idle_gating_broadcast_and_health_secret_safety():
     vm_thread = threading.Thread(target=vm_server.serve_forever, daemon=True)
     vm_thread.start()
 
-    # Local mock Phoenix WebSocket server running on its own asyncio thread
     ws_records: dict[str, Any] = {
         "joins": [],
         "heartbeats": [],
@@ -9590,7 +9106,6 @@ def test_supabase_realtime_ws_idle_gating_broadcast_and_health_secret_safety():
         }
 
         with httpx.Client(timeout=3.0, trust_env=False) as client:
-            # 1. Zero-viewer idle gating: 0 broadcasts sent & hub remains at idle_fps
             time.sleep(0.6)
             assert len(ws_records["broadcasts"]) == 0
             assert len(ws_records["heartbeats"]) >= 1
@@ -9605,7 +9120,6 @@ def test_supabase_realtime_ws_idle_gating_broadcast_and_health_secret_safety():
             assert secret_key not in h_idle_resp.text
             assert "apikey" not in h_idle_resp.text
 
-            # 2. Viewer joins via presence_diff + viewer_ping -> starts broadcasting
             _push_to_client(
                 {
                     "topic": "realtime:bg-live-video",
@@ -9660,7 +9174,6 @@ def test_supabase_realtime_ws_idle_gating_broadcast_and_health_secret_safety():
             assert h_live["current_poll_fps"] == pytest.approx(4.0)
             assert secret_key not in h_live_resp.text
 
-            # 3. Presence leaves + ping TTL expires -> returns to 0 viewers & idle_fps
             _push_to_client(
                 {
                     "topic": "realtime:bg-live-video",
@@ -9707,7 +9220,6 @@ def test_aspect_ratio_projection_1920x933_1080p_1440x900_and_gameplay():
     )
     from skydive.power_log import TimewarpedOffer
 
-    # Measured glowing blue 开始 Play button bbox from live_stuck_check.jpg (1920x933)
     live_play_bbox_x = (0.6800, 0.7612)
     live_play_bbox_y = (0.7111, 0.8800)
     live_play_center = (0.7206, 0.7956)
@@ -9717,8 +9229,6 @@ def test_aspect_ratio_projection_1920x933_1080p_1440x900_and_gameplay():
     geom_1440 = BoardGeometry(1440.0, 900.0)
     geom_1428 = BoardGeometry(1428.0, 963.0)
 
-    # 1. Projected BG_LOBBY_PLAY_COORDS hits dead-center of live_stuck_check.jpg
-    #    开始 button on 1920x933 AND matches exact geometry on 1080p, 1440x900, 1428x963
     p_live = project_reference_coords(*BG_LOBBY_PLAY_COORDS, geom_live)
     assert live_play_bbox_x[0] <= p_live[0] <= live_play_bbox_x[1]
     assert live_play_bbox_y[0] <= p_live[1] <= live_play_bbox_y[1]
@@ -9728,11 +9238,9 @@ def test_aspect_ratio_projection_1920x933_1080p_1440x900_and_gameplay():
     assert 1305.0 <= px_live.x <= 1461.0
     assert 663.0 <= px_live.y <= 821.0
 
-    # 1920x1080 (exact 16:9 reference) -> identity
     p_1080 = project_reference_coords(*BG_LOBBY_PLAY_COORDS, geom_1080)
     assert p_1080 == BG_LOBBY_PLAY_COORDS
 
-    # 1440x900 (16:10, narrower than 16:9) -> expands outward symmetrically
     p_1440 = project_reference_coords(*BG_LOBBY_PLAY_COORDS, geom_1440)
     expected_1440_x = round(
         0.5 + (BG_LOBBY_PLAY_COORDS[0] - 0.5) * (UI_REFERENCE_ASPECT / 1.6), 4
@@ -9740,22 +9248,18 @@ def test_aspect_ratio_projection_1920x933_1080p_1440x900_and_gameplay():
     assert p_1440 == (expected_1440_x, BG_LOBBY_PLAY_COORDS[1])
     assert p_1440[0] > p_1080[0] > p_live[0]
 
-    # 1428x963 (legacy windowed Mac) -> recovers ~0.8057
     p_1428 = project_reference_coords(*BG_LOBBY_PLAY_COORDS, geom_1428)
     assert abs(p_1428[0] - 0.8057) < 0.002
 
-    # Horizontally centered coordinates (x=0.50) stay invariant across all aspect ratios
     for g in (geom_live, geom_1080, geom_1440, geom_1428):
         assert project_reference_coords(*BATTLEGROUNDS_MENU_COORDS, g) == (0.5, 0.375)
 
-    # Extreme aspect clamping stays safely within [0.01, 0.99]
     clamped_narrow = project_reference_coords(
         *SAFE_BACK_COORDS, BoardGeometry(500.0, 1000.0)
     )
     assert 0.01 <= clamped_narrow[0] <= 0.99
     assert clamped_narrow[0] == 0.99
 
-    # 2. Gameplay buttons & Timewarped cards project on 1920x933 vs 16:9 vs 16:10
     for name, fn_name, ref_16_10_x, ref_y in (
         ("UPGRADE", "upgrade_button", 512.0 / 1280.0, 131.0 / 720.0),
         ("REFRESH", "refresh_button", 764.0 / 1280.0, 131.0 / 720.0),
@@ -9773,10 +9277,8 @@ def test_aspect_ratio_projection_1920x933_1080p_1440x900_and_gameplay():
         assert abs(pt_1440.x / 1440.0 - ref_16_10_x) < 1e-3, name
         assert abs(pt_live.y / 933.0 - ref_y) < 1e-3, name
 
-    # END_TURN on 1920x933 (~0.766) stays well inside the 4:3 board edge (~0.824)
     assert geom_live.end_turn_button().x / 1920.0 < 0.78
 
-    # BUY_TIMEWARPED cards remain symmetric and properly spaced on 1920x933
     tw_state = BattlegroundsState(
         turn=9,
         phase="recruiting",
@@ -9794,10 +9296,8 @@ def test_aspect_ratio_projection_1920x933_1080p_1440x900_and_gameplay():
     c4 = action_to_commands(tw_actions[4], tw_state, geom_live)[0]
     assert abs(c2.x1 / 1920.0 - 0.5) < 1e-3
     assert abs((c0.x1 + c4.x1) / (2.0 * 1920.0) - 0.5) < 1e-3
-    # Card spacing contracts by 1.6 / (1920/933) = 0.7775 -> ~0.0638
     assert abs((c4.x1 - c0.x1) / (4.0 * 1920.0) - 0.0638) < 0.002
 
-    # 3. VMHttpExecutor dynamically updates geometry from /health on window resize
     bounds_seq = [
         {"width": 1920.0, "height": 933.0, "offset_x": 0.0, "offset_y": 0.0},
         {"width": 1440.0, "height": 900.0, "offset_x": 40.0, "offset_y": 28.0},
@@ -9850,8 +9350,6 @@ def test_vlm_grounding_no_double_projection_and_dynamic_fallback():
     geom_live = BoardGeometry(1920.0, 933.0, 10.0, 20.0)
     geom_ultrawide = BoardGeometry(2560.0, 1080.0, 0.0, 0.0)
 
-    # 1. VLM raw coords on BG_LOBBY / MAIN_MENU (centered band) / HERO_SELECT / POPUP
-    #    must NEVER be overwritten or double-projected
     raw_cases = [
         (
             geom_live,
@@ -9915,14 +9413,11 @@ def test_vlm_grounding_no_double_projection_and_dynamic_fallback():
             assert guarded.guardrail_applied is expect_guard
             await ctrl.execute_ui_action(guarded)
             cmd = ex.history[-1]
-            # Exact single mapping to live pixels — ZERO double-projection!
             assert cmd.x1 == pytest.approx(round(geom.offset_x + ex_x * geom.width, 2))
             assert cmd.y1 == pytest.approx(round(geom.offset_y + ex_y * geom.height, 2))
 
     asyncio.run(_check_no_double_proj())
 
-    # 2. Fallback paths (e.g. mistagged BG_INTRO clicking off-target, or GAME_OVER)
-    #    project reference coords ONCE to live geometry
     off_target_intro = parse_ui_action(
         '<think>Shows 开始 Play button.</think>\n'
         "<screen>BG_INTRO</screen>\n"
@@ -9953,13 +9448,10 @@ def test_base_model_ui_grounding_headers_and_bg_lobby_gameover_guard():
         parse_ui_action,
     )
 
-    # 2. Synthetic BG_LOBBY frame at 1920x933 triggers detect_bg_lobby_play_button
-    #    while desaturated GAME_OVER & solid blue screens return None
     def _make_bg_lobby_jpeg_1920x933() -> bytes:
         w, h = 640, 360
         img = Image.new("RGB", (w, h), (42, 30, 22))
         draw = ImageDraw.Draw(img)
-        # Wooden BG panel + glowing round cyan-blue 开始 button at (0.720, 0.795)
         draw.rectangle([int(w * 0.18), 0, int(w * 0.82), h], fill=(95, 72, 48))
         cx, cy = int(w * 0.7206), int(h * 0.7956)
         rx, ry = int(w * 0.041), int(h * 0.085)
@@ -9992,9 +9484,6 @@ def test_base_model_ui_grounding_headers_and_bg_lobby_gameover_guard():
     assert detect_bg_lobby_play_button(gameover_jpg, geom_live) is None
     assert detect_bg_lobby_play_button(solid_blue_jpg, geom_live) is None
 
-    # 3. Visual UI grounding asks archon for base weights + no RL recording
-    #    (`x-archon-adapter: base`, `x-archon-record: 0`), never a repetition
-    #    penalty, and the visual guard rescues a BG_LOBBY -> GAME_OVER misclass
     seen_upstream_headers: list[dict[str, str] | None] = []
     seen_upstream_kwargs: list[dict[str, Any]] = []
 
@@ -10006,7 +9495,6 @@ def test_base_model_ui_grounding_headers_and_bg_lobby_gameover_guard():
             seen_upstream_headers.append(kw.get("extra_headers"))
             seen_upstream_kwargs.append(kw)
             if call_n["n"] == 1:
-                # Simulate misclassified GAME_OVER on real BG_LOBBY frame
                 content = (
                     "<think>Looks like end of match.</think>\n"
                     "<screen>GAME_OVER</screen>\n"
@@ -10054,7 +9542,6 @@ def test_base_model_ui_grounding_headers_and_bg_lobby_gameover_guard():
             client, "default", phase="lobby", force=True
         )
         assert res["ok"] is True
-        # VisualGuard rescued GAME_OVER -> BG_LOBBY right on the blue 开始 button!
         assert res["screen"] == "BG_LOBBY"
         assert 0.6800 <= res["parsed"].x1 <= 0.7612
         assert 0.7111 <= res["parsed"].y1 <= 0.8800
@@ -10064,7 +9551,6 @@ def test_base_model_ui_grounding_headers_and_bg_lobby_gameover_guard():
         }
         assert "extra_body" not in seen_upstream_kwargs[0]
 
-        # Explicit use_base_model=False keeps the policy adapter, still unrecorded
         res2 = await ctrl.step_visual_ui_grounding(
             client,
             "default",
@@ -10076,7 +9562,6 @@ def test_base_model_ui_grounding_headers_and_bg_lobby_gameover_guard():
         assert seen_upstream_headers[1] == {"x-archon-record": "0"}
         assert (res2["parsed"].x1, res2["parsed"].y1) == (0.721, 0.795)
 
-        # Opting back into recording on the policy adapter sends no archon headers
         await ctrl.step_visual_ui_grounding(
             client,
             "default",
@@ -10089,7 +9574,6 @@ def test_base_model_ui_grounding_headers_and_bg_lobby_gameover_guard():
 
     asyncio.run(_run_base_model_and_guard())
 
-    # 4. Stuck recovery on 1920x933 projects BG_LOBBY_PLAY_COORDS inside live 开始 bbox
     ctrl_stuck = DuplexStreamController(
         DryRunExecutor(geometry=geom_live), stuck_click_threshold=3
     )
@@ -10115,7 +9599,6 @@ def test_base_model_ui_grounding_headers_and_bg_lobby_gameover_guard():
 
 
 def test_bg_lobby_rating_box_projection_and_ocr_and_vlm_fallback(monkeypatch):
-    """Aspect-projected rating ROI, macOS Vision OCR on real frame, and VLM fallback."""
     import io
     import sys
     from types import SimpleNamespace
@@ -10136,7 +9619,6 @@ def test_bg_lobby_rating_box_projection_and_ocr_and_vlm_fallback(monkeypatch):
     )
     from skydive.executor import BoardGeometry, DryRunExecutor
 
-    # 1. Aspect-projected BG_LOBBY_RATING_BOX_REF on 16:9, 1920x933, 16:10, 4:3
     assert project_bg_lobby_rating_box(None) == BG_LOBBY_RATING_BOX_REF
     assert (
         project_bg_lobby_rating_box(BoardGeometry(1920.0, 1080.0))
@@ -10152,7 +9634,6 @@ def test_bg_lobby_rating_box_projection_and_ocr_and_vlm_fallback(monkeypatch):
     assert box_1610[0] > BG_LOBBY_RATING_BOX_REF[0]
     assert box_1610[2] > BG_LOBBY_RATING_BOX_REF[2]
 
-    # 2. Strict rating integer validation & <rating> tag parsing
     assert parse_rating_int(0) == 0
     assert parse_rating_int("0") == 0
     assert parse_rating_int("572") == 572
@@ -10180,7 +9661,6 @@ def test_bg_lobby_rating_box_projection_and_ocr_and_vlm_fallback(monkeypatch):
     assert parsed.screen == "BG_LOBBY"
     assert parsed.rating == 572
 
-    # 3. Real macOS Vision OCR on live_stuck_check.jpg (800x450 and 640x360)
     geom_live = BoardGeometry(1920.0, 933.0)
     live_jpg_path = Path(
         "/Users/bear/Library/Application Support/orca/agy-sessions/"
@@ -10190,7 +9670,6 @@ def test_bg_lobby_rating_box_projection_and_ocr_and_vlm_fallback(monkeypatch):
     if sys.platform == "darwin" and live_jpg_path.is_file():
         live_bytes = live_jpg_path.read_bytes()
         assert extract_bg_lobby_rating(live_bytes, geom_live) == 572
-        # Verify downscaled duplex 640x360 JPEG q=70 also reads exact 572
         with Image.open(io.BytesIO(live_bytes)) as img:
             buf640 = io.BytesIO()
             img.convert("RGB").resize((640, 360)).save(
@@ -10198,7 +9677,6 @@ def test_bg_lobby_rating_box_projection_and_ocr_and_vlm_fallback(monkeypatch):
             )
         assert extract_bg_lobby_rating(buf640.getvalue(), geom_live) == 572
 
-    # 4. Synthetic lobby frame with mocked OCR + VLM <rating> fallback + VisualGuard
     def _make_lobby_jpg() -> bytes:
         img = Image.new("RGB", (640, 360), (62, 42, 24))
         px = img.load()
@@ -10220,7 +9698,6 @@ def test_bg_lobby_rating_box_projection_and_ocr_and_vlm_fallback(monkeypatch):
         )
         == 572
     )
-    # Non-BG_LOBBY frame without blue play button is gated out without calling OCR
     solid_dark = io.BytesIO()
     Image.new("RGB", (640, 360), (20, 20, 20)).save(solid_dark, format="JPEG")
     called = {"n": 0}
@@ -10238,7 +9715,6 @@ def test_bg_lobby_rating_box_projection_and_ocr_and_vlm_fallback(monkeypatch):
     assert called["n"] == 0
 
     async def _run_grounding() -> None:
-        # Case A: VisualGuard rescues GAME_OVER -> BG_LOBBY and OCR extracts rating
         monkeypatch.setattr(
             "skydive.duplex._ocr_pil_image_macos_vision",
             lambda _crop: [("572", 0.98)],
@@ -10287,7 +9763,6 @@ def test_bg_lobby_rating_box_projection_and_ocr_and_vlm_fallback(monkeypatch):
         assert res_guard["screen"] == "BG_LOBBY"
         assert res_guard["rating"] == 572
 
-        # Case B: OCR unavailable -> falls back to VLM <rating>572</rating>
         monkeypatch.setattr(
             "skydive.duplex._ocr_pil_image_macos_vision",
             lambda _crop: None,
@@ -10335,7 +9810,6 @@ def test_bg_lobby_rating_box_projection_and_ocr_and_vlm_fallback(monkeypatch):
 
 
 def test_telemetry_mmr_non_clobber_and_match_backfill(tmp_path: Path):
-    """upsert_agent_status preserves MMR when mmr=None; update_match_mmr patches."""
     requests_seen: list[tuple[str, str, str, Any]] = []
 
     def _mock_transport(request: httpx.Request) -> httpx.Response:
@@ -10358,11 +9832,9 @@ def test_telemetry_mmr_non_clobber_and_match_backfill(tmp_path: Path):
             http_client=mock_http,
         )
         try:
-            # 1. Fresh DB: latest_mmr() is None, fetch_latest_mmr() falls back to remote
             assert client.latest_mmr() is None
             assert await client.fetch_latest_mmr() == 715
 
-            # 2. Fresh DB upsert with mmr=None still defaults to 0
             s0 = await client.upsert_agent_status(
                 phase="matching",
                 is_live=True,
@@ -10374,7 +9846,6 @@ def test_telemetry_mmr_non_clobber_and_match_backfill(tmp_path: Path):
             )
             assert s0["mmr"] == 0
 
-            # 3. Write positive mmr=572, then upsert with mmr=None -> must NOT clobber!
             s1 = await client.upsert_agent_status(
                 phase="matching",
                 is_live=True,
@@ -10399,7 +9870,6 @@ def test_telemetry_mmr_non_clobber_and_match_backfill(tmp_path: Path):
             assert s2["mmr"] == 572
             assert client.read_table("bg_agent_status")[0]["mmr"] == 572
 
-            # 4. Upsert match with mmr_before=572, then backfill mmr_after=640
             await client.upsert_match(
                 match_id="bg-mmr-1",
                 started_at="2026-12-23T12:00:00+00:00",
@@ -10447,7 +9917,6 @@ def test_telemetry_mmr_non_clobber_and_match_backfill(tmp_path: Path):
 
 
 def test_agent_cross_match_mmr_stamping_and_bg_lobby_backfill(tmp_path: Path):
-    """BG_LOBBY MMR stamps match mmr_before and backfills mmr_after on next lobby."""
     from skydive.power_log import BattlegroundsState, HeroState
 
     patch_calls: list[tuple[str, dict[str, Any]]] = []
@@ -10480,11 +9949,9 @@ def test_agent_cross_match_mmr_stamping_and_bg_lobby_backfill(tmp_path: Path):
             duplex_enabled=False,
         )
         try:
-            # 1. Pre-match BG_LOBBY observes 572
             await agent._record_observed_mmr(572)
             assert agent.current_mmr == 572
 
-            # 2. Match 1 starts and finalizes before returning to BG_LOBBY
             m1_state = BattlegroundsState(
                 game_id="bg-live-1",
                 turn=10,
@@ -10521,7 +9988,6 @@ def test_agent_cross_match_mmr_stamping_and_bg_lobby_backfill(tmp_path: Path):
             assert rows_mid["bg-live-1"]["mmr_after"] is None
             assert rows_mid["bg-live-1"]["mmr_delta"] is None
 
-            # 3. Post-match BG_LOBBY observes 640 -> backfills Match 1 & seeds Match 2
             await agent._record_observed_mmr(640)
             await telemetry.upsert_agent_status(
                 phase="matching",
@@ -10541,11 +10007,9 @@ def test_agent_cross_match_mmr_stamping_and_bg_lobby_backfill(tmp_path: Path):
                 {"mmr_before": 572, "mmr_after": 640, "mmr_delta": 68},
             )
 
-            # Second identical BG_LOBBY frame must not send duplicate PATCH
             await agent._record_observed_mmr(640)
             assert len(patch_calls) == 1
 
-            # 4. Match 2 starts with mmr_before=640
             m2_state = BattlegroundsState(
                 game_id="bg-live-2",
                 turn=1,
@@ -10570,7 +10034,6 @@ def test_agent_cross_match_mmr_stamping_and_bg_lobby_backfill(tmp_path: Path):
             assert rows_after["bg-live-1"]["mmr_delta"] == 68
             assert rows_after["bg-live-2"]["mmr_before"] == 640
 
-            # 5. Restarted BattlegroundsAgent seeds current_mmr from SQLite latest_mmr()
             restarted = BattlegroundsAgent(
                 executor=DryRunExecutor(),
                 telemetry=telemetry,
@@ -10589,16 +10052,6 @@ def test_agent_cross_match_mmr_stamping_and_bg_lobby_backfill(tmp_path: Path):
 def test_finalize_match_not_clobbered_by_stale_game_over_upsert_and_mmr_backfill(
     tmp_path: Path,
 ):
-    """Regression test for finalized bg_matches clobber on stale game_over start.
-
-    Replays the exact live sequence:
-    1. finalize_match(placement=2, turns=41) writes finalized match row.
-    2. Spurious _upsert_match_start(phase="game_over") and direct start-only
-       upsert_match() (both warm SQLite and cold restarted SQLite) run.
-    3. BG_LOBBY Vision OCR observes 987 -> update_match_mmr(mmr_after=987).
-    Asserts placement==2, turns_played==41, ended_at is not None, and
-    mmr_after==987 in both SQLite and mocked PostgREST Supabase.
-    """
     from urllib.parse import parse_qs
 
     from skydive.agent import _is_match_ready_to_register
@@ -10693,7 +10146,6 @@ def test_finalize_match_not_clobbered_by_stale_game_over_upsert_and_mmr_backfill
             assert _is_match_ready_to_register(active_state) is True
             assert _is_match_ready_to_register(game_over_state) is False
 
-            # 1. Start match & finalize (placement=2, turns=41)
             await agent._upsert_match_start(
                 match_id=match_id,
                 started_at="2026-12-23T13:48:15+00:00",
@@ -10712,14 +10164,12 @@ def test_finalize_match_not_clobbered_by_stale_game_over_upsert_and_mmr_backfill
             )
             assert match_id in agent._finalized_match_ids
 
-            # 2a. Spurious _upsert_match_start on stale game_over (must be no-op)
             req_count_before = len(remote_requests)
             await agent._upsert_match_start(
                 match_id=match_id,
                 started_at="2026-12-23T14:02:58+00:00",
                 state=game_over_state,
             )
-            # Also guarded even if phase were recruiting for an already-finalized id
             await agent._upsert_match_start(
                 match_id=match_id,
                 started_at="2026-12-23T14:02:58+00:00",
@@ -10727,7 +10177,6 @@ def test_finalize_match_not_clobbered_by_stale_game_over_upsert_and_mmr_backfill
             )
             assert len(remote_requests) == req_count_before
 
-            # 2b. Direct start-only upsert_match on warm SQLite (must not clobber)
             await telemetry.upsert_match(
                 match_id=match_id,
                 started_at="2026-12-23T14:02:58+00:00",
@@ -10737,8 +10186,6 @@ def test_finalize_match_not_clobbered_by_stale_game_over_upsert_and_mmr_backfill
             )
             assert len(remote_requests) == req_count_before
 
-            # 2c. Direct start-only upsert_match from a cold restarted SQLite DB
-            # must use resolution=ignore-duplicates so Supabase stays intact!
             await cold_telemetry.upsert_match(
                 match_id=match_id,
                 started_at="2026-12-23T14:02:58+00:00",
@@ -10748,7 +10195,6 @@ def test_finalize_match_not_clobbered_by_stale_game_over_upsert_and_mmr_backfill
             )
             assert "resolution=ignore-duplicates" in remote_requests[-1][2]
 
-            # 3. BG_LOBBY OCR observes 987 -> backfills mmr_after without clobbering
             await agent._record_observed_mmr(987)
 
             mmr_patches = [
@@ -10762,7 +10208,6 @@ def test_finalize_match_not_clobbered_by_stale_game_over_upsert_and_mmr_backfill
             )
             assert mmr_patches[0][3]["mmr_after"] == 987
 
-            # Verify SQLite row
             sqlite_rows = {r["id"]: r for r in telemetry.read_table("bg_matches")}
             sq = sqlite_rows[match_id]
             assert sq["placement"] == 2
@@ -10770,7 +10215,6 @@ def test_finalize_match_not_clobbered_by_stale_game_over_upsert_and_mmr_backfill
             assert sq["ended_at"] is not None
             assert sq["mmr_after"] == 987
 
-            # Verify mocked Supabase row
             rm = remote_matches[match_id]
             assert rm["placement"] == 2
             assert rm["turns_played"] == 41
@@ -10782,6 +10226,5 @@ def test_finalize_match_not_clobbered_by_stale_game_over_upsert_and_mmr_backfill
             await mock_http.aclose()
 
     asyncio.run(_run())
-
 
 

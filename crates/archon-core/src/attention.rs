@@ -1,76 +1,28 @@
-//! Attention over cached context: the boundary between model code and KV
-//! memory.
-//!
-//! Model code computes a layer's q/k/v for a packed step and calls
-//! [`AttentionStore::attend`]; where keys and values live (dense
-//! per-sequence tensors, a paged block pool, a packed training batch) is the
-//! store's business. [`KvStore`] is the engine-facing side: sequences that
-//! persist across steps, and the step protocol `begin → forward → commit |
-//! abort`. [`PagedMeta`] describes one step over a paged pool to
-//! [`Backend::paged_attention`].
-
 use std::collections::HashSet;
 
 use crate::backend::AttnMask;
 use crate::{Backend, DType, Error, HostData, Result, Tensor};
 
-/// One packed step's attention.
-///
-/// Rows of `q/k/v` are the step's tokens packed in sequence order, sequence
-/// `s` contributing `query_lens()[s]` rows (the model's chunk `s`).
 pub trait AttentionStore<B: Backend> {
-    /// Rows each sequence contributes to the current step, in step order
-    /// (empty outside a step).
     fn query_lens(&self) -> &[usize];
 
-    /// requires: `q (T, Hq, D)` and `k, v (T, Hkv, D)` with
-    /// `T = sum(query_lens)`, rope applied, `Hq % Hkv == 0`; each layer
-    /// attended at most once per step.
-    ///
-    /// ensures: `k, v` become the keys/values of the rows' positions (after
-    /// each sequence's cached tokens) and the result `(T, Hq, D)` is causal
-    /// attention: row `i` of sequence `s` attends `s`'s cached tokens and
-    /// `s`'s rows `<= i` of this step (bottom-right aligned), softmax in f32.
-    /// Serving stores are batch-invariant: a sequence's rows are
-    /// bit-identical whichever other sequences share the step.
     fn attend(&mut self, layer: usize, q: &Tensor<B>, k: &Tensor<B>, v: &Tensor<B>, scale: f32) -> Result<Tensor<B>>;
 }
 
-/// Sequence handle of a [`KvStore`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SeqId(pub u32);
 
-/// KV memory for many sequences across steps (what the engine owns).
-///
-/// Step protocol: [`begin`](Self::begin) the batch, run
-/// [`Model::forward`](crate::Model::forward) with the store as its
-/// [`AttentionStore`] (one `attend` per layer), then
-/// [`commit`](Self::commit) on success or [`abort`](Self::abort) on failure.
-/// A committed step appends each sequence's rows; an aborted step leaves
-/// every sequence's committed tokens as before `begin`.
 pub trait KvStore<B: Backend>: AttentionStore<B> {
     fn num_layers(&self) -> usize;
-    /// A new empty sequence.
     fn add_seq(&mut self) -> SeqId;
-    /// Free a sequence's memory. requires: no open step.
     fn remove_seq(&mut self, seq: SeqId) -> Result<()>;
-    /// Committed tokens of `seq`.
     fn seq_len(&self, seq: SeqId) -> Result<usize>;
-    /// Keep the first `len` committed tokens (rollback / prefix reuse).
-    /// requires: no open step.
     fn truncate(&mut self, seq: SeqId, len: usize) -> Result<()>;
-    /// Open a step appending `n >= 1` rows to each listed (distinct)
-    /// sequence. Fails with [`Error::Capacity`] when memory is short, leaving
-    /// the store unchanged.
     fn begin(&mut self, batch: &[(SeqId, usize)]) -> Result<()>;
-    /// Commit the open step. requires: every layer attended.
     fn commit(&mut self) -> Result<()>;
-    /// Discard the open step (no-op without one).
     fn abort(&mut self);
 }
 
-/// Shared argument checks for [`AttentionStore::attend`] implementations:
-/// returns `(T, Hq, Hkv, D)`.
 pub fn check_attend<B: Backend>(
     q: &Tensor<B>,
     k: &Tensor<B>,
@@ -88,21 +40,13 @@ pub fn check_attend<B: Backend>(
     Ok((t, hq, hkv, d))
 }
 
-/// One sequence of a paged step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PagedSeq {
-    /// Rows this sequence contributes to the step (`>= 1`).
     pub q_len: usize,
-    /// Keys after the step: cached tokens + `q_len`.
     pub kv_len: usize,
-    /// Block table: logical block `b` holds positions `b*bs .. (b+1)*bs` in
-    /// physical block `blocks[b]`, i.e. pool rows `blocks[b]*bs ..`.
     pub blocks: Vec<u32>,
 }
 
-/// Metadata of one packed step over a paged KV pool `(num_blocks *
-/// block_size, Hkv, D)`, built once per step and shared by every layer.
-/// Host fields drive control flow; device copies feed kernels.
 pub struct PagedMeta<B: Backend> {
     block_size: usize,
     num_blocks: usize,
@@ -116,9 +60,6 @@ pub struct PagedMeta<B: Backend> {
 }
 
 impl<B: Backend> PagedMeta<B> {
-    /// requires (checked): `block_size >= 1`; every sequence has
-    /// `1 <= q_len <= kv_len <= blocks.len() * block_size` and block ids
-    /// `< num_blocks`; the step's write rows are distinct.
     pub fn new(block_size: usize, num_blocks: usize, seqs: Vec<PagedSeq>) -> Result<Self> {
         let slots = block_size.checked_mul(num_blocks).filter(|&s| block_size > 0 && s <= i32::MAX as usize);
         let Some(slots) = slots else {
@@ -171,8 +112,6 @@ impl<B: Backend> PagedMeta<B> {
         })
     }
 
-    /// The same step with its device tensors converted to backend `C`
-    /// (wrapper backends forward paged attention to the backend they wrap).
     pub fn map<C: Backend>(&self, f: impl Fn(&B::Tensor) -> C::Tensor) -> PagedMeta<C> {
         PagedMeta {
             block_size: self.block_size,
@@ -193,44 +132,34 @@ impl<B: Backend> PagedMeta<B> {
     pub fn num_blocks(&self) -> usize {
         self.num_blocks
     }
-    /// Pool rows: `num_blocks * block_size`.
     pub fn slots(&self) -> usize {
         self.num_blocks * self.block_size
     }
     pub fn seqs(&self) -> &[PagedSeq] {
         &self.seqs
     }
-    /// Cumulative query rows `[0, q_0, q_0 + q_1, ..]` (`S + 1` entries).
     pub fn cu_q(&self) -> &[usize] {
         &self.cu_q
     }
-    /// Cumulative keys `[0, kv_0, kv_0 + kv_1, ..]` (`S + 1` entries).
     pub fn cu_kv(&self) -> &[usize] {
         &self.cu_kv
     }
-    /// Query rows of the step (`T`).
     pub fn rows(&self) -> usize {
         self.cu_q[self.seqs.len()]
     }
-    /// Widest block table (columns of [`block_tables`](Self::block_tables)).
     pub fn max_blocks(&self) -> usize {
         self.max_blocks
     }
-    /// `(S, max_blocks)` i32 block tables, zero-padded.
     pub fn block_tables(&self) -> &B::Tensor {
         &self.block_tables
     }
-    /// `(sum kv_len,)` i32 pool row of every key, sequence by sequence.
     pub fn kv_rows(&self) -> &B::Tensor {
         &self.kv_rows
     }
-    /// `(T,)` i32 pool row of every query row's own key/value (where the
-    /// step's `k, v` are written).
     pub fn write_rows(&self) -> &B::Tensor {
         &self.write_rows
     }
 
-    /// Validate `paged_attention` operands: returns `(Hq, Hkv, D)`.
     pub fn check(&self, q: &B::Tensor, k_pool: &B::Tensor, v_pool: &B::Tensor) -> Result<(usize, usize, usize)> {
         let (qs, ks) = (B::shape(q), B::shape(k_pool));
         let (&[t, hq, d], &[n, hkv, dk]) = (&qs[..], &ks[..]) else {
@@ -260,11 +189,6 @@ impl<B: Backend> PagedMeta<B> {
     }
 }
 
-/// Sequence `s` of a paged step by gathering its keys/values and running
-/// causal [`Backend::sdpa`]: `(q_len, Hq, D)`. `k_flat/v_flat` are the pools
-/// reshaped to `(slots, Hkv * D)`. This is the specification of
-/// [`Backend::paged_attention`] and its default composition, exported so
-/// backends can reuse it for the sequences their kernels do not cover.
 pub fn paged_attention_seq<B: Backend>(
     q: &B::Tensor,
     k_flat: &B::Tensor,
@@ -285,8 +209,6 @@ pub fn paged_attention_seq<B: Backend>(
     B::permute(&B::reshape(&o, &[hq, seq.q_len, d])?, &[1, 0, 2])
 }
 
-/// The default [`Backend::paged_attention`]: [`paged_attention_seq`] for
-/// every sequence, concatenated.
 pub fn paged_attention_composed<B: Backend>(
     q: &B::Tensor,
     k_pool: &B::Tensor,
@@ -303,12 +225,9 @@ pub fn paged_attention_composed<B: Backend>(
     if outs.len() == 1 { Ok(outs.pop().expect("one sequence")) } else { B::concat(&outs.iter().collect::<Vec<_>>(), 0) }
 }
 
-/// f32 elements per `(B, Hq, rows, S)` score block of [`sdpa_backward_composed`].
 const SDPA_BLOCK: usize = 16 << 20;
-/// Query rows per block at most (finer blocks skip more of a causal mask).
 const SDPA_ROWS: usize = 256;
 
-/// Shapes of a [`Backend::sdpa_backward`] call: `(b, hq, hkv, l, s, d)`.
 pub fn check_sdpa_backward<B: Backend>(
     q: &B::Tensor,
     k: &B::Tensor,
@@ -340,13 +259,6 @@ pub fn check_sdpa_backward<B: Backend>(
     Ok((b, hq, hkv, l, s, d))
 }
 
-/// The default [`Backend::sdpa_backward`]: recompute the probabilities in
-/// f32 query-row blocks and accumulate `(dq, dk, dv)` in f32. A causal block
-/// only multiplies the keys it can see, and its mask is zeros then one lower
-/// triangle (built once). As in FlashAttention-2, the softmax row term
-/// `rowsum(P * dP)` is taken as `rowsum(g * o)` from the forward output, and
-/// the scale rides on the (small) `q` side, so each score block sees as few
-/// elementwise passes as possible.
 #[allow(clippy::too_many_arguments)]
 pub fn sdpa_backward_composed<B: Backend>(
     q: &B::Tensor,
@@ -367,7 +279,6 @@ pub fn sdpa_backward_composed<B: Backend>(
     let g5 = f32(g)?.reshape(&[b, hkv, rep, l, d])?;
     let rowsum = g5.mul(&f32(o)?.reshape(&[b, hkv, rep, l, d])?)?.sum(-1, true)?;
     let rows = (SDPA_BLOCK / (b * hq * s).max(1)).clamp(1, SDPA_ROWS).min(l.max(1));
-    // Causal and bottom-right aligned: row i sees keys j <= i + off.
     let causal = mask == AttnMask::Causal;
     let off = s - l.min(s);
     let tri = match causal {
@@ -410,7 +321,6 @@ pub fn sdpa_backward_composed<B: Backend>(
         }
         let p = sc.softmax(-1)?;
         let dp = gc.matmul(&vc.transpose(-1, -2)?)?;
-        // dS / scale; `qc` already carries the scale for dK.
         let ds = p.mul(&dp.sub(&rowsum.slice(3, l0, l1)?)?)?;
         let dq = ds.matmul(&kc)?.mul_scalar(scale as f64)?;
         let acc = |prev: Option<T<B>>, part: T<B>| match prev {
@@ -419,7 +329,6 @@ pub fn sdpa_backward_composed<B: Backend>(
         };
         let dk1 = acc(dk.take(), pad(ds.transpose(-1, -2)?.matmul(&qc)?.sum(2, false)?, s1)?)?;
         let dv1 = acc(dv.take(), pad(p.transpose(-1, -2)?.matmul(&gc)?.sum(2, false)?, s1)?)?;
-        // Bound the live score blocks on lazy backends.
         if l1 < l {
             B::eval(&[dq.inner(), dk1.inner(), dv1.inner()])?;
         }
@@ -438,7 +347,6 @@ pub fn sdpa_backward_composed<B: Backend>(
     Ok([cast(dq.reshape(&[b, hq, l, d])?, q)?, cast(dk, k)?, cast(dv, v)?])
 }
 
-/// The default [`Backend::scatter_rows`]: read back, overwrite, upload.
 pub fn scatter_rows_host<B: Backend>(dst: &B::Tensor, idx: &B::Tensor, src: &B::Tensor) -> Result<B::Tensor> {
     let (shape, dt) = (B::shape(dst), B::dtype(dst));
     let rows = check_scatter(&shape, dt, &B::shape(idx), B::dtype(idx), &B::shape(src), B::dtype(src))?;
@@ -453,7 +361,6 @@ pub fn scatter_rows_host<B: Backend>(dst: &B::Tensor, idx: &B::Tensor, src: &B::
     B::cast(&B::from_host(HostData::F32(&out), &shape)?, dt)
 }
 
-/// Shape/dtype checks of [`Backend::scatter_rows`]: returns `N` (rows of `dst`).
 pub fn check_scatter(
     dst: &[usize],
     dt: DType,
@@ -475,7 +382,6 @@ pub fn check_scatter(
     Ok(dst[0])
 }
 
-/// Row indices are in range and distinct.
 pub fn check_rows(idx: &[i32], rows: usize) -> Result<()> {
     let mut seen = HashSet::with_capacity(idx.len());
     for &r in idx {

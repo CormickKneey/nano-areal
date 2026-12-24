@@ -1,26 +1,15 @@
-//! Python-compatible serialization for chat templates.
-//!
-//! HF renders chat templates with Jinja2 under CPython, so templates observe
-//! `json.dumps` (the overridden `tojson` filter) and `str()` of values
-//! (`{{ x }}`). These reproduce both byte for byte for JSON-like data.
-
 use std::fmt::Write;
 
 use serde_json::Value;
 
-/// `json.dumps` options exposed by HF's `tojson` filter.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DumpOptions {
     pub ensure_ascii: bool,
-    /// Per-level indent string (`indent=2` is `"  "`); `None` is single-line.
     pub indent: Option<String>,
-    /// `(item_separator, key_separator)`; default `(", ", ": ")`, or
-    /// `(",", ": ")` when indenting.
     pub separators: Option<(String, String)>,
     pub sort_keys: bool,
 }
 
-/// `json.dumps(v, ensure_ascii=.., indent=.., separators=.., sort_keys=..)`.
 pub fn dumps(v: &Value, o: &DumpOptions) -> String {
     let (item, key) = match &o.separators {
         Some((i, k)) => (i.as_str(), k.as_str()),
@@ -113,7 +102,6 @@ fn quote_json(out: &mut String, s: &str, ensure_ascii: bool) {
     out.push('"');
 }
 
-/// JSON float as CPython writes it (`float.__repr__`, `NaN`, `Infinity`).
 pub fn json_float(x: f64) -> String {
     if x.is_nan() {
         "NaN".into()
@@ -124,9 +112,6 @@ pub fn json_float(x: f64) -> String {
     }
 }
 
-/// CPython `repr(float)`: shortest round-trip digits; scientific notation
-/// when the decimal exponent is `< -4` or `>= 16`, otherwise positional with
-/// at least one fractional digit.
 pub fn float_repr(x: f64) -> String {
     if x.is_nan() {
         return "nan".into();
@@ -157,7 +142,6 @@ pub fn float_repr(x: f64) -> String {
     format!("{sign}{body}")
 }
 
-/// CPython `repr(str)` (quote choice and escapes for ASCII controls).
 pub fn str_repr(s: &str) -> String {
     let q = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
     let mut out = String::with_capacity(s.len() + 2);
@@ -182,8 +166,6 @@ pub fn str_repr(s: &str) -> String {
     out
 }
 
-/// CPython `str(v)` for JSON-like data: `None`, `True`, `1.0`, `['a', 1]`,
-/// `{'k': None}` (strings are bare at the top level, `repr`'d inside containers).
 pub fn py_str(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -191,7 +173,6 @@ pub fn py_str(v: &Value) -> String {
     }
 }
 
-/// CPython `repr(v)` for JSON-like data.
 pub fn py_repr(v: &Value) -> String {
     match v {
         Value::Null => "None".into(),

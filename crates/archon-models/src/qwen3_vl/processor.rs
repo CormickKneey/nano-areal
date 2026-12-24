@@ -1,7 +1,3 @@
-//! Qwen3-VL request processor (HF `Qwen3VLProcessor`): Qwen2-VL image
-//! preprocessing, Qwen3-VL video sampling, placeholder expansion with
-//! per-frame timestamps, Hermes tool calls.
-
 use std::fmt::Write;
 use std::path::Path;
 
@@ -17,9 +13,6 @@ pub const VIDEO_PAD: &str = "<|video_pad|>";
 pub const VISION_START: &str = "<|vision_start|>";
 pub const VISION_END: &str = "<|vision_end|>";
 
-/// Processor of an HF checkpoint directory: `preprocessor_config.json`,
-/// `video_preprocessor_config.json`, the chat template, `tokenizer.json`, and
-/// `config.json` (placeholder ids are cross-checked against the tokenizer).
 pub fn load(dir: &Path, opts: &ProcessorOptions) -> Result<Processor> {
     let media = QwenVlProcessor::from_dir(dir, Some(VideoKind::Qwen3Vl), opts.image_backend)?;
     let chat = chat_format(dir, &media)?;
@@ -28,7 +21,6 @@ pub fn load(dir: &Path, opts: &ProcessorOptions) -> Result<Processor> {
     Ok(Processor::new(media, chat))
 }
 
-/// Template + tokenizer from `dir`, expansion matching `media`'s merge sizes.
 pub fn chat_format(dir: &Path, media: &QwenVlProcessor) -> Result<ChatFormat> {
     Ok(ChatFormat::new(ChatTemplate::from_dir(dir)?, Tokenizer::from_dir(dir)?, Expander::new(media), HermesToolParser))
 }
@@ -49,17 +41,6 @@ fn check_token_ids(cfg: &Config, tok: &Tokenizer) -> Result<()> {
     Ok(())
 }
 
-/// HF `Qwen3VLProcessor` placeholder expansion.
-///
-/// * image: `<|image_pad|>` -> `t*h*w / merge²` pads;
-/// * video: `<|vision_start|><|video_pad|><|vision_end|>` (or a bare
-///   `<|video_pad|>`) -> per temporal step `<{time:.1f} seconds>` +
-///   `<|vision_start|>` + `h*w / merge²` pads + `<|vision_end|>`.
-///
-/// HF matches image and video placeholders against separate lists and leaves
-/// a placeholder untouched when its modality has no media; here the media
-/// list is in prompt order and any mismatch (count, order, modality) is an
-/// error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Expander {
     pub image_merge: usize,
@@ -188,7 +169,6 @@ mod tests {
         }
     }
 
-    /// Python `f"{x:.1f}"`: exact binary value, ties to even.
     #[test]
     fn timestamp_format_matches_python() {
         for (x, py) in [

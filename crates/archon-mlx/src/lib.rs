@@ -1,21 +1,3 @@
-//! `archon-mlx`: the MLX (Metal) backend.
-//!
-//! Primitives map one-to-one onto MLX ops (lazy graph, evaluated on
-//! [`Backend::eval`] or readback). Fused operators use MLX's fast kernels
-//! where their semantics match the contract exactly (`softmax` precise,
-//! `rms_norm`, `layer_norm`, `sdpa`). Activations, `glu` and `rope` (M-RoPE
-//! tables are not expressible with `mlx::fast::rope`) run our own Metal
-//! kernels (`fused.rs`) that round exactly like the default compositions.
-//! Quantized weights use MLX's affine `dequantize` / `quantized_matmul`
-//! kernels directly (the checkpoint layout is MLX's own). Paged KV uses
-//! `mlx::scatter` and a Metal decode-attention kernel (`paged.rs`).
-//!
-//! Precision: MLX's TF32 float32 GEMMs (on by default upstream for NAX GPUs)
-//! are disabled at initialization; [`set_tf32`] opts back in for fast mode.
-//!
-//! Conformance: `tests/conformance.rs` runs the archon-conformance operator
-//! suite and the HF fixture suite on this backend.
-
 mod device;
 mod ffi;
 mod fused;
@@ -42,12 +24,9 @@ pub use ffi::Array;
 
 use ffi::{VecArray, check, dims, err, to_mlx};
 
-/// The MLX backend marker.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Mlx;
 
-/// Above this many segments a block-diagonal attention mask is materialized
-/// instead of running one attention call per segment.
 const SEGMENT_LOOP_MAX: usize = 32;
 
 fn numel(shape: &[usize]) -> usize {
@@ -60,7 +39,6 @@ fn require_float(what: impl std::fmt::Debug, dt: DType) -> Result<()> {
 
 fn scalar(v: f32) -> Result<Array> {
     ffi::init();
-    // SAFETY: creates a rank-0 float32 array.
     Array::from_raw(unsafe { sys::mlx_array_new_float32(v) }, "scalar")
 }
 
@@ -69,14 +47,12 @@ fn unary_raw(
     a: &Array,
     what: &str,
 ) -> Result<Array> {
-    // SAFETY: `a` is live; `f` is an mlx-c unary op.
     Array::op(what, |res, s| unsafe { f(res, a.raw(), s) })
 }
 
 type BinFn = unsafe extern "C" fn(*mut sys::mlx_array, sys::mlx_array, sys::mlx_array, sys::mlx_stream) -> c_int;
 
 fn binary_raw(f: BinFn, a: &Array, b: &Array, what: &str) -> Result<Array> {
-    // SAFETY: both arrays are live; `f` is an mlx-c binary op.
     Array::op(what, |res, s| unsafe { f(res, a.raw(), b.raw(), s) })
 }
 
@@ -84,15 +60,11 @@ fn astype(a: &Array, dt: DType) -> Result<Array> {
     if a.dtype() == dt {
         return Ok(a.clone());
     }
-    // SAFETY: live array.
     Array::op("astype", |res, s| unsafe { sys::mlx_astype(res, a.raw(), to_mlx(dt), s) })
 }
 
-/// Row-major, evaluated copy-free view ready for host readback.
 fn materialize(a: &Array) -> Result<Array> {
-    // SAFETY: live array.
     let c = Array::op("contiguous", |res, s| unsafe { sys::mlx_contiguous(res, a.raw(), false, s) })?;
-    // SAFETY: live array.
     check(unsafe { sys::mlx_array_eval(c.raw()) }, "eval")?;
     Ok(c)
 }
@@ -107,9 +79,7 @@ fn quant_mode(spec: QuantSpec) -> &'static std::ffi::CStr {
     }
 }
 
-/// `mlx::dequantize` on rank-2 operands (MLX requires a matrix).
 fn dequantize_2d(w: &Array, scales: &Array, biases: &Array, spec: QuantSpec) -> Result<Array> {
-    // SAFETY: live arrays; no global scale (null handle); default output dtype (= scales dtype).
     Array::op("dequantize", |res, s| unsafe {
         sys::mlx_dequantize(
             res,
@@ -126,11 +96,9 @@ fn dequantize_2d(w: &Array, scales: &Array, biases: &Array, spec: QuantSpec) -> 
     })
 }
 
-/// Rows of `g` from which [`Mlx::quantized_matmul_rev`] dequantizes instead.
 const QMM_REV_DENSE_ROWS: usize = 512;
 
 fn qmm(x: &Array, w: &Array, scales: &Array, biases: &Array, spec: QuantSpec, transpose: bool) -> Result<Array> {
-    // SAFETY: live arrays.
     Array::op("quantized_matmul", |res, s| unsafe {
         sys::mlx_quantized_matmul(
             res,
@@ -154,7 +122,6 @@ fn sdpa_raw(q: &Array, k: &Array, v: &Array, scale: f32, causal: bool, mask: Opt
         (false, None) => c"",
     };
     let m = mask.map_or_else(Array::none, Array::raw);
-    // SAFETY: all handles are live; optional args use the null handle.
     Array::op("scaled_dot_product_attention", |res, s| unsafe {
         sys::mlx_fast_scaled_dot_product_attention(
             res,
@@ -183,8 +150,6 @@ impl Backend for Mlx {
         }
         let dims = dims(shape)?;
         let dtype = data.dtype();
-        // Raw bytes may be unaligned (e.g. inside a safetensors mmap); MLX
-        // reads them as typed elements, so copy into an aligned buffer if needed.
         let mut aligned: Vec<u64> = Vec::new();
         let ptr: *const c_void = match data {
             HostData::F32(d) => d.as_ptr().cast(),
@@ -198,14 +163,12 @@ impl Backend for Mlx {
                     bytes.as_ptr().cast()
                 } else {
                     aligned.resize(bytes.len().div_ceil(8), 0);
-                    // SAFETY: `aligned` holds at least `bytes.len()` bytes.
                     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), aligned.as_mut_ptr().cast(), bytes.len()) };
                     aligned.as_ptr().cast()
                 }
             }
         };
         ffi::init();
-        // SAFETY: `ptr` points at `n` elements of `dtype` (MLX copies them).
         let raw = unsafe { sys::mlx_array_new_data(ptr, dims.as_ptr(), dims.len() as c_int, to_mlx(dtype)) };
         Array::from_raw(raw, "from_host")
     }
@@ -216,7 +179,6 @@ impl Backend for Mlx {
         if n == 0 {
             return Ok(Vec::new());
         }
-        // SAFETY: `a` is an evaluated, row-contiguous float32 array of `n` elements.
         unsafe {
             let p = sys::mlx_array_data_float32(a.raw());
             if p.is_null() {
@@ -235,7 +197,6 @@ impl Backend for Mlx {
         if n == 0 {
             return Ok(Vec::new());
         }
-        // SAFETY: `a` is an evaluated, row-contiguous int32 array of `n` elements.
         unsafe {
             let p = sys::mlx_array_data_int32(a.raw());
             if p.is_null() {
@@ -255,13 +216,11 @@ impl Backend for Mlx {
 
     fn full(shape: &[usize], value: f64, dtype: DType) -> Result<Array> {
         ffi::init();
-        // SAFETY: scalar constructors.
         let v = Array::from_raw(
             unsafe {
                 match dtype {
                     DType::Bool => sys::mlx_array_new_bool(value != 0.0),
                     d if d.is_float() => sys::mlx_array_new_float32(value as f32),
-                    // The u32 bit pattern in an int32 scalar; the cast below reinterprets it.
                     DType::U32 => sys::mlx_array_new_int(value.trunc() as u32 as c_int),
                     _ => sys::mlx_array_new_int(value.trunc() as c_int),
                 }
@@ -269,7 +228,6 @@ impl Backend for Mlx {
             "full",
         )?;
         let dims = dims(shape)?;
-        // SAFETY: live scalar; `dims` outlives the call.
         Array::op("full", |res, s| unsafe { sys::mlx_full(res, dims.as_ptr(), dims.len(), v.raw(), to_mlx(dtype), s) })
     }
 
@@ -278,7 +236,6 @@ impl Backend for Mlx {
             return Ok(());
         }
         let v = VecArray::new(ts);
-        // SAFETY: live vector of live arrays.
         check(unsafe { sys::mlx_eval(v.raw()) }, "eval")
     }
 
@@ -287,7 +244,6 @@ impl Backend for Mlx {
             return Ok(());
         }
         let v = VecArray::new(ts);
-        // SAFETY: live vector of live arrays.
         check(unsafe { sys::mlx_async_eval(v.raw()) }, "async_eval")
     }
 
@@ -300,7 +256,6 @@ impl Backend for Mlx {
             return Err(Error::shape(format!("reshape {:?} -> {shape:?}", t.shape())));
         }
         let dims = dims(shape)?;
-        // SAFETY: live array; `dims` outlives the call.
         Array::op("reshape", |res, s| unsafe { sys::mlx_reshape(res, t.raw(), dims.as_ptr(), dims.len(), s) })
     }
 
@@ -311,7 +266,6 @@ impl Backend for Mlx {
             return Err(Error::shape(format!("permute {axes:?} of rank {rank}")));
         }
         let ax: Vec<c_int> = axes.iter().map(|&a| a as c_int).collect();
-        // SAFETY: live array; `ax` outlives the call.
         Array::op("transpose", |res, s| unsafe { sys::mlx_transpose_axes(res, t.raw(), ax.as_ptr(), ax.len(), s) })
     }
 
@@ -325,7 +279,6 @@ impl Backend for Mlx {
         lo[axis] = start as c_int;
         hi[axis] = end as c_int;
         let st = vec![1; shape.len()];
-        // SAFETY: live array; index vectors outlive the call.
         Array::op("slice", |res, s| unsafe {
             sys::mlx_slice(res, t.raw(), lo.as_ptr(), lo.len(), hi.as_ptr(), hi.len(), st.as_ptr(), st.len(), s)
         })
@@ -349,7 +302,6 @@ impl Backend for Mlx {
             }
         }
         let v = VecArray::new(ts);
-        // SAFETY: live vector.
         Array::op("concatenate", |res, s| unsafe { sys::mlx_concatenate_axis(res, v.raw(), axis as c_int, s) })
     }
 
@@ -360,7 +312,6 @@ impl Backend for Mlx {
             return Err(Error::shape(format!("cannot broadcast {src:?} to {shape:?}")));
         }
         let dims = dims(shape)?;
-        // SAFETY: live array; `dims` outlives the call.
         Array::op("broadcast_to", |res, s| unsafe { sys::mlx_broadcast_to(res, t.raw(), dims.as_ptr(), dims.len(), s) })
     }
 
@@ -382,7 +333,6 @@ impl Backend for Mlx {
             Sigmoid => sys::mlx_sigmoid,
             Sin => sys::mlx_sin,
             Cos => sys::mlx_cos,
-            // Activations: one kernel, evaluated in f32 and rounded once.
             Silu | GeluTanh | GeluErf => return fused::activation(op, t).expect("activation op"),
         };
         unary_raw(f, t, &format!("{op:?}"))
@@ -422,12 +372,9 @@ impl Backend for Mlx {
             ReduceOp::Mean => sys::mlx_mean_axis,
             ReduceOp::Max => sys::mlx_max_axis,
         };
-        // SAFETY: live array.
         Array::op("reduce", |res, s| unsafe { f(res, t.raw(), axis as c_int, keepdim, s) })
     }
 
-    /// Bias fused into the GEMM epilogue (`addmm`: one rounding of
-    /// `x W^T + b`, as cuBLAS/PyTorch `nn.Linear`), not a separate add.
     fn linear(x: &Array, w: &Array, b: Option<&Array>) -> Result<Array> {
         let wt = Self::permute(w, &[1, 0])?;
         let Some(b) = b else { return Self::matmul(x, &wt) };
@@ -439,7 +386,6 @@ impl Backend for Mlx {
             return Err(err(format!("linear dtypes {} / {} / {}", x.dtype(), w.dtype(), b.dtype())));
         }
         require_float("linear", x.dtype())?;
-        // SAFETY: live arrays.
         Array::op("addmm", |res, s| unsafe { sys::mlx_addmm(res, b.raw(), x.raw(), wt.raw(), 1.0, 1.0, s) })
     }
 
@@ -460,7 +406,6 @@ impl Backend for Mlx {
         if ids.dtype().is_float() {
             return Err(err(format!("gather ids must be integers, got {}", ids.dtype())));
         }
-        // SAFETY: live arrays.
         Array::op("take", |res, s| unsafe { sys::mlx_take_axis(res, table.raw(), ids.raw(), 0, s) })
     }
 
@@ -469,7 +414,6 @@ impl Backend for Mlx {
         if axis >= t.shape().len() {
             return Err(err(format!("softmax axis {axis} of {:?}", t.shape())));
         }
-        // SAFETY: live array; `precise` accumulates half types in f32.
         Array::op("softmax", |res, s| unsafe { sys::mlx_softmax_axis(res, t.raw(), axis as c_int, true, s) })
     }
 
@@ -495,7 +439,6 @@ impl Backend for Mlx {
             return Err(Error::shape(format!("rms_norm weight {:?} for {:?}", w.shape(), x.shape())));
         }
         let w = astype(w, dt)?;
-        // SAFETY: live arrays.
         Array::op("rms_norm", |res, s| unsafe { sys::mlx_fast_rms_norm(res, x.raw(), w.raw(), eps, s) })
     }
 
@@ -533,7 +476,6 @@ impl Backend for Mlx {
         let (w, b) = (prep(w)?, prep(b)?);
         let (wr, br) =
             (w.as_ref().map_or_else(Array::none, Array::raw), b.as_ref().map_or_else(Array::none, Array::raw));
-        // SAFETY: live arrays; absent params use the null handle.
         Array::op("layer_norm", |res, s| unsafe { sys::mlx_fast_layer_norm(res, x.raw(), wr, br, eps, s) })
     }
 
@@ -642,10 +584,6 @@ impl Backend for Mlx {
         qmm(x, w, scales, biases, spec, true)
     }
 
-    /// `g @ dequantize(w)`. Few rows (decode-like) use MLX's
-    /// `quantized_matmul(transpose = false)`; from [`QMM_REV_DENSE_ROWS`] the
-    /// dense bf16 matmul on a transient dequantized weight is faster (M5:
-    /// 9.2 vs 11.6 ms at 4096 x 9728 x 2560).
     fn quantized_matmul_rev(g: &Array, w: &Array, scales: &Array, biases: &Array, spec: QuantSpec) -> Result<Array> {
         let (ws, ss) = (w.shape(), scales.shape());
         let k = spec.check((&ws, w.dtype()), (&ss, scales.dtype()), (&biases.shape(), biases.dtype()))?;
@@ -681,7 +619,6 @@ mod tests {
         assert_eq!(Mlx::to_host_f32(&p).unwrap(), vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
         let e = Mlx::matmul(&t, &t).unwrap_err().to_string();
         assert!(e.contains("matmul"), "{e}");
-        // An error raised inside MLX itself comes back as Error::Backend.
         let bad = Mlx::from_host(HostData::F32(&[1.0; 6]), &[3, 2]).unwrap();
         let e = binary_raw(sys::mlx_add, &t, &bad, "add").unwrap_err().to_string();
         assert!(e.starts_with("mlx backend: add:") && e.contains("broadcast"), "{e}");

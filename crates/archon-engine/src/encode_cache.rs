@@ -5,10 +5,6 @@ use archon_core::{Backend, MediaEmbedding};
 
 use crate::hash::MediaHash;
 
-/// Encoder outputs by media content hash, least recently used evicted
-/// first within a byte budget. Requests hold their own `Arc`s while their
-/// placeholder tokens are being prefilled, so eviction never pulls an
-/// embedding from under a running request.
 pub(crate) struct EncodeCache<B: Backend> {
     budget: usize,
     used: usize,

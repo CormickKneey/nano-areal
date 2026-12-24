@@ -1,9 +1,3 @@
-//! The AV-QA tasks: answer keys re-derived from the signals alone, prompt
-//! layout on the tiny Omni processor (audio placeholders, a video's
-//! soundtrack interleaved in TMRoPE chunks), and online RL through the
-//! example's tasks and evaluator on the tiny Omni fixture (reference
-//! backend, exact on-policy).
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -25,7 +19,6 @@ const VIDEO: u32 = 501;
 const AUDIO: u32 = 502;
 const AUDIO_BOS: u32 = 503;
 
-/// RMS over 10 ms windows.
 fn envelope(samples: &[f32]) -> Vec<f32> {
     samples
         .chunks(SAMPLE_RATE as usize / 100)
@@ -38,7 +31,6 @@ fn count_bursts(samples: &[f32]) -> usize {
     env.windows(2).filter(|w| w[0] < 0.1 && w[1] >= 0.1).count() + usize::from(env.first().is_some_and(|&e| e >= 0.1))
 }
 
-/// Zero-crossing frequency of `samples[t0..t0+dur]` (seconds).
 fn frequency(samples: &[f32], t0: f64, dur: f64) -> f64 {
     let r = SAMPLE_RATE as f64;
     let w = &samples[(t0 * r) as usize..((t0 + dur) * r) as usize];
@@ -50,7 +42,6 @@ fn option(qa: &AvQa) -> &str {
     &qa.options[(qa.answer as u8 - b'A') as usize]
 }
 
-/// The answer key, recomputed from the audio and frames (not the generator).
 fn check_answer(qa: &AvQa, cfg: &SynthConfig) {
     let audio = qa.audio().expect("every task has audio");
     match qa.kind {
@@ -120,8 +111,6 @@ fn tiny_processor() -> Arc<Processor> {
     Arc::new(archon_models::load_processor(fixture_dir("tiny-qwen2.5-omni"), &ProcessorOptions::default()).unwrap())
 }
 
-/// Short clips: the tiny fixture's vision tower sees the real Omni video
-/// pixel range (patch 8 makes that hundreds of tokens per frame pair).
 fn tiny_synth() -> SynthConfig {
     SynthConfig { segment_seconds: 1.0, ..SynthConfig::default() }
 }
@@ -138,7 +127,6 @@ fn tasks(processor: &Arc<Processor>, kinds: Vec<Kind>, base_seed: u64, len: usiz
     }
 }
 
-/// Lengths of the maximal runs of `VIDEO`/`AUDIO` ids, in order.
 fn media_runs(ids: &[u32]) -> Vec<(u32, usize)> {
     let mut runs: Vec<(u32, usize)> = Vec::new();
     for &id in ids.iter().filter(|&&i| i == VIDEO || i == AUDIO) {
@@ -173,7 +161,6 @@ fn prompts_carry_audio_and_interleaved_video() {
     assert_eq!(modalities, [Modality::Video, Modality::Audio], "the soundtrack follows its video");
     let bos = sync.prompt.iter().position(|&i| i == VISION_BOS).unwrap();
     assert_eq!(sync.prompt[bos + 1], AUDIO_BOS, "use_audio_in_video layout");
-    // 3 s at 2 s per TMRoPE chunk: video, audio, video, audio.
     let runs = media_runs(&sync.prompt);
     assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), [VIDEO, AUDIO, VIDEO, AUDIO], "{runs:?}");
     let audio_tokens: usize = runs.iter().filter(|r| r.0 == AUDIO).map(|r| r.1).sum();
@@ -236,8 +223,6 @@ fn merge_weights_families_by_size() {
     assert_eq!((e.info["count/correct"], e.info["sync/correct"]), (1.0, 0.0));
 }
 
-/// Completion-length parity: random-weight completions never format an
-/// answer, and the runner needs reward variance to train.
 struct Parity;
 
 impl Reward for Parity {

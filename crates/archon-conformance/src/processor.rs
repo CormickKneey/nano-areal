@@ -1,32 +1,3 @@
-//! A family's request processor against the HF processor oracle
-//! (`fixtures/processor/<name>`, from `tools/fixtures/gen_processor_fixtures.py`).
-//!
-//! Every output the engine consumes is checked exactly, one component at a
-//! time so a failure names its stage:
-//! * `image/<case>/<backend>`, `video/<case>`: [`MediaProcessor`] patch grid,
-//!   pixel values (sha256 of the f32 bytes) and video timestamps;
-//! * `audio/<case>` (Qwen2.5-Omni): WAV decode + Whisper log-mel features,
-//!   frame count exact, values within [`LOG_MEL`] of HF (`audio.safetensors`);
-//! * `chat/<case>/rendered`: [`ChatTemplate`] text;
-//! * `chat/<case>/expanded`: [`PromptExpander`] on HF's rendered text (media
-//!   refs `video:<v>+audio:<a>` are a video with its soundtrack,
-//!   `use_audio_in_video`);
-//! * `chat/<case>/ids`: tokenizer on HF's expanded text.
-//!
-//! When the fixture checkpoint is available locally (its `tokenizer.json`),
-//! also archon's assembled pipeline, independent of [`Subject`]:
-//! * `registry/<family>`: `archon_models::load_processor` on the checkpoint
-//!   (family dispatch, placeholder ids cross-checked against `config.json`);
-//! * `chat/<case>/prepared`: `Processor::prepare` (raw messages + media ->
-//!   ids) with the family's `chat_format` on the checkpoint.
-//!
-//! The fixture's `MANIFEST.json` names the family (`qwen3_vl` or
-//! `qwen2_5_omni`), which picks the components.
-//!
-//! Intermediate media stages (resize kernels, decode, resized frames, frame
-//! indices) are covered by `archon-media`'s own tests. [`Subject`] swaps
-//! components, which is how `tests/flaws.rs` proves the checks have teeth.
-
 use std::path::{Path, PathBuf};
 
 use archon_core::{
@@ -45,8 +16,6 @@ use sha2::{Digest, Sha256};
 use crate::model::{CheckpointRef, read_f32};
 use crate::{Report, Tol};
 
-/// The components under test, built per case from the fixture's processor
-/// directory. The defaults are archon's implementations.
 pub trait Subject {
     fn media(&self, p: QwenVlProcessor) -> Box<dyn MediaProcessor> {
         Box::new(p)
@@ -60,18 +29,15 @@ pub trait Subject {
         Box::new(Expander::new(p))
     }
 
-    /// Audio features (Qwen2.5-Omni).
     fn audio(&self, fe: WhisperFeatureExtractor) -> Box<dyn MediaProcessor> {
         Box::new(fe)
     }
 
-    /// Qwen2.5-Omni placeholder expansion.
     fn omni_expander(&self, e: omni::processor::Expander) -> Box<dyn PromptExpander> {
         Box::new(e)
     }
 }
 
-/// archon's own processor.
 pub struct Archon;
 
 impl Subject for Archon {}
@@ -82,7 +48,6 @@ pub fn check_fixture(dir: impl AsRef<Path>) -> Result<Report> {
 
 const EXACT: Tol = Tol::new(0.0, 0.0);
 
-/// Log-mel features: HF computes the STFT in f32 torch, archon in f64.
 pub const LOG_MEL: Tol = Tol::new(1e-4, 0.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +95,6 @@ struct Fixture {
     dir: PathBuf,
     cases: Value,
     family: Family,
-    /// Qwen2.5-Omni: `processor/config.json` (interleave parameters).
     omni: Option<omni::Config>,
 }
 
@@ -154,8 +118,6 @@ impl Fixture {
         found.ok_or_else(|| Error::config(format!("no {kind} case {name:?}")))
     }
 
-    /// A chat's `kind:name` media ref. Chats run HF's default (torchvision)
-    /// image backend.
     fn find_ref<'a>(&'a self, r: &'a str) -> Result<(&'a str, &'a Value)> {
         let (kind, id) = r.split_once(':').ok_or_else(|| Error::config(format!("media ref {r}")))?;
         let found = self
@@ -173,8 +135,6 @@ impl Fixture {
         }
     }
 
-    /// The case's audio features: the fixture's extractor with the case's
-    /// `max_length` (HF `truncation=True` to that many samples).
     fn audio_processor(&self, case: &Value) -> Result<WhisperFeatureExtractor> {
         let mut fe = omni::processor::audio_processor(&self.dir.join("processor"))?;
         if let Some(n) = case["kwargs"].get("max_length") {
@@ -212,7 +172,6 @@ impl Fixture {
                 p.image.max_pixels = usize(&size["longest_edge"])?;
             }
             let name = format!("image/{}/{}", str(&case["name"])?, str(&case["backend"])?);
-            // `input` is the file as uploaded: decoding (EXIF, alpha) is part of the pipeline.
             let out = subject.media(p).process(&Media::Image(self.image(&case["input"])?));
             check_media(report, &name, out, case, false);
         }
@@ -259,7 +218,6 @@ impl Fixture {
             let rendered = template.render(&case["messages"], &opts);
             check_text(report, &format!("{name}/rendered"), rendered, str(&case["rendered"])?);
 
-            // HF processes one sampling mode per call: the chat's videos share it.
             let mut sample = None;
             let mut items = vec![];
             for r in case["media"].as_array().map_or(&[][..], Vec::as_slice) {
@@ -309,7 +267,6 @@ impl Fixture {
                 let prepared = match self.family {
                     Family::Qwen3Vl => qwen3_vl::chat_format(dir, &p)
                         .and_then(|chat| Processor::new(p, chat).prepare(&case["messages"], &opts, &items)),
-                    // The checkpoint's own processor: production frame sampling (`AutoSample`).
                     Family::Qwen25Omni => archon_models::load_processor(dir, &ProcessorOptions::default())
                         .and_then(|proc| proc.prepare(&case["messages"], &opts, &items)),
                 };
@@ -397,16 +354,11 @@ fn render_options(case: &Value) -> RenderOptions {
     RenderOptions { tools, add_generation_prompt, kwargs, ..Default::default() }
 }
 
-/// HF's tensors for one processor-fixture chat (the model suite's request
-/// cases link to these).
 pub struct RequestInputs {
     pub ids: Vec<u32>,
-    /// Per media item in prompt order: grid and sha256 of the f32 pixel values.
     pub media: Vec<([usize; 3], String)>,
 }
 
-/// A video with a soundtrack (`video:<v>+audio:<a>`) is two items, the
-/// video then its audio.
 pub fn request_inputs(dir: &Path, chat: &str) -> Result<RequestInputs> {
     let f = Fixture {
         dir: dir.to_path_buf(),
@@ -434,7 +386,6 @@ fn sha256(t: &HostTensor) -> String {
     f32_sha256(&t.data)
 }
 
-/// sha256 of f32 values as little-endian bytes (the fixtures' pixel hash).
 pub fn f32_sha256(data: &[f32]) -> String {
     let mut h = Sha256::new();
     for x in data {

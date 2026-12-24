@@ -1,13 +1,3 @@
-//! Builds mlx-c against the pinned MLX submodule and generates bindings.
-//!
-//! Pins: `third_party/mlx` (MLX core) and `third_party/mlx-c` (C API). mlx-c
-//! normally FetchContent-downloads its own MLX tag; we redirect that to the
-//! submodule so the MLX version is controlled by this repository.
-//!
-//! NAX (M5 GPU Neural Accelerator) kernels are compiled only when the macOS
-//! SDK and the deployment target are both >= 26.2. The deployment target is
-//! therefore pinned to 26.2; on M4 MLX selects the non-NAX kernels at runtime.
-
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -41,7 +31,6 @@ fn main() {
     println!("cargo:rerun-if-changed={}", mlx.join("mlx/version.h").display());
     println!("cargo:rerun-if-env-changed=ARCHON_MLX_METAL_JIT");
 
-    // SAFETY: build scripts are single-threaded.
     unsafe { env::set_var("MACOSX_DEPLOYMENT_TARGET", DEPLOYMENT_TARGET) };
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -68,13 +57,11 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=static=mlxc");
     println!("cargo:rustc-link-lib=static=mlx");
-    // IOKit: `metal::gpu_core_count` (used by the quantized kernels).
     for fw in ["Metal", "Foundation", "QuartzCore", "Accelerate", "IOKit"] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }
     println!("cargo:rustc-link-lib=c++");
 
-    // Location of mlx.metallib; MLX also bakes this path in as its fallback.
     let metallib = find_file(&dst, "mlx.metallib");
     if let Some(p) = &metallib {
         println!("cargo:metallib={}", p.display());
@@ -92,7 +79,6 @@ fn main() {
         .allowlist_function("archon_mlx_.*")
         .allowlist_type("mlx_.*")
         .allowlist_var("MLX_.*")
-        // Half-precision scalar helpers rely on compiler-specific types.
         .blocklist_function(".*_float16.*")
         .blocklist_function(".*_bfloat16.*")
         .blocklist_type("float16_t|bfloat16_t")
@@ -106,19 +92,13 @@ fn main() {
     bindings.write_to_file(out_dir.join("bindings.rs")).expect("write bindings");
 }
 
-/// Source patches that adapt the pinned mlx-c to the pinned (newer) MLX and
-/// add our extensions to the build.
-/// Each is `(file, before, after)`; a patch whose `before` no longer occurs
-/// is reported so stale patches get removed when the pins move.
 const MLX_C_PATCHES: &[(&str, &str, &str)] = &[
     (
-        // Compile our extensions (copied in by `prepare_mlx_c`) into libmlxc.
         "CMakeLists.txt",
         "    ${CMAKE_CURRENT_LIST_DIR}/mlx/c/array.cpp\n",
         "    ${CMAKE_CURRENT_LIST_DIR}/mlx/c/archon_ext.cpp\n    ${CMAKE_CURRENT_LIST_DIR}/mlx/c/array.cpp\n",
     ),
     (
-        // MLX 0.33 added `state_at` / `intermediate_states` before the stream arg.
         "mlx/c/fast.cpp",
         "            (mask.ctx ? std::make_optional(mlx_array_get_(mask))
                       : std::nullopt),
@@ -130,7 +110,6 @@ const MLX_C_PATCHES: &[(&str, &str, &str)] = &[
             mlx_stream_get_(s)));",
     ),
     (
-        // MLX 0.33 added `global_scale` (nvfp4) after `mode`.
         "mlx/c/ops.cpp",
         "        mlx::core::quantized_matmul(
             mlx_array_get_(x),
@@ -162,8 +141,6 @@ const MLX_C_PATCHES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Copy mlx-c into `dst`, apply [`MLX_C_PATCHES`] and add our extensions
-/// (`ext/archon_ext.{h,cpp}`) to the mlxc library.
 fn prepare_mlx_c(src: &Path, ext: &Path, dst: &Path) {
     copy_tree(src, dst);
     for f in ["archon_ext.h", "archon_ext.cpp"] {

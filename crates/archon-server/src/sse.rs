@@ -1,10 +1,3 @@
-//! Server-sent events over generation pieces, shared by both APIs.
-//!
-//! A task feeds [`Piece`]s through a [`Formatter`] into the response body.
-//! When the client goes away the body is dropped, the task sees its channel
-//! close and drops the piece receiver, and the generation tasks abort their
-//! engine requests (freeing their KV blocks).
-
 use std::convert::Infallible;
 
 use axum::response::sse::{Event, Sse};
@@ -16,7 +9,6 @@ use crate::generate::Piece;
 pub(crate) trait Formatter: Send + 'static {
     fn start(&mut self) -> Vec<Event>;
     fn piece(&mut self, piece: Piece) -> Vec<Event>;
-    /// After every choice finished (not called after an error piece).
     fn end(&mut self) -> Vec<Event>;
 }
 

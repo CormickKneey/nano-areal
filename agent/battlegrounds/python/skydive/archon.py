@@ -1,23 +1,3 @@
-"""Client side of the archon runtime: request tags and the online-RL API.
-
-archon serves OpenAI `/v1/chat/completions` and, with `archon serve --train`,
-records every policy request so the agent can reward it afterwards:
-
-* `x-archon-adapter: base|policy` — `base` generates with the base weights
-  (LoRA off) for that request; never recorded.
-* `x-archon-record: 0|1` — `0` = never train on this request.
-* `x-archon-episode: <id>` — optional multi-turn episode tag. Untagged requests
-  are recorded individually under their response id (`chatcmpl-...`).
-
-Requests sampled at a temperature other than the server's
-`--train-temperature` are not recorded, and `repetition_penalty` /
-`presence_penalty` / `frequency_penalty` are rejected (HTTP 400) because they
-would distort the behavior logprobs.
-
-RL API (same server and auth): `POST /v1/rl/groups`, `POST /v1/rl/discard`,
-`GET /v1/rl/status`; see :class:`ArchonClient`.
-"""
-
 from __future__ import annotations
 
 import math
@@ -43,7 +23,6 @@ def archon_headers(
     record: bool = True,
     episode: str | None = None,
 ) -> dict[str, str]:
-    """Request tags for one chat completion (empty = recorded policy request)."""
     headers: dict[str, str] = {}
     if base_model:
         headers[ADAPTER_HEADER] = ADAPTER_BASE
@@ -55,15 +34,12 @@ def archon_headers(
 
 
 def sampling_extra_body(repetition_penalty: float = 1.0) -> dict[str, Any] | None:
-    """`extra_body` for a chat completion: archon rejects `repetition_penalty != 1`."""
     if float(repetition_penalty) == 1.0:
         return None
     return {"repetition_penalty": float(repetition_penalty)}
 
 
 class ArchonError(RuntimeError):
-    """An archon API call answered with a non-2xx status."""
-
     def __init__(self, method: str, url: str, status_code: int, body: str):
         self.method = method
         self.url = url
@@ -91,14 +67,6 @@ def _episode_payload(item: Mapping[str, Any]) -> dict[str, Any]:
 
 
 class ArchonClient:
-    """Async client for archon's health, model and `/v1/rl/*` endpoints.
-
-    `base_url` is the server root (`http://127.0.0.1:8000`; a trailing `/v1`
-    is tolerated). `timeout` applies to every call except `submit_group`,
-    which blocks while the trainer's queue is full (backpressure) and so uses
-    `submit_timeout` (default: no timeout).
-    """
-
     def __init__(
         self,
         base_url: str = DEFAULT_ARCHON_URL,
@@ -121,7 +89,6 @@ class ArchonClient:
 
     @property
     def openai_base_url(self) -> str:
-        """The OpenAI-compatible endpoint (`{root}/v1`)."""
         return f"{self.root_url}/v1"
 
     @property
@@ -155,12 +122,10 @@ class ArchonClient:
         return response
 
     async def health(self) -> bool:
-        """`GET /health` (raises :class:`ArchonError` unless 2xx)."""
         await self._request("GET", "/health")
         return True
 
     async def models(self) -> list[dict[str, Any]]:
-        """`GET /v1/models` -> the served model entries."""
         response = await self._request("GET", "/v1/models")
         data = response.json().get("data")
         return list(data) if isinstance(data, list) else []
@@ -170,13 +135,6 @@ class ArchonClient:
         episodes: Iterable[Mapping[str, Any]],
         task: str | None = None,
     ) -> dict[str, Any]:
-        """`POST /v1/rl/groups`: close `episodes` and queue them as one group.
-
-        Each episode is `{"id", "reward", "group"?, "advantage"?}`. Answers
-        `{"trajectories": int, "missing": [ids], "version": int}`; `missing`
-        lists ids archon did not record (base weights, opted out, another
-        temperature, unknown or evicted). Blocks while the queue is full.
-        """
         body: dict[str, Any] = {"episodes": [_episode_payload(e) for e in episodes]}
         if task is not None:
             body["task"] = task
@@ -186,7 +144,6 @@ class ArchonClient:
         return response.json()
 
     async def discard(self, ids: Iterable[str]) -> int:
-        """`POST /v1/rl/discard`: drop recorded-but-unwanted episodes."""
         id_list = [str(i) for i in ids]
         if not id_list:
             return 0
@@ -196,7 +153,6 @@ class ArchonClient:
         return int(response.json().get("discarded", 0))
 
     async def status(self) -> dict[str, Any]:
-        """`GET /v1/rl/status`: version, steps, last_step, queue + recorder stats."""
         response = await self._request("GET", "/v1/rl/status")
         return response.json()
 

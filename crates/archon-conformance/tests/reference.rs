@@ -1,6 +1,3 @@
-//! The reference backend against itself (trivial for primitives, real for the
-//! default fused compositions) and against the HF golden fixtures.
-
 use archon_conformance::{backend, engine, fixture_dir, kv, model};
 use archon_core::{DType, HostData, MemoryWeights, SafetensorsStore, WeightSource};
 use archon_models::LoadOptions;
@@ -13,7 +10,6 @@ fn reference_backend_suite() {
     report.assert_ok();
 }
 
-/// On the reference, paged attention is the dense computation bit for bit.
 #[test]
 fn reference_kv_suite_is_exact() {
     let report = kv::check_all::<Reference>();
@@ -23,8 +19,6 @@ fn reference_kv_suite_is_exact() {
     assert!(inexact.is_empty(), "paged != dense exactly: {inexact:?}");
 }
 
-/// On the reference, serving through the engine is bit-identical to a solo
-/// dense decode, whatever the batch, chunking, caching or preemption.
 #[test]
 fn reference_engine_suite_is_exact() {
     let report = engine::check_fixture::<Reference>(fixture_dir("tiny-qwen3-vl"), &engine::Settings::new(true))
@@ -33,8 +27,6 @@ fn reference_engine_suite_is_exact() {
     report.assert_ok();
 }
 
-/// The same with audio, video soundtracks (TMRoPE interleave) and the
-/// audio encoder's own budget.
 #[test]
 fn reference_engine_suite_is_exact_qwen2_5_omni() {
     let report = engine::check_fixture::<Reference>(fixture_dir("tiny-qwen2.5-omni"), &engine::Settings::new(true))
@@ -50,8 +42,6 @@ fn reference_matches_hf_tiny_qwen3_vl() {
     report.assert_ok();
 }
 
-/// The tiny checkpoint rewritten the way mlx-vlm converts Qwen3-VL (renamed
-/// prefixes, channels-last patch conv) must load to the same model.
 #[test]
 fn reference_matches_hf_tiny_qwen3_vl_in_mlx_dialect() {
     let dir = fixture_dir("tiny-qwen3-vl");
@@ -64,7 +54,6 @@ fn reference_matches_hf_tiny_qwen3_vl_in_mlx_dialect() {
             .find_map(|(from, to)| name.strip_prefix(from).map(|rest| format!("{to}{rest}")))
             .unwrap_or_else(|| name.to_string());
         if name == "model.visual.patch_embed.proj.weight" {
-            // (o, C, T, P, Q) -> (o, T, P, Q, C)
             let &[o, c, t, p, q] = view.shape else { panic!("patch conv shape {:?}", view.shape) };
             let src = view.host().to_f32().unwrap();
             let inner = t * p * q;

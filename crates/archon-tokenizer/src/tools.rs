@@ -1,18 +1,11 @@
-//! Tool-call extraction from generated text.
-//!
-//! Each family declares the [`ToolParser`] matching the format its chat
-//! template teaches the model; the server and agent loops only see this trait.
-
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolCall {
     pub name: String,
-    /// Parsed JSON arguments (an object for well-formed calls).
     pub arguments: Value,
 }
 
-/// Generated text split into user-visible content and tool calls.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedOutput {
     pub content: String,
@@ -22,19 +15,13 @@ pub struct ParsedOutput {
 pub trait ToolParser: Send + Sync {
     fn name(&self) -> &'static str;
 
-    /// Parse a complete generation. Malformed calls must not be dropped
-    /// silently: implementations return the whole text as content instead.
     fn parse(&self, text: &str) -> ParsedOutput;
 
-    /// Text that opens the first tool call. Streaming servers emit content
-    /// up to it and buffer the rest for [`parse`](Self::parse); `None`
-    /// buffers the whole generation when tools are enabled.
     fn start_marker(&self) -> Option<&'static str> {
         None
     }
 }
 
-/// For templates without tool support: the generation is all content.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoToolParser;
 
@@ -48,8 +35,6 @@ impl ToolParser for NoToolParser {
     }
 }
 
-/// Hermes/Qwen format: `<tool_call>\n{"name": ..., "arguments": {...}}\n</tool_call>`
-/// blocks; content is the text before the first block (trimmed).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HermesToolParser;
 
@@ -75,7 +60,6 @@ impl ToolParser for HermesToolParser {
                 return verbatim();
             }
             let body = &rest[start + OPEN.len()..];
-            // An unterminated final block (generation stopped at EOS) is accepted.
             let (json, next) = match body.find(CLOSE) {
                 Some(end) => (&body[..end], &body[end + CLOSE.len()..]),
                 None => (body, ""),

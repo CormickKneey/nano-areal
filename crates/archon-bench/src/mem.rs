@@ -1,32 +1,20 @@
-//! Physical memory footprint of a server's process tree (macOS).
-//!
-//! `phys_footprint` is what Activity Monitor shows as "Memory"; on Apple
-//! silicon it includes Metal buffers (IOAccelerator) the process owns, so it
-//! captures model weights and KV cache in unified memory. Engines that run
-//! their model in a child process (vLLM's EngineCore) are covered by summing
-//! over all descendants.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// Current `phys_footprint` of one process, if readable.
 pub fn footprint(pid: i32) -> Option<u64> {
     let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
-    // SAFETY: `info` is a properly sized rusage_info_v4 for the V4 flavor.
     let rc =
         unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, &mut info as *mut _ as *mut libc::rusage_info_t) };
     (rc == 0).then_some(info.ri_phys_footprint)
 }
 
-/// `pid` and all of its descendants.
 pub fn process_tree(pid: i32) -> Vec<i32> {
     let mut out = vec![pid];
     let mut i = 0;
     while i < out.len() {
         let mut kids = vec![0i32; 256];
-        // SAFETY: the buffer holds `kids.len()` pids; returns the count written.
         let n = unsafe {
             libc::proc_listchildpids(
                 out[i],
@@ -46,8 +34,6 @@ pub fn tree_footprint(pid: i32) -> Option<u64> {
     footprint(pid).map(|_| total)
 }
 
-/// Samples the tree footprint every `period`, keeping the maximum since the
-/// last [`Sampler::take_peak`].
 pub struct Sampler {
     peak: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,

@@ -1,12 +1,3 @@
-//! Image decoding into the RGB the HF processors see.
-//!
-//! HF converts every image with `convert_to_rgb`: alpha is composited onto
-//! white (`rint((v*a + 255*(255-a)) / 255)`, the same as Pillow's
-//! `alpha_composite`), grayscale is replicated, and images loaded from a path
-//! or URL are EXIF-transposed first. PNG/WebP decode is lossless; baseline
-//! JPEG via zune-jpeg matches Pillow's libjpeg-turbo on the fixtures, other
-//! JPEG variants are not covered by the bit-exact contract.
-
 use std::io::Cursor;
 use std::path::Path;
 
@@ -15,7 +6,6 @@ use image::{DynamicImage, ImageDecoder, ImageReader};
 
 use crate::invalid;
 
-/// Decode PNG / JPEG / WebP bytes, applying EXIF orientation.
 pub fn decode_image(bytes: &[u8]) -> Result<RgbImage> {
     let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut decoder = reader.into_decoder().map_err(|e| invalid(format!("image decode: {e}")))?;
@@ -31,8 +21,6 @@ pub fn load_image(path: impl AsRef<Path>) -> Result<RgbImage> {
     decode_image(&bytes)
 }
 
-/// Composite one channel onto white: exact integer form of
-/// `rint((v*a + 255*(255-a)) / 255)` (the quotient is never a tie since 255 is odd).
 #[inline]
 pub fn over_white(v: u8, a: u8) -> u8 {
     let (v, a) = (v as u32, a as u32);

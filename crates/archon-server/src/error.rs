@@ -1,11 +1,8 @@
-//! API errors in the OpenAI and Anthropic wire formats.
-
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
-/// Which API's error body a failure is rendered in.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Dialect {
     #[default]
@@ -29,8 +26,6 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, message.to_string())
     }
 
-    /// A well-formed request asking for something this server does not do;
-    /// rejected rather than silently ignored.
     pub fn unsupported(message: impl std::fmt::Display) -> Self {
         Self::new(StatusCode::BAD_REQUEST, format!("unsupported: {message}"))
     }
@@ -62,7 +57,6 @@ impl ApiError {
         }
     }
 
-    /// The JSON error body (also sent as an SSE event once a stream started).
     pub fn body(&self) -> Value {
         match self.dialect {
             Dialect::OpenAi => json!({"error": {

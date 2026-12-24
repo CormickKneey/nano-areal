@@ -1,6 +1,3 @@
-//! `archon`: one binary for probing the machine, checking backend/model
-//! conformance, benchmarking, serving and RL training.
-
 mod backends;
 mod bench;
 mod bench_engine;
@@ -23,17 +20,16 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Report the GPU (NAX, memory budget), MLX build and precision settings.
+    #[command(about = "Report the GPU (NAX, memory budget), MLX build and precision settings")]
     Probe(probe::ProbeArgs),
-    /// Run the conformance suites (operators, HF fixtures) on a backend.
+    #[command(about = "Run the conformance suites (operators, HF fixtures) on a backend")]
     Parity(parity::ParityArgs),
-    /// Benchmarks (serving load generator, report tables).
     #[command(subcommand)]
+    #[command(about = "Benchmarks (serving load generator, report tables)")]
     Bench(bench::BenchCmd),
-    /// Serve a model over OpenAI- and Anthropic-compatible HTTP APIs.
+    #[command(about = "Serve a model over OpenAI- and Anthropic-compatible HTTP APIs")]
     Serve(Box<serve::ServeArgs>),
-    /// GRPO with a verifiable reward on a parquet dataset (rollouts and
-    /// training in one process).
+    #[command(about = "GRPO with a verifiable reward on a parquet dataset (rollouts and training in one process)")]
     Rl(Box<rl::RlArgs>),
 }
 

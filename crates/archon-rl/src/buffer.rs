@@ -1,12 +1,3 @@
-//! The group buffer between rollouts and the trainer.
-//!
-//! Off-policyness is checked when a group is consumed, not when it is
-//! produced (the policy may move while it waits): a group whose oldest
-//! sampled token is more than `max_offpolicyness` versions behind the
-//! trainer — or from a future version — is discarded whole, so a group's
-//! advantages are never computed over a subset. Sync training is the
-//! special case `max_offpolicyness == 0` with the same filter.
-
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -17,21 +8,17 @@ use tokio::sync::Notify;
 use crate::flaws::{RlFlaw, active};
 use crate::trajectory::Trajectory;
 
-/// The trajectories of one advantage group.
 #[derive(Clone, Debug)]
 pub struct Group {
-    /// Rollout index (groups train in index order within a step).
     pub index: u64,
     pub trajectories: Vec<Trajectory>,
 }
 
 impl Group {
-    /// The oldest version that sampled any of its tokens.
     pub fn head_version(&self) -> Option<u64> {
         self.trajectories.iter().filter_map(Trajectory::head_version).min()
     }
 
-    /// Too old (or too new) for a trainer at `version`.
     pub fn is_stale(&self, version: u64, max_offpolicyness: u64) -> bool {
         if active(RlFlaw::NoStaleFilter) {
             return false;
@@ -42,15 +29,11 @@ impl Group {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BufferStats {
-    /// Groups put.
     pub produced: u64,
-    /// Groups handed to the trainer.
     pub consumed: u64,
-    /// Groups dropped as off-policy.
     pub discarded: u64,
 }
 
-/// What a [`Buffer::take`] removed.
 #[derive(Debug, Default)]
 pub struct Taken {
     pub groups: Vec<Group>,
@@ -64,7 +47,6 @@ struct State {
     stats: BufferStats,
 }
 
-/// FIFO of finished groups; one consumer.
 #[derive(Default)]
 pub struct Buffer {
     state: Mutex<State>,
@@ -88,7 +70,6 @@ impl Buffer {
         self.ready.notify_one();
     }
 
-    /// Wake the consumer for good: [`take`](Self::take) returns what it has.
     pub fn close(&self) {
         self.lock().closed = true;
         self.ready.notify_one();
@@ -106,9 +87,6 @@ impl Buffer {
         self.lock().stats
     }
 
-    /// Pop groups in arrival order until `n - into.groups.len()` fresh ones
-    /// are found, discarding stale ones on the way (later groups are not
-    /// examined).
     fn pop_into(&self, into: &mut Taken, n: usize, version: u64, max_offpolicyness: u64) {
         let mut s = self.lock();
         while into.groups.len() < n {
@@ -123,15 +101,12 @@ impl Buffer {
         }
     }
 
-    /// Up to `n` fresh groups for a trainer at `version`, without waiting.
     pub fn try_take(&self, n: usize, version: u64, max_offpolicyness: u64) -> Taken {
         let mut out = Taken::default();
         self.pop_into(&mut out, n, version, max_offpolicyness);
         out
     }
 
-    /// `n` fresh groups for a trainer at `version`, waiting for producers
-    /// (fewer only once the buffer is closed).
     pub async fn take(&self, n: usize, version: u64, max_offpolicyness: u64) -> Taken {
         let mut out = Taken::default();
         loop {
@@ -157,9 +132,6 @@ mod tests {
         Group { index, trajectories: vec![traj] }
     }
 
-    /// v0.2 `test_sync_and_async_share_filter_at_consumption`: versions
-    /// 0..=4 queued, the trainer at 3; sync (wait for exactly the expected
-    /// count) and async (bounded) consumption apply the same filter.
     #[tokio::test]
     async fn sync_and_async_share_the_filter_at_consumption() {
         for max in [0u64, 2] {
@@ -175,7 +147,6 @@ mod tests {
                     buffer.try_take(expected.len(), 3, max)
                 };
                 assert_eq!(got.groups.iter().map(|g| g.index).collect::<Vec<_>>(), expected);
-                // The newer-than-trainer group is left for the next call.
                 assert_eq!(buffer.len(), 1);
                 let rest = buffer.try_take(1, 3, max);
                 assert!(rest.groups.is_empty());

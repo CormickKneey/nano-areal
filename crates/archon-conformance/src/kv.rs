@@ -1,21 +1,3 @@
-//! KV store conformance: [`PagedStore`] against [`DenseStore`] on seeded
-//! random schedules — sequences joining, prefill, chunked prefill and decode
-//! rows packed together, truncation, removal and aborted steps — over
-//! several head layouts, block sizes and shuffled block assignments.
-//!
-//! Checks per configuration:
-//! * `paged == dense`: every attention output of the schedule (on the
-//!   reference backend bit-exact, elsewhere within [`tol_for`]).
-//! * `batch invariant`: a second paged store with another block assignment
-//!   that steps each sequence alone yields bit-identical rows.
-//! * `blocks released`: removing every sequence returns every block.
-//! * `capacity`: a step that does not fit fails with `Error::Capacity` and
-//!   leaves the store unchanged.
-//! * `prefix sharing`: a sequence started on another's cached blocks,
-//!   truncated into a shared block (copy-on-write) and extended, and the
-//!   owner extended afterwards, all match dense stores replaying the same
-//!   rows; released cached blocks stay hit-able until the pool needs them.
-
 use archon_core::{AttentionStore, Backend, DType, Error, KvStore, Result, SeqId, Tensor};
 use archon_nn::{BlockHash, DenseStore, PagedConfig, PagedStore, PrefixHit};
 
@@ -56,8 +38,6 @@ pub fn check_all_seeded<B: Backend>(seed: u64) -> Report {
     report
 }
 
-/// One step's per-layer `q, k, v` as host rows (rounded to the store dtype
-/// on upload).
 struct StepData {
     rows: usize,
     layers: Vec<[Vec<f32>; 3]>,
@@ -73,7 +53,6 @@ impl StepData {
         Self { rows, layers }
     }
 
-    /// Layer `l`'s `q, k, v` for rows `a..b`.
     fn upload<B: Backend>(&self, l: usize, a: usize, b: usize, cfg: &PagedConfig, hq: usize) -> Result<[Tensor<B>; 3]> {
         let (d, hkv, n) = (cfg.head_dim, cfg.kv_heads, b - a);
         let part = |v: &[f32], h: usize| Tensor::<B>::from_f32(&v[a * h * d..b * h * d], &[n, h, d])?.cast(cfg.dtype);
@@ -82,7 +61,6 @@ impl StepData {
     }
 }
 
-/// Run every layer of an open step on `store`; returns the outputs per layer.
 fn attend_all<B: Backend>(
     store: &mut dyn AttentionStore<B>,
     data: &StepData,
@@ -147,7 +125,6 @@ fn check_schedule<B: Backend>(
         let data = StepData::random(r, rows, hq, cfg.kv_heads, cfg.head_dim);
 
         if r.unit() < 0.12 {
-            // An aborted step must leave no trace (later steps would disagree).
             let free = batched.allocator().num_free();
             for store in [&mut dense as &mut dyn KvStore<B>, &mut batched] {
                 store.begin(&batch)?;
@@ -228,8 +205,6 @@ fn check_schedule<B: Backend>(
     Ok(())
 }
 
-/// A step needing one block more than is free fails with `Capacity` and
-/// changes nothing.
 fn check_capacity<B: Backend>(
     report: &mut Report,
     name: &str,
@@ -257,7 +232,6 @@ fn check_capacity<B: Backend>(
     store.remove_seq(id)
 }
 
-/// Prefix sharing and copy-on-write against dense replays (see module docs).
 fn check_prefix<B: Backend>(report: &mut Report, r: &mut Rng, name: &str, cfg: PagedConfig, rep: usize) -> Result<()> {
     let (hq, hkv, d, bs) = (cfg.kv_heads * rep, cfg.kv_heads, cfg.head_dim, cfg.block_size);
     let la = 3 * bs + 2;
@@ -281,13 +255,11 @@ fn check_prefix<B: Backend>(report: &mut Report, r: &mut Rng, name: &str, cfg: P
     let mut dense = DenseStore::<B>::new(LAYERS);
     let mut bad = Vec::new();
 
-    // A computes 3 full blocks + 2 rows and caches the full blocks.
     let a = paged.add_seq();
     step(&mut paged, a, &a_rows)?;
     if paged.cache_blocks(a, &hashes)? != 3 {
         bad.push("A's 3 full blocks were not cached".to_string());
     }
-    // B starts on A's first two blocks and extends them.
     let hit = paged.prefix_hit(&hashes[..2]);
     let (b, len) = paged.add_seq_cached(&hashes[..2])?;
     if (hit, len) != (PrefixHit { blocks: 2, evictable: 0 }, 2 * bs) {
@@ -299,7 +271,6 @@ fn check_prefix<B: Backend>(report: &mut Report, r: &mut Rng, name: &str, cfg: P
     let prefix = trim(&a_rows, 2 * bs, hq, hkv, d);
     step(&mut dense, db, &prefix)?;
     want.push(step(&mut dense, db, &b_rows)?);
-    // B truncates into the second shared block (copy-on-write) and rewrites it.
     paged.truncate(b, 2 * bs - 3)?;
     dense.truncate(db, 2 * bs - 3)?;
     if paged.blocks(b)?[1] == paged.blocks(a)?[1] || paged.blocks(b)?[0] != paged.blocks(a)?[0] {
@@ -307,7 +278,6 @@ fn check_prefix<B: Backend>(report: &mut Report, r: &mut Rng, name: &str, cfg: P
     }
     got.push(step(&mut paged, b, &c_rows)?);
     want.push(step(&mut dense, db, &c_rows)?);
-    // A's own blocks are untouched by B's writes.
     let da = dense.add_seq();
     step(&mut dense, da, &a_rows)?;
     got.push(step(&mut paged, a, &a_next)?);
@@ -315,7 +285,6 @@ fn check_prefix<B: Backend>(report: &mut Report, r: &mut Rng, name: &str, cfg: P
     let flat = |v: Vec<Vec<Vec<f32>>>| v.into_iter().flatten().flatten().collect::<Vec<f32>>();
     report.compare(format!("{name}: prefix sharing"), &flat(got), &flat(want), tol_for(cfg.dtype));
 
-    // Released cached blocks stay hit-able until the pool needs them.
     paged.remove_seq(a)?;
     paged.remove_seq(b)?;
     let total = cfg.num_blocks;
@@ -339,7 +308,6 @@ fn check_prefix<B: Backend>(report: &mut Report, r: &mut Rng, name: &str, cfg: P
     Ok(())
 }
 
-/// The first `n` rows of `data`.
 fn trim(data: &StepData, n: usize, hq: usize, hkv: usize, d: usize) -> StepData {
     let layers = data
         .layers

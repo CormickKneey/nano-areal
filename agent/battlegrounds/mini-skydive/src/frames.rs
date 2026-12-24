@@ -1,17 +1,9 @@
-//! Frame gating and placement OCR helpers (port of `duplex.py`'s
-//! `FrameDiffGate`, `RollingFrameBuffer` and `extract_placement_from_text`).
-//!
-//! Frames are `image::RgbImage` instead of JPEG bytes; downsampling uses a
-//! triangle filter instead of PIL's resize. Dropped: UI grounding, stream
-//! controller, Bilibili ingest and telemetry.
-
 use std::collections::VecDeque;
 
 use image::RgbImage;
 use image::imageops::{FilterType, resize};
 use serde::{Deserialize, Serialize};
 
-/// Why a frame was (not) accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GateReason {
@@ -22,10 +14,8 @@ pub enum GateReason {
     Static,
 }
 
-/// Output of [`FrameDiffGate::evaluate`].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FrameDiffResult {
-    /// Mean absolute difference in `[0, 1]` against the last accepted frame.
     pub diff: f64,
     pub accepted: bool,
     pub scene_cut: bool,
@@ -33,8 +23,6 @@ pub struct FrameDiffResult {
     pub timestamp: f64,
 }
 
-/// Downsampled RGB (or grayscale) mean-abs-diff gate deciding whether a new
-/// frame differs enough from the last accepted one.
 #[derive(Clone, Debug)]
 pub struct FrameDiffGate {
     pub threshold: f64,
@@ -52,7 +40,6 @@ impl Default for FrameDiffGate {
 }
 
 impl FrameDiffGate {
-    /// Gate with a 64×36 RGB downsample; `scene_cut_threshold` is raised to `threshold` if lower.
     pub fn new(threshold: f64, scene_cut_threshold: f64, max_idle_interval_s: f64) -> Self {
         let threshold = threshold.max(0.0);
         Self {
@@ -65,7 +52,6 @@ impl FrameDiffGate {
         }
     }
 
-    /// Forgets the reference frame.
     pub fn reset(&mut self) {
         self.last = None;
     }
@@ -79,7 +65,6 @@ impl FrameDiffGate {
         }
     }
 
-    /// Scores `frame` at `timestamp` (seconds); only accepted frames become the new reference.
     pub fn evaluate(&mut self, frame: &RgbImage, timestamp: f64) -> FrameDiffResult {
         let feats = self.features(frame);
         let Some((prev, prev_ts)) = &self.last else {
@@ -110,18 +95,15 @@ impl FrameDiffGate {
     }
 }
 
-/// One accepted key frame stored in a [`RollingFrameBuffer`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct BufferedFrame<T> {
     pub frame: T,
     pub diff: f64,
     pub scene_cut: bool,
     pub timestamp: f64,
-    /// 1-based push counter (keeps increasing after eviction).
     pub seq: u64,
 }
 
-/// Keeps the last `max_frames` key frames (default 2).
 #[derive(Clone, Debug)]
 pub struct RollingFrameBuffer<T = RgbImage> {
     max_frames: usize,
@@ -136,12 +118,10 @@ impl<T> Default for RollingFrameBuffer<T> {
 }
 
 impl<T> RollingFrameBuffer<T> {
-    /// Buffer holding at most `max_frames` (at least 1) frames.
     pub fn new(max_frames: usize) -> Self {
         Self { max_frames: max_frames.max(1), buf: VecDeque::new(), seq: 0 }
     }
 
-    /// Appends a frame, evicting the oldest if full.
     pub fn push(&mut self, frame: T, diff: f64, scene_cut: bool, timestamp: f64) -> &BufferedFrame<T> {
         self.seq += 1;
         if self.buf.len() == self.max_frames {
@@ -151,34 +131,27 @@ impl<T> RollingFrameBuffer<T> {
         self.buf.back().expect("just pushed")
     }
 
-    /// Newest frame.
     pub fn latest(&self) -> Option<&BufferedFrame<T>> {
         self.buf.back()
     }
 
-    /// Frames oldest → newest.
     pub fn frames(&self) -> impl Iterator<Item = &BufferedFrame<T>> {
         self.buf.iter()
     }
 
-    /// Number of buffered frames.
     pub fn len(&self) -> usize {
         self.buf.len()
     }
 
-    /// Whether no frame is buffered.
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
 
-    /// Drops all frames (sequence numbers keep counting).
     pub fn clear(&mut self) {
         self.buf.clear();
     }
 }
 
-/// Extracts a placement 1..=8 from VLM / OCR text: `第三名`, `第 3 名`,
-/// `3rd`, `place #3`, `finished 3`, ...
 pub fn extract_placement_from_text(text: &str) -> Option<u8> {
     const CN: [char; 8] = ['一', '二', '三', '四', '五', '六', '七', '八'];
     let digit = |c: char| c.to_digit(10).filter(|d| (1..=8).contains(d)).map(|d| d as u8);

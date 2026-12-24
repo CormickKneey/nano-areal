@@ -1,5 +1,3 @@
-"""Hearthstone Battlegrounds Power.log real-time tailer and state machine."""
-
 from __future__ import annotations
 
 import asyncio
@@ -23,17 +21,15 @@ DEFAULT_POWER_LOG_DIRS: tuple[Path, ...] = (
     Path("/Volumes/workspace/Game/Hearthstone/Logs"),
 )
 
-# Standard Hearthstone Battlegrounds initial upgrade costs per target tavern tier
 DEFAULT_UPGRADE_COSTS: dict[int, int] = {
-    1: 5,  # T1 -> T2
-    2: 7,  # T2 -> T3
-    3: 8,  # T3 -> T4
-    4: 10,  # T4 -> T5
-    5: 10,  # T5 -> T6
+    1: 5,
+    2: 7,
+    3: 8,
+    4: 10,
+    5: 10,
     6: 0,
 }
 
-# Keyword tags recognized on Battlegrounds minions
 KEYWORD_TAGS: tuple[tuple[str, str], ...] = (
     ("TAUNT", "Taunt"),
     ("DIVINE_SHIELD", "Divine Shield"),
@@ -50,7 +46,6 @@ KEYWORD_TAGS: tuple[tuple[str, str], ...] = (
     ("MAGNETIC", "Magnetic"),
 )
 
-# Hearthstone race enum values (numeric or string)
 RACE_MAP: dict[str, str] = {
     "14": "Murloc",
     "15": "Demon",
@@ -101,7 +96,6 @@ _ZONE_MAP: dict[str, str] = {
     "7": "SECRET",
 }
 
-# Regex patterns for Power.log lines
 _POWER_PREFIX_RE = re.compile(
     r"^(?:[A-Z]\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+)?(?P<source>[A-Za-z0-9_.]+)\(\)\s*-\s*(?P<body>.*)$"
 )
@@ -161,7 +155,6 @@ def _as_bool(value: str | None) -> bool:
 
 
 def _parse_entity_spec(spec: str) -> dict[str, str]:
-    """Parse a bracketed entity spec like `[entityName=Alleycat id=71 ...]`."""
     spec = spec.strip()
     if spec.isdigit():
         return {"id": spec}
@@ -192,8 +185,6 @@ def _parse_entity_spec(spec: str) -> dict[str, str]:
 
 @dataclass
 class EntityState:
-    """Mutable state of a single Hearthstone Power.log entity."""
-
     entity_id: int
     card_id: str = ""
     name: str = ""
@@ -395,8 +386,6 @@ class DiscoverOption:
 
 @dataclass
 class TimewarpedOffer:
-    """One card offered inside the Special/Timewarped Tavern (BG34 BlackMarket)."""
-
     entity_id: int
     card_id: str
     name: str
@@ -429,8 +418,6 @@ class TimewarpedOffer:
 
 @dataclass
 class BattlegroundsState:
-    """Structured snapshot of a Hearthstone Battlegrounds match."""
-
     game_id: str = field(default_factory=lambda: f"bg-{uuid.uuid4().hex[:12]}")
     turn: int = 0
     phase: Phase = "lobby"
@@ -459,7 +446,6 @@ class BattlegroundsState:
     mmr_after: int | None = None
 
     def snapshot(self) -> dict[str, Any]:
-        """Return a JSON-serializable board snapshot matching Supabase schema."""
         return {
             "game_id": self.game_id,
             "turn": self.turn,
@@ -486,8 +472,6 @@ class BattlegroundsState:
 
 @dataclass(frozen=True)
 class LogEvent:
-    """High-level event emitted by PowerLogParser on meaningful transitions."""
-
     kind: Literal[
         "game_started",
         "phase_changed",
@@ -532,12 +516,6 @@ def _collect_power_logs(target: Path) -> list[Path]:
 def discover_default_power_log(
     search_dirs: Sequence[Path | str] | None = None,
 ) -> Path | None:
-    """Locate the newest Hearthstone Power.log across default macOS log directories.
-
-    Searches `~/Library/Logs/Hearthstone`, `/Volumes/workspace/Hearthstone/Logs`,
-    and `/Volumes/workspace/Game/Hearthstone/Logs` (or custom `search_dirs`),
-    picking the most recently modified `Power.log` across all existing directories.
-    """
     dirs = (
         [Path(d).expanduser() for d in search_dirs]
         if search_dirs is not None
@@ -552,36 +530,22 @@ def discover_default_power_log(
                 candidates.append(log_file)
     if not candidates:
         return None
-    # Prefer the most recently modified Power.log (path tie-breaker).
     candidates.sort(key=_mtime_sort_key, reverse=True)
     return candidates[0]
 
 
 def discover_latest_power_log(path: Path | str | None = None) -> Path | None:
-    """Locate the latest Hearthstone Power.log file.
-
-    Supports:
-    - `None`: searches all default macOS log directories via
-      `discover_default_power_log()`.
-    - An explicit path to a `Power.log` file.
-    - A directory containing `Power.log` directly.
-    - A Hearthstone Logs directory (local `~/Library/Logs/Hearthstone/` or a
-      VirtioFS VM shared folder) containing timestamped `Hearthstone_*` subdirs.
-    """
     if path is None:
         return discover_default_power_log()
     target = Path(path).expanduser()
     candidates = _collect_power_logs(target)
     if not candidates:
         return None
-    # Prefer the most recently modified Power.log (path tie-breaker).
     candidates.sort(key=_mtime_sort_key, reverse=True)
     return candidates[0]
 
 
 class PowerLogParser:
-    """Incremental parser turning Power.log lines into BattlegroundsState."""
-
     def __init__(
         self,
         card_db: CardDatabase | None = None,
@@ -595,8 +559,8 @@ class PowerLogParser:
     def _reset_game(self) -> None:
         self.entities: dict[int, EntityState] = {}
         self.game_entity_id: int | None = None
-        self.player_entities: dict[int, int] = {}  # player_id -> entity_id
-        self.player_names: dict[int, str] = {}  # player_id -> player_name
+        self.player_entities: dict[int, int] = {}
+        self.player_names: dict[int, str] = {}
         self.name_to_entity_id: dict[str, int] = {}
         self.local_player_id: int = 1
         self.bob_player_id: int = 2
@@ -653,7 +617,6 @@ class PowerLogParser:
         return events
 
     def feed_line(self, raw_line: str) -> list[LogEvent]:
-        """Parse one line of Power.log and return any triggered LogEvents."""
         line = raw_line.rstrip("\r\n")
         if not line.strip():
             return []
@@ -664,10 +627,6 @@ class PowerLogParser:
         if m:
             source = m.group("source")
             body = m.group("body")
-            # PowerTaskList reflects client-side animation playback. We ignore
-            # state mutations here (GameState is authoritative), but track the
-            # client combat-animation boundaries so live play does not click
-            # blindly while combat animations or the Recruiting banner play.
             if source.startswith("PowerTaskList"):
                 self._handle_tasklist_sync(body.strip())
                 return []
@@ -697,7 +656,6 @@ class PowerLogParser:
         if source.endswith(("SendChoices", "DebugPrintChoices")):
             return self._handle_choices_resolved(stripped)
 
-        # Default: GameState.DebugPrintPower (or raw fixture lines)
         return self._handle_power_line(stripped)
 
     def _handle_tasklist_sync(self, stripped: str) -> None:
@@ -825,7 +783,6 @@ class PowerLogParser:
 
                 if eid not in self._pending_choice_ids:
                     self._pending_choice_ids.append(eid)
-                # Detect hero select if options are HERO cards before turn 1
                 if (
                     self._turn <= 1
                     and ent.card_type == "HERO"
@@ -892,7 +849,6 @@ class PowerLogParser:
             )
             return events
 
-        # Indented tag=X value=Y for the current entity header
         m_tag = _TAG_LINE_RE.match(stripped)
         if m_tag:
             if self._current_entity_id is not None:
@@ -905,7 +861,6 @@ class PowerLogParser:
                 )
             return events
 
-        # Any non-tag directive clears entity tag-continuation target until set below
         self._current_entity_id = None
 
         m = _GAME_ENTITY_RE.match(stripped)
@@ -1037,8 +992,6 @@ class PowerLogParser:
                 return self.player_entities[pid]
         if raw == "GameEntity" and self.game_entity_id is not None:
             return self.game_entity_id
-        # Mid-match reconnects in localized clients may emit PlayerName="你"
-        # while TAG_CHANGE still addresses the BattleTag ("Name#1234") or Bob.
         if "#" in raw and self.local_player_id in self.player_entities:
             local_eid = self.player_entities[self.local_player_id]
             self.name_to_entity_id[raw] = local_eid
@@ -1053,7 +1006,6 @@ class PowerLogParser:
         return None
 
     def _reconcile_player_roles(self) -> None:
-        """Identify local human player vs Bartender Bob (Tavern dummy player)."""
         if len(self.player_entities) < 2:
             return
         bob_pid: int | None = None
@@ -1116,7 +1068,6 @@ class PowerLogParser:
         if tag in ("BACON_DUMMY_PLAYER", "HERO_ENTITY"):
             self._reconcile_player_roles()
 
-        # Track damage dealt during combat
         if self._in_combat and tag == "DAMAGE":
             delta = _as_int(value) - _as_int(prev)
             if delta > 0 and ent.card_type == "HERO":
@@ -1126,14 +1077,11 @@ class PowerLogParser:
                 else:
                     self._combat_opp_damage += delta
 
-        # GameEntity transitions
         if entity_id == self.game_entity_id:
             if tag == "TURN":
                 new_raw_turn = _as_int(value, self._raw_turn)
                 if new_raw_turn != self._raw_turn:
                     self._raw_turn = new_raw_turn
-                    # BG recruiting turns happen on odd raw turns or direct increments
-                    # Advance BG turn on recruiting transition or increment
                     if not self._in_combat and new_raw_turn > 0:
                         self._turn = max(self._turn + 1, (new_raw_turn + 1) // 2)
                         if self._phase in ("lobby", "hero_select"):
@@ -1158,7 +1106,6 @@ class PowerLogParser:
                     if not self._in_combat:
                         events.extend(self._enter_combat())
             elif tag == "BOARD_VISUAL_STATE":
-                # Hearthstone BG: 1 = Tavern (recruiting), 2 = Combat
                 if value == "2" and self._phase != "game_over":
                     self._clear_timewarped_shop()
                     if not self._in_combat:
@@ -1184,11 +1131,6 @@ class PowerLogParser:
                 events.extend(self._mark_game_over())
             return events
 
-        # Track Special/Timewarped Tavern shop-choice cards entering/leaving.
-        # Guard against post-combat cleanup where Hearthstone moves unbought
-        # offers to REMOVEDFROMGAME and resets their card-def tags (which
-        # re-emits IS_A_SHOP_CHOICE_CARD=1 on REMOVEDFROMGAME entities during
-        # combat after BACON_ALT_TAVERN_IN_PROGRESS=0).
         if tag == "IS_A_SHOP_CHOICE_CARD":
             if _as_bool(value):
                 game_ent = (
@@ -1238,7 +1180,6 @@ class PowerLogParser:
                     cid for cid in self._timewarped_choice_ids if cid != entity_id
                 ]
 
-        # Local player transitions
         local_player_eid = self.player_entities.get(self.local_player_id)
         if entity_id == local_player_eid or ent.controller == self.local_player_id:
             if tag == "BACON_IN_COMBAT":
@@ -1328,7 +1269,6 @@ class PowerLogParser:
         events: list[LogEvent] = []
         if self._in_combat:
             events.extend(self._leave_combat())
-            # Revert turn increment since game ended immediately after combat
             self._turn = max(1, self._turn - 1)
         if self._phase != "game_over":
             self._phase = "game_over"
@@ -1382,7 +1322,6 @@ class PowerLogParser:
         hero_ent = self.entities[hid]
         info = self.card_db.resolve(hero_ent.card_id, fallback_name=hero_ent.name)
 
-        # Find local hero power in PLAY
         hp_ent: EntityState | None = None
         for ent in self.entities.values():
             if (
@@ -1466,7 +1405,6 @@ class PowerLogParser:
 
     @property
     def state(self) -> BattlegroundsState:
-        """Build the current immutable-style BattlegroundsState view."""
         local_player_eid = self.player_entities.get(self.local_player_id)
         player_ent = self.entities.get(local_player_eid) if local_player_eid else None
 
@@ -1492,7 +1430,6 @@ class PowerLogParser:
         )
         tavern_tier = max(1, player_tier, hero_tier)
 
-        # Look up active local tavern upgrade & refresh button entities (newest ID wins)
         best_tech_btn: EntityState | None = None
         best_reroll_btn: EntityState | None = None
         for ent in self.entities.values():
@@ -1545,7 +1482,6 @@ class PowerLogParser:
         hand_ents.sort(key=lambda e: (e.zone_position or 99, e.entity_id))
         hand = [self._to_hand_card(e) for e in hand_ents]
 
-        # Tavern shop offers: Bob's ZONE=PLAY minions & tavern spells
         shop_ents = [
             ent
             for ent in self.entities.values()
@@ -1560,7 +1496,6 @@ class PowerLogParser:
         ]
         shop_frozen = any(item.frozen for item in shop)
 
-        # Special/Timewarped Tavern (BG34 BlackMarket / IS_A_SHOP_CHOICE_CARD)
         timewarped_cards: list[TimewarpedOffer] = []
         if self._phase not in ("combat", "game_over"):
             tw_candidate_ids = list(self._timewarped_choice_ids)
@@ -1688,8 +1623,6 @@ class PowerLogParser:
 
 
 class PowerLogTailer:
-    """Real-time async tailer for Hearthstone Power.log supporting log rotation."""
-
     def __init__(
         self,
         watch_path: Path | str | None = None,
@@ -1724,7 +1657,6 @@ class PowerLogTailer:
 
     @staticmethod
     def _find_active_game_offset(log_file: Path, file_size: int) -> int:
-        """Return byte offset of an active in-progress `CREATE_GAME`, or EOF."""
         last_create_offset: int | None = None
         saw_complete = False
         try:
@@ -1756,8 +1688,6 @@ class PowerLogTailer:
                 if last_create_offset is None or saw_complete:
                     return file_size
 
-                # Probe the candidate active game to verify it has not already
-                # ended via PLAYSTATE=WON/LOST/TIED without a STATE=COMPLETE line.
                 fh.seek(last_create_offset)
                 tail_text = fh.read().decode("utf-8", errors="replace")
         except OSError:
@@ -1801,7 +1731,6 @@ class PowerLogTailer:
         return self._active_file
 
     def poll_once(self) -> list[LogEvent]:
-        """Read all newly appended complete lines and return emitted LogEvents."""
         log_file = self._switch_file_if_needed()
         if log_file is None:
             return []
@@ -1830,7 +1759,6 @@ class PowerLogTailer:
     async def stream_events(
         self, stop_event: asyncio.Event | None = None
     ) -> AsyncIterator[tuple[LogEvent, BattlegroundsState]]:
-        """Yield `(LogEvent, BattlegroundsState)` pairs as Power.log grows."""
         while stop_event is None or not stop_event.is_set():
             events = self.poll_once()
             if events:
@@ -1841,13 +1769,6 @@ class PowerLogTailer:
                 await asyncio.sleep(self.poll_interval_s)
 
     def drain_stale_if_ended(self) -> bool:
-        """Drain lines accumulated during a pause; return True if old game ended.
-
-        When an episode starts after a multi-minute training pause, Hearthstone
-        may have finished the previous match in the background. Draining those
-        leftover lines beforehand keeps `_run_live()` from exiting immediately
-        with 0 trajectories on stale `game_over` events.
-        """
         if self._active_file is None:
             return False
         events = self.poll_once()
@@ -1869,7 +1790,6 @@ class PowerLogTailer:
 
 
 def check_log_config(config_path: Path | str | None = None) -> dict[str, Any]:
-    """Read-only diagnostic check of Hearthstone's log.config (never modifies it)."""
     path = (
         Path(config_path).expanduser()
         if config_path is not None

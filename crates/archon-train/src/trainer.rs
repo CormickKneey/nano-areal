@@ -1,23 +1,3 @@
-//! [`Trainer`]: policy-gradient steps on the serving model.
-//!
-//! The trainer and the engine share one `Model<Grad<B>>` (one copy of the
-//! quantized base weights); the policy is that model plus a [`Lora`]
-//! adapter. A step:
-//!
-//! 1. Advantages and the token normalizer for the whole batch, then
-//!    micro-batches of whole sequences packed up to `micro_batch_tokens`.
-//! 2. Per micro-batch: media encoded once per content hash; a forward with
-//!    no tape through [`Layered`] keeping only each layer's input carry
-//!    (activation checkpointing); the LM head in `head_rows` chunks with
-//!    logprobs computed on the host exactly as the engine's sampler does
-//!    ([`log_softmax_at`]), so on a batch-invariant backend the trainer's
-//!    logprobs are the behavior logprobs bit for bit.
-//! 3. [`sequence_terms`] gives `dL/dlogprob` per token; the head is
-//!    differentiated chunk by chunk, then each layer is recomputed under a
-//!    [`Tape`] from its saved input, newest first, accumulating LoRA
-//!    gradients.
-//! 4. AdamW over the accumulated gradients; the policy version increments.
-
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
@@ -45,12 +25,8 @@ type G<B> = Grad<B>;
 pub struct TrainConfig {
     pub loss: LossConfig,
     pub optim: AdamWConfig,
-    /// Temperature of the behavior policy: logprobs are
-    /// `log_softmax(logits / temperature)`, as the engine reports them.
     pub temperature: f32,
-    /// Token budget of a packed micro-batch (a longer sequence runs alone).
     pub micro_batch_tokens: usize,
-    /// LM-head rows per chunk (bounds the `(rows, vocab)` f32 logits).
     pub head_rows: usize,
 }
 
@@ -78,24 +54,15 @@ impl TrainConfig {
     }
 }
 
-/// One scored trajectory.
 #[derive(Clone, Debug)]
 pub struct Sample {
-    /// Prompt followed by the completion.
     pub tokens: Vec<u32>,
-    /// Media of the prompt, in placeholder order.
     pub media: Vec<MediaItem>,
     pub prompt_len: usize,
-    /// Loss weight per completion token (`tokens.len() - prompt_len`):
-    /// 1 for tokens the policy sampled, 0 for tokens it did not (tool output).
     pub mask: Vec<f32>,
-    /// The engine's logprob per completion token (`None`: on-policy).
     pub behavior: Option<Vec<f32>>,
     pub reward: f64,
-    /// Advantage group id (all or none of a batch's samples set it).
     pub group: Option<String>,
-    /// A precomputed advantage (e.g. a discounted per-turn return); all or
-    /// none of a batch's samples set it, and it overrides `reward`/`group`.
     pub advantage: Option<f64>,
 }
 
@@ -117,17 +84,13 @@ pub struct StepTiming {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StepReport {
-    /// Policy version after the update.
     pub version: u64,
     pub loss: LossStats,
     pub optim: OptimStats,
     pub sequences: usize,
     pub tokens: usize,
-    /// Completion tokens with a nonzero mask.
     pub scored: usize,
     pub micro_batches: usize,
-    /// Mean / max `|trainer - behavior|` logprob over scored tokens
-    /// (`None`: no behavior logprobs).
     pub behavior_mae: Option<f64>,
     pub behavior_max: Option<f64>,
     pub timing: StepTiming,
@@ -140,7 +103,6 @@ struct TrainerState {
     config: TrainConfig,
 }
 
-/// A validated sample: its layout and LM-head rows.
 struct Seq<'a> {
     idx: usize,
     s: &'a Sample,
@@ -152,18 +114,13 @@ impl Seq<'_> {
         self.s.tokens.len()
     }
 
-    /// Packed rows (at `offset`) whose logits score completion tokens, and
-    /// those tokens.
     fn rows(&self, offset: usize) -> impl Iterator<Item = (usize, u32)> + '_ {
         (self.s.prompt_len..self.len()).map(move |p| (offset + p - 1, self.s.tokens[p]))
     }
 }
 
-/// Media embeddings of a step by content hash.
 type MediaCache<B> = HashMap<MediaHash, MediaEmbedding<G<B>>>;
 
-/// Policy-gradient training of a LoRA adapter on a shared model (see the
-/// module docs).
 pub struct Trainer<B: Backend> {
     model: Arc<dyn Model<G<B>>>,
     lora: Lora<G<B>>,
@@ -173,8 +130,6 @@ pub struct Trainer<B: Backend> {
 }
 
 impl<B: Backend> Trainer<B> {
-    /// requires: `model` is [`Layered`] and `lora` was built for its
-    /// adapter sites. The factors become f32 parameters.
     pub fn new(model: Arc<dyn Model<G<B>>>, lora: Lora<B>, cfg: TrainConfig) -> Result<Self> {
         cfg.validate()?;
         if model.layered().is_none() {
@@ -199,7 +154,6 @@ impl<B: Backend> Trainer<B> {
         &self.cfg
     }
 
-    /// Policy version: 0 for the initial adapter, +1 per step.
     pub fn version(&self) -> u64 {
         self.version
     }
@@ -209,14 +163,10 @@ impl<B: Backend> Trainer<B> {
         self.optim.set_lr(lr);
     }
 
-    /// The current f32 factors.
     pub fn lora(&self) -> Result<Lora<B>> {
         self.lora.map(|t| Ok(lower(t)))
     }
 
-    /// The current policy as constants in the model's dtype — what the
-    /// engine serves (bit-identical to the trainer's forward, which casts
-    /// the f32 factors to the activation dtype in every delta).
     pub fn snapshot(&self) -> Result<Arc<Lora<G<B>>>> {
         let dt = self.model.spec().dtype;
         let snap = self.lora.map(|t| {
@@ -226,8 +176,6 @@ impl<B: Backend> Trainer<B> {
         Ok(Arc::new(snap))
     }
 
-    /// Write the adapter (PEFT layout) and `trainer_state.json` into `dir`.
-    /// Optimizer moments are not saved: a resumed run restarts them.
     pub fn save(&self, dir: &Path) -> Result<()> {
         self.lora()?.save_peft(dir)?;
         let state =
@@ -236,8 +184,6 @@ impl<B: Backend> Trainer<B> {
         Ok(())
     }
 
-    /// Restore the policy version saved by [`save`](Self::save) (the
-    /// adapter itself is loaded with [`Lora::load_peft`]).
     pub fn saved_version(dir: &Path) -> Result<u64> {
         let state: TrainerState = serde_json::from_slice(&std::fs::read(dir.join("trainer_state.json"))?)?;
         Ok(state.version)
@@ -251,11 +197,6 @@ impl<B: Backend> Trainer<B> {
         self.model.layered().expect("checked in new")
     }
 
-    /// Validate `samples` and lay them out: the prompt by the model, the
-    /// completion as text from the prompt's `next_position`, exactly as the
-    /// engine placed the tokens it sampled (some layouts, e.g. Qwen2.5-Omni
-    /// after an interleaved video+audio, continue the prompt's own trailing
-    /// text below `next_position`).
     fn prepare(&self, samples: &[Sample]) -> Result<Vec<SequenceLayout>> {
         samples
             .iter()
@@ -281,7 +222,6 @@ impl<B: Backend> Trainer<B> {
             .collect()
     }
 
-    /// Consecutive sequences packed up to the token budget.
     fn micro_batches(&self, seqs: &[Seq<'_>]) -> Vec<Range<usize>> {
         let mut out = Vec::new();
         let (mut start, mut tokens) = (0, 0);
@@ -309,8 +249,6 @@ impl<B: Backend> Trainer<B> {
             return Ok(());
         }
         let embeds = self.model.encode_media(&todo.iter().map(|m| &*m.input).collect::<Vec<_>>())?;
-        // Evaluate here: lazy backends would otherwise run the encoder inside
-        // the first forward (and bill it there).
         let all: Vec<&B::Tensor> =
             embeds.iter().flat_map(|e| [&e.embeds].into_iter().chain(&e.extra)).map(|t| t.inner().value()).collect();
         B::eval(&all)?;
@@ -320,8 +258,6 @@ impl<B: Backend> Trainer<B> {
         Ok(())
     }
 
-    /// Layers `0..L` without a tape. Returns every layer's input carry
-    /// (`keep`) or only the last one, and the per-step constants.
     #[allow(clippy::type_complexity)]
     fn forward_layers(
         &self,
@@ -337,7 +273,6 @@ impl<B: Backend> Trainer<B> {
         for i in 0..layered.num_layers() {
             let next = layered.layer(i, carries.last().expect("nonempty"), &emb.consts, &mut store, adapter)?;
             if keep {
-                // Saved carries must not keep their layer's graph alive.
                 eval_all(&next)?;
             } else {
                 carries.clear();
@@ -347,8 +282,6 @@ impl<B: Backend> Trainer<B> {
         Ok((carries, emb.consts))
     }
 
-    /// `log_softmax(logits / t)[target]` of packed `rows` of the last
-    /// carry, as the engine computes it.
     fn score(&self, last: &[Tensor<G<B>>], rows: &[(usize, u32)]) -> Result<Vec<f32>> {
         let t = self.cfg.temperature;
         let mut out = Vec::with_capacity(rows.len());
@@ -366,7 +299,6 @@ impl<B: Backend> Trainer<B> {
         Ok(out)
     }
 
-    /// Gradient of `sum_r w_r * logprob_r` w.r.t. the last carry.
     fn head_backward(&self, last: &[Tensor<G<B>>], rows: &[(usize, u32)], w: &[f64]) -> Result<Vec<Tensor<B>>> {
         let inv_t = 1.0 / f64::from(self.cfg.temperature);
         let mut acc: Vec<Option<Tensor<B>>> = vec![None; last.len()];
@@ -381,8 +313,6 @@ impl<B: Backend> Trainer<B> {
             let ids: Vec<usize> = chunk.iter().map(|c| c.0).collect();
             let z = self.layered().head(&carry, &ids)?;
             let v = z.dim(1)?;
-            // d logprob / d z = (onehot - softmax(z / t)) / t, seeded as a
-            // dense term on z and a sparse one on the target logits.
             let wt: Vec<f32> = chunk.iter().map(|c| (c.2 * inv_t) as f32).collect();
             let wt = Tensor::<B>::from_f32(&wt, &[n, 1])?;
             let p = lower(&z).mul_scalar(inv_t)?.softmax(-1)?;
@@ -404,9 +334,6 @@ impl<B: Backend> Trainer<B> {
         acc.into_iter().zip(last).map(|(g, x)| g.map_or_else(|| Tensor::zeros(&x.shape(), x.dtype()), Ok)).collect()
     }
 
-    /// Recompute layers newest first under a tape from their saved inputs,
-    /// seeded with `g` (gradient of the last carry); LoRA gradients are
-    /// added to `grads`.
     fn layers_backward(
         &self,
         mut carries: Vec<Vec<Tensor<G<B>>>>,
@@ -464,8 +391,6 @@ impl<B: Backend> Trainer<B> {
         Ok(())
     }
 
-    /// The current policy's logprobs of each sample's completion tokens
-    /// (no update).
     pub fn logprobs(&self, samples: &[Sample]) -> Result<Vec<Vec<f32>>> {
         let layouts = self.prepare(samples)?;
         let seqs = seqs(samples, &layouts, 0);
@@ -484,11 +409,6 @@ impl<B: Backend> Trainer<B> {
         Ok(out)
     }
 
-    /// Start a step on `samples`: validate them, compute the batch's
-    /// advantages and token normalizer, and plan the micro-batches. Run
-    /// them with [`accumulate`](Self::accumulate) (other GPU work may run in
-    /// between), then [`gradients`](Self::gradients) and
-    /// [`apply`](Self::apply).
     pub fn begin(&self, samples: Vec<Sample>) -> Result<Accumulation<B>> {
         if samples.is_empty() {
             return Err(Error::invalid("a training step needs at least one sample"));
@@ -528,8 +448,6 @@ impl<B: Backend> Trainer<B> {
         })
     }
 
-    /// Run the next micro-batch of `acc`: forward, loss terms, backward,
-    /// gradients added to `acc`. Returns whether micro-batches remain.
     pub fn accumulate(&self, acc: &mut Accumulation<B>) -> Result<bool> {
         if acc.version != self.version {
             return Err(Error::invalid(format!(
@@ -605,16 +523,12 @@ impl<B: Backend> Trainer<B> {
         Ok(acc.next < acc.batches.len())
     }
 
-    /// Finish `acc` (running any micro-batches left): the batch loss and
-    /// its gradient w.r.t. every factor.
     pub fn gradients(&self, mut acc: Accumulation<B>) -> Result<LossGrads<B>> {
         while self.accumulate(&mut acc)? {}
         let loss = acc.sums.loss;
         if !loss.is_finite() {
             return Err(Error::invalid(format!("non-finite loss {loss}")));
         }
-        // Every factor is on the graph of every forward, so a missing
-        // gradient is a zero one (as in PyTorch), not a skipped parameter.
         let grads = self
             .lora
             .tensors()
@@ -639,13 +553,10 @@ impl<B: Backend> Trainer<B> {
         })
     }
 
-    /// The loss of `samples` and its gradient w.r.t. every factor, without
-    /// an update.
     pub fn loss_and_grads(&self, samples: &[Sample]) -> Result<LossGrads<B>> {
         self.gradients(self.begin(samples.to_vec())?)
     }
 
-    /// AdamW on `g` (from the current version); the version increments.
     pub fn apply(&mut self, g: LossGrads<B>) -> Result<StepReport> {
         if g.version != self.version {
             return Err(Error::invalid(format!(
@@ -680,7 +591,6 @@ impl<B: Backend> Trainer<B> {
         })
     }
 
-    /// One policy update on `samples` (see the module docs).
     pub fn step(&mut self, samples: &[Sample]) -> Result<StepReport> {
         let t0 = Instant::now();
         let g = self.loss_and_grads(samples)?;
@@ -690,7 +600,6 @@ impl<B: Backend> Trainer<B> {
     }
 }
 
-/// Running sums of a step.
 #[derive(Clone, Copy, Debug, Default)]
 struct Sums {
     loss: f64,
@@ -701,8 +610,6 @@ struct Sums {
     abs_n: usize,
 }
 
-/// A step in progress ([`Trainer::begin`]). Owns its samples and the media
-/// encodings later micro-batches still need.
 pub struct Accumulation<B: Backend> {
     samples: Vec<Sample>,
     layouts: Vec<SequenceLayout>,
@@ -723,7 +630,6 @@ pub struct Accumulation<B: Backend> {
 }
 
 impl<B: Backend> Accumulation<B> {
-    /// Micro-batches run / planned.
     pub fn progress(&self) -> (usize, usize) {
         (self.next, self.batches.len())
     }
@@ -733,12 +639,9 @@ impl<B: Backend> Accumulation<B> {
     }
 }
 
-/// The loss of a batch and its gradients ([`Trainer::gradients`]).
 pub struct LossGrads<B: Backend> {
     pub loss: LossStats,
-    /// f32, one per factor in [`Lora::tensors`] order.
     pub grads: Vec<Tensor<B>>,
-    /// Policy version the gradients were taken at.
     pub version: u64,
     pub sequences: usize,
     pub tokens: usize,
@@ -784,7 +687,6 @@ fn chunks<'a, B: Backend>(seqs: &'a [Seq<'_>], refs: &'a [Vec<&'a MediaEmbedding
         .collect()
 }
 
-/// Scored rows of a packed micro-batch and each sequence's range of them.
 fn packed_rows(seqs: &[Seq<'_>]) -> (Vec<(usize, u32)>, Vec<Range<usize>>) {
     let (mut rows, mut spans, mut offset) = (Vec::new(), Vec::new(), 0);
     for s in seqs {

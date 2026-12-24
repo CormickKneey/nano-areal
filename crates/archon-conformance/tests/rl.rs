@@ -1,7 +1,3 @@
-//! The RL runtime on the reference: a sync run trains exactly the tokens it
-//! sampled (bit for bit), two seeded runs are byte-identical, async runs stay
-//! within the staleness bound, and the toy reward rises.
-
 use archon_conformance::{fixture_dir, rl};
 use archon_reference::Reference;
 

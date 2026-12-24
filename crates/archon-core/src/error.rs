@@ -16,7 +16,6 @@ pub enum Error {
     Unsupported(String),
     #[error("invalid input: {0}")]
     Invalid(String),
-    /// A bounded resource (KV blocks) is exhausted; retry after freeing.
     #[error("out of capacity: {0}")]
     Capacity(String),
     #[error(transparent)]
@@ -48,7 +47,6 @@ impl Error {
     }
 }
 
-/// `ensure!(cond, Variant, "fmt", args..)` returns `Err(Error::Variant(..))`.
 #[macro_export]
 macro_rules! ensure {
     ($cond:expr, $variant:ident, $($fmt:tt)+) => {

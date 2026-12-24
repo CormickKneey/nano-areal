@@ -1,25 +1,3 @@
-//! Generation shared by the OpenAI and Anthropic front ends.
-//!
-//! A front end turns its request into a [`Conversation`] (template-form
-//! messages + media in prompt order) and a [`GenSpec`]; [`AppState::prepare`]
-//! renders and tokenizes it, [`AppState::generate`] runs `n` engine requests
-//! and reports each choice as a sequence of [`Piece`]s. Streaming formats
-//! pieces as they arrive; non-streaming folds them with a [`Collector`], so
-//! both paths share one text pipeline and produce the same output.
-//!
-//! Per choice, each generated token goes through
-//! [`Detokenizer`] -> [`StopMatcher`] -> [`ToolCallSplitter`]. Eos / stop
-//! token ids end the text without contributing to it (unless
-//! `include_stop_str_in_output`); a stop string aborts the engine request,
-//! and tokens the engine produced after the match are not reported.
-//!
-//! Contract checks (a violation is a 500, never a silently wrong answer):
-//! * the engine's `prompt_tokens` equals the prepared prompt length;
-//! * reported `completion_tokens` equals the tokens reported to the client
-//!   (the engine's count, or at least it after a stop-string abort);
-//! * a `Stop(t)` finish ends with token `t`;
-//! * every reported logprob is finite and `<= 0` (up to rounding).
-
 use std::sync::Arc;
 
 use archon_core::Media;
@@ -36,37 +14,28 @@ use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::media::MediaRef;
 
-/// Largest logprob accepted as `<= 0` (f32 log-softmax rounding).
 const LOGPROB_SLACK: f32 = 1e-3;
 
-/// A chat in chat-template form.
 #[derive(Clone, Debug, Default)]
 pub struct Conversation {
-    /// Messages whose content is a string or a list of
-    /// `{"type": "text", "text"}` / `{"type": "image"}` / `{"type": "video"}` / `{"type": "audio"}`.
     pub messages: Vec<Value>,
-    /// The media of `messages`, in order.
     pub media: Vec<MediaRef>,
     pub render: RenderOptions,
 }
 
-/// A tokenized conversation, ready for the engine.
 #[derive(Clone, Debug)]
 pub struct Prepared {
     pub prompt: Vec<u32>,
     pub media: Vec<MediaItem>,
 }
 
-/// How to generate and post-process each choice.
 #[derive(Clone, Debug)]
 pub struct GenSpec {
-    /// `max_tokens` already resolved; choice `i` uses `seed + i`.
     pub sampling: SamplingParams,
     pub n: usize,
     pub stop: Vec<String>,
     pub include_stop_str: bool,
     pub skip_special_tokens: bool,
-    /// Split tool calls out of the text with the family's parser.
     pub parse_tools: bool,
     pub cache_salt: Option<String>,
     pub weights: Weights,
@@ -81,9 +50,7 @@ pub enum Finish {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StopReason {
-    /// A `stop_token_ids` entry (not reported for the model's eos).
     Token(u32),
-    /// A stop string.
     Text(String),
 }
 
@@ -92,26 +59,16 @@ pub struct ChoiceEnd {
     pub finish: Finish,
     pub stop_reason: Option<StopReason>,
     pub tool_calls: Vec<ToolCall>,
-    /// `completion_tokens` counts the tokens reported for this choice.
     pub usage: Usage,
 }
 
 #[derive(Debug)]
 pub enum Piece {
-    /// Content text and the tokens consumed since this choice's previous piece.
-    Delta {
-        index: usize,
-        text: String,
-        tokens: Vec<TokenOutput>,
-    },
-    Done {
-        index: usize,
-        end: ChoiceEnd,
-    },
+    Delta { index: usize, text: String, tokens: Vec<TokenOutput> },
+    Done { index: usize, end: ChoiceEnd },
     Error(ApiError),
 }
 
-/// One choice folded from its pieces.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChoiceRecord {
     pub content: String,
@@ -119,7 +76,6 @@ pub struct ChoiceRecord {
     pub end: Option<ChoiceEnd>,
 }
 
-/// Folds pieces into per-choice records.
 #[derive(Clone, Debug, Default)]
 pub struct Collector {
     pub choices: Vec<ChoiceRecord>,
@@ -142,8 +98,6 @@ impl Collector {
         }
     }
 
-    /// Usage over all choices: the prompt once, completions summed, cached
-    /// tokens of the first choice.
     pub fn usage(&self) -> Usage {
         let ends = || self.choices.iter().filter_map(|c| c.end.as_ref());
         Usage {
@@ -155,7 +109,6 @@ impl Collector {
 }
 
 impl AppState {
-    /// Load media, render the template and tokenize (off the async runtime).
     pub async fn prepare(&self, conv: Conversation) -> ApiResult<Prepared> {
         let media: Vec<Media> = self.media.load(conv.media).await?;
         let processor = self.processor.clone();
@@ -169,8 +122,6 @@ impl AppState {
         .map_err(|e| ApiError::internal(format!("prepare task: {e}")))?
     }
 
-    /// Resolve `max_tokens` (default: the rest of the model length) and
-    /// validate `sampling` against the engine before anything is submitted.
     pub fn resolve_sampling(
         &self,
         sampling: &mut SamplingParams,
@@ -197,8 +148,6 @@ impl AppState {
         Ok(())
     }
 
-    /// Submit the `n` choices and stream their pieces. Dropping the receiver
-    /// aborts the remaining work.
     pub fn generate(self: &Arc<Self>, prepared: &Prepared, spec: GenSpec) -> UnboundedReceiver<Piece> {
         let (tx, rx) = unbounded_channel();
         let spec = Arc::new(spec);
@@ -228,13 +177,11 @@ impl AppState {
         rx
     }
 
-    /// The tokens that end a choice (with `sampling`).
     fn stops(&self, sampling: &SamplingParams, id: u32) -> bool {
         sampling.stop_token_ids.contains(&id) || (!sampling.ignore_eos && self.engine.info().eos.contains(&id))
     }
 }
 
-/// Text post-processing of one choice.
 struct TextPipeline {
     processor: Arc<Processor>,
     detok: Detokenizer,
@@ -268,7 +215,6 @@ impl TextPipeline {
         self.stop.hit()
     }
 
-    /// Remaining content and the parsed tool calls.
     fn finish(&mut self) -> ApiResult<(String, Vec<ToolCall>)> {
         let mut out = String::new();
         if self.stop.hit().is_none() {
@@ -315,7 +261,6 @@ async fn run_choice(
     loop {
         let event = tokio::select! {
             e = stream.recv() => e.ok_or_else(|| ApiError::internal("engine stopped before the request finished"))?,
-            // The client is gone: dropping the stream aborts the request.
             () = tx.closed() => return Ok(()),
         };
         match event {

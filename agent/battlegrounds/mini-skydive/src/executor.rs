@@ -1,12 +1,3 @@
-//! Pointer-level execution of [`LegalAction`]s (port of the pure parts of
-//! `executor.py`): [`Point`], [`Command`] (`ExecutorCommand`), the
-//! 1280×720-based [`BoardGeometry`], [`normalized_to_pixel`], [`bezier_path`],
-//! [`action_to_commands`], the [`Executor`] trait and [`DryRunExecutor`].
-//!
-//! Dropped: VM/HTTP executor, macOS Quartz executor, window detection, TCC
-//! permission checks and overlay telemetry. `bezier_path` jitter uses a
-//! caller-provided [`SplitMix64`] (no jitter without one) for determinism.
-
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -16,10 +7,8 @@ use crate::rng::SplitMix64;
 use crate::state::{GameState, Phase};
 use crate::{Error, Result};
 
-/// Drag duration used for all action drags.
 pub const DRAG_MS: u32 = 380;
 
-/// Screen point in pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Point {
     pub x: f64,
@@ -36,7 +25,6 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// Low-level pointer command derived from a [`LegalAction`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Command {
@@ -45,31 +33,22 @@ pub enum Command {
     Wait { ms: u32 },
 }
 
-/// Result of executing a command batch.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionResult {
     pub ok: bool,
-    /// Executor mode, e.g. `"dry_run"`.
     pub mode: String,
     pub latency_ms: f64,
     pub commands: Vec<Command>,
     pub error: Option<String>,
-    /// True if the user moved the pointer and the batch was aborted.
     pub interrupted: bool,
 }
 
-/// Aspect ratio the [`BoardGeometry`] anchors were calibrated at (1920×1200
-/// screenshots; `executor.py` `BOARD_REFERENCE_ASPECT`).
 pub const BOARD_REFERENCE_ASPECT: f64 = 16.0 / 10.0;
 
 fn board_reference_aspect() -> f64 {
     BOARD_REFERENCE_ASPECT
 }
 
-/// Maps Battlegrounds UI anchors from a 1280×720 grid, calibrated at
-/// `ref_aspect`, to the actual window: Hearthstone scales its fixed-aspect UI
-/// to the window height and centers it, so horizontal offsets from the center
-/// scale by `ref_aspect / (width / height)` (`project_reference_coords`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BoardGeometry {
     pub width: f64,
@@ -90,15 +69,10 @@ impl BoardGeometry {
     pub const BASE_WIDTH: f64 = 1280.0;
     pub const BASE_HEIGHT: f64 = 720.0;
 
-    /// Geometry for a window of `width × height` at `(offset_x, offset_y)`.
     pub fn new(width: f64, height: f64, offset_x: f64, offset_y: f64) -> Self {
         Self { width, height, offset_x, offset_y, ref_aspect: BOARD_REFERENCE_ASPECT }
     }
 
-    /// Project normalized reference coordinates (calibrated at `ref_aspect`)
-    /// onto this window's normalized space, clamped to `[0.01, 0.99]`. Only
-    /// for fixed anchors: a model's coordinates on a captured frame are
-    /// already in window space ([`normalized_to_pixel`]).
     pub fn project(&self, x_ref: f64, y_ref: f64) -> (f64, f64) {
         if !(x_ref.is_finite() && y_ref.is_finite()) {
             return (0.5, 0.5);
@@ -125,25 +99,21 @@ impl BoardGeometry {
         center - (count - 1) as f64 * spacing / 2.0 + index.min(count - 1) as f64 * spacing
     }
 
-    /// Bob's shop slot `index` (0-based) of `count` offers.
     pub fn shop_slot(&self, index: usize, count: usize) -> Point {
         let n = count.clamp(1, 7);
         self.pt(Self::centered_x(index, n, 640.0, if n <= 6 { 105.0 } else { 95.0 }), 263.0)
     }
 
-    /// Timewarped Tavern offer slot.
     pub fn timewarped_slot(&self, index: usize, count: usize) -> Point {
         let n = count.clamp(1, 7);
         self.pt(Self::centered_x(index, n, 640.0, if n <= 6 { 105.0 } else { 95.0 }), 262.8)
     }
 
-    /// Board minion `index` (0-based) of `count`.
     pub fn board_slot(&self, index: usize, count: usize) -> Point {
         let n = count.clamp(1, 7);
         self.pt(Self::centered_x(index, n, 640.0, if n <= 6 { 108.0 } else { 96.0 }), 400.0)
     }
 
-    /// Drop target for inserting a minion at 1-based `insert_pos` into a board of `current_count`.
     pub fn board_drop_slot(&self, insert_pos: usize, current_count: usize) -> Point {
         if current_count == 0 {
             return self.pt(640.0, 403.2);
@@ -161,7 +131,6 @@ impl BoardGeometry {
         self.pt(x.clamp(230.0, 1050.0), 403.2)
     }
 
-    /// Hand card `index` (0-based) of `count` (fan up to 10 cards).
     pub fn hand_slot(&self, index: usize, count: usize) -> Point {
         let n = count.clamp(1, 10);
         let span = ((n - 1) as f64 * 68.0).clamp(72.0, 440.0);
@@ -169,7 +138,6 @@ impl BoardGeometry {
         self.pt(Self::centered_x(index, n, 615.0, spacing), 669.6)
     }
 
-    /// Discover / hero-select option `index` of `count`.
     pub fn discover_slot(&self, index: usize, count: usize) -> Point {
         let n = count.clamp(1, 8);
         let spacing = match n {
@@ -182,45 +150,35 @@ impl BoardGeometry {
         self.pt(Self::centered_x(index, n, 640.0, spacing), 360.0)
     }
 
-    /// Tavern upgrade button.
     pub fn upgrade_button(&self) -> Point {
         self.pt(512.0, 131.0)
     }
-    /// Shop refresh button.
     pub fn refresh_button(&self) -> Point {
         self.pt(764.0, 131.0)
     }
-    /// Shop freeze button.
     pub fn freeze_button(&self) -> Point {
         self.pt(842.0, 118.0)
     }
-    /// Hero power button.
     pub fn hero_power_button(&self) -> Point {
         self.pt(756.0, 578.0)
     }
-    /// End-turn button.
     pub fn end_turn_button(&self) -> Point {
         self.pt(1078.0, 329.0)
     }
-    /// Drop zone over Bob for selling.
     pub fn bob_sell_zone(&self) -> Point {
         self.pt(640.0, 140.0)
     }
-    /// Drop zone above the hand for buying.
     pub fn hand_buy_drop_zone(&self) -> Point {
         self.pt(640.0, 554.4)
     }
-    /// Neutral board center for untargeted spells.
     pub fn spell_cast_zone(&self) -> Point {
         self.pt(640.0, 360.0)
     }
-    /// Hero-select confirm button.
     pub fn hero_confirm_button(&self) -> Point {
         self.pt(640.0, 554.0)
     }
 }
 
-/// Maps normalized `[0, 1]` viewport coordinates to screen pixels.
 pub fn normalized_to_pixel(nx: f64, ny: f64, geometry: &BoardGeometry) -> Point {
     let clamp01 = |v: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
     Point::new(
@@ -229,9 +187,6 @@ pub fn normalized_to_pixel(nx: f64, ny: f64, geometry: &BoardGeometry) -> Point 
     )
 }
 
-/// Cubic Bézier pointer trajectory with ease-in-out timing (`steps + 1`
-/// points). Control points get uniform jitter of `clamp(dist·0.08, 4, 40)`
-/// px when `rng` is given; without it the path is a straight eased line.
 pub fn bezier_path(start: Point, end: Point, steps: usize, rng: Option<&mut SplitMix64>) -> Vec<Point> {
     if steps < 2 {
         return vec![start, end];
@@ -257,7 +212,6 @@ pub fn bezier_path(start: Point, end: Point, steps: usize, rng: Option<&mut Spli
         .collect()
 }
 
-/// Translates a [`LegalAction`] into pointer commands for `state`.
 pub fn action_to_commands(action: &LegalAction, state: &GameState, geom: &BoardGeometry) -> Vec<Command> {
     let p = &action.params;
     let label = action.label.clone();
@@ -316,32 +270,24 @@ pub fn action_to_commands(action: &LegalAction, state: &GameState, geom: &BoardG
     }
 }
 
-/// Executes pointer commands against some game client.
 pub trait Executor: Send {
-    /// Geometry used to translate actions.
     fn geometry(&self) -> &BoardGeometry;
 
-    /// Executes a command batch in order.
     fn execute(&mut self, commands: &[Command]) -> Result<ExecutionResult>;
 
-    /// Translates `action` with [`action_to_commands`] and executes it.
     fn execute_action(&mut self, action: &LegalAction, state: &GameState) -> Result<ExecutionResult> {
         let commands = action_to_commands(action, state, self.geometry());
         self.execute(&commands)
     }
 }
 
-/// Records commands instead of moving the pointer.
 #[derive(Clone, Debug, Default)]
 pub struct DryRunExecutor {
-    /// Geometry used by [`Executor::execute_action`].
     pub geometry: BoardGeometry,
-    /// Every executed batch, in order.
     pub history: Vec<Vec<Command>>,
 }
 
 impl DryRunExecutor {
-    /// Empty recorder for `geometry`.
     pub fn new(geometry: BoardGeometry) -> Self {
         Self { geometry, history: Vec::new() }
     }

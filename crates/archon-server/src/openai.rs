@@ -1,13 +1,3 @@
-//! OpenAI Chat Completions (`/v1/chat/completions`) plus vLLM's
-//! `/tokenize` and `/detokenize`.
-//!
-//! Content parts: `text`; `image_url` (`{"url": ...}` or a string);
-//! `{"type": "video", "video": [frame urls], "fps": 2.0}` for a video given
-//! as frames, with `"audio": <WAV url>` for its soundtrack (Qwen-Omni
-//! `use_audio_in_video`); audio as `input_audio` (`{"data": base64,
-//! "format": "wav"}`) or vLLM's `audio_url`. Video files and non-WAV audio
-//! are rejected.
-
 use std::sync::Arc;
 
 use archon_engine::{SamplingParams, TokenOutput, Usage, Weights};
@@ -26,9 +16,7 @@ use crate::media::{MediaRef, Source};
 use crate::sse::{self, Formatter, data};
 use crate::{AppState, Tags};
 
-/// Most choices per request.
 pub const MAX_N: usize = 64;
-/// Frame rate assumed for a frame-list video without `fps`.
 pub const DEFAULT_FRAME_FPS: f64 = 2.0;
 
 #[derive(Deserialize)]
@@ -83,7 +71,6 @@ struct ChatRequest {
     rest: Map<String, Value>,
 }
 
-/// Fields that ask for behavior the server does not implement.
 const REJECTED: &[(&str, &str)] = &[
     ("functions", "legacy `functions` (use `tools`)"),
     ("function_call", "legacy `function_call` (use `tool_choice`)"),
@@ -118,7 +105,6 @@ fn check_rejected(rest: &Map<String, Value>) -> ApiResult<()> {
     Ok(())
 }
 
-/// What the response reports besides content.
 #[derive(Clone, Copy, Debug)]
 struct Report {
     logprobs: bool,
@@ -127,7 +113,6 @@ struct Report {
     include_usage: bool,
 }
 
-/// Messages in OpenAI form -> chat-template form and the media they reference.
 pub fn conversation(messages: &[Value]) -> ApiResult<(Vec<Value>, Vec<MediaRef>)> {
     if messages.is_empty() {
         return Err(ApiError::invalid("`messages` must not be empty"));
@@ -263,7 +248,6 @@ fn tool_schemas(tools: Option<Vec<Value>>) -> ApiResult<Option<Value>> {
     Ok(Some(Value::Array(tools)))
 }
 
-/// `add_generation_prompt` / `continue_final_message` as vLLM resolves them.
 fn prompt_mode(add: Option<bool>, cont: Option<bool>) -> ApiResult<(bool, bool)> {
     let cont = cont.unwrap_or(false);
     match (add, cont) {
@@ -298,7 +282,6 @@ fn logit_bias_of(m: Option<Map<String, Value>>) -> ApiResult<Vec<(u32, f32)>> {
         .collect()
 }
 
-/// A parsed chat request: what to render and how to generate.
 struct Plan {
     conversation: Conversation,
     spec: GenSpec,
@@ -433,13 +416,11 @@ async fn chat(state: Arc<AppState>, headers: &HeaderMap, body: Bytes) -> ApiResu
     out.complete(rx).await
 }
 
-/// Response rendering (shared by the streamed and non-streamed forms).
 struct Out {
     id: String,
     created: u64,
     model: String,
     report: Report,
-    /// Tool-call ids handed out (streamed calls keep the same ids).
     call_ids: Vec<String>,
     state: Arc<AppState>,
     prepared: Prepared,
@@ -646,8 +627,6 @@ struct TokenizeRequest {
     return_token_strs: Option<bool>,
 }
 
-/// vLLM `/tokenize`: a raw `prompt`, or `messages` rendered (with media)
-/// exactly as a chat request would be.
 pub async fn tokenize(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     async {
         let req: TokenizeRequest = serde_json::from_slice(&body)?;

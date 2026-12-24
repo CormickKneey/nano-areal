@@ -16,12 +16,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# AppKit (NSWorkspace) and Quartz (CGEvent / CGWindowList) are imported lazily
-# by skydive/executor.py and scripts/bg_vm_executor.py on macOS.
 mac = ["pyobjc-framework-Cocoa", "pyobjc-framework-Quartz"]
-# scripts/bg_live_view_relay.py Supabase Realtime presence (lazy import).
 relay = ["websockets"]
-# The relay tests exercise the websockets-based Supabase Realtime client.
 dev = ["pytest>=8", "ruff>=0.6", "websockets"]
 
 [tool.hatch.build.targets.wheel]

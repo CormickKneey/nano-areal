@@ -1,7 +1,3 @@
-//! The model agent on the archon engine (reference backend, tiny Qwen3-VL
-//! fixture, a stub decoder so decisions are a deterministic function of the
-//! sampled ids) and the live game against the replay environment.
-
 use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,8 +41,6 @@ fn engine<B: Backend>() -> EngineHandle {
     .unwrap()
 }
 
-/// Short prompts (the fixture's byte-level vocabulary spends a token per
-/// character) with a small key frame.
 fn prompter() -> Arc<Prompter> {
     let processor = archon_models::load_processor(fixture_dir("tiny-qwen3-vl"), &ProcessorOptions::default()).unwrap();
     let config = PromptConfig {
@@ -58,8 +52,6 @@ fn prompter() -> Arc<Prompter> {
     Arc::new(Prompter::new(Arc::new(processor), config))
 }
 
-/// Decisions from the sampled ids: `<action>(sum % 4)</action>` (indices
-/// past the menu fall back to END_TURN as invalid).
 fn policy(temperature: f32) -> Policy {
     let mut p = Policy::new(
         prompter(),
@@ -174,9 +166,7 @@ fn skydive_env_trains_online_and_hot_swaps() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
-/// A greedy-scripted match.
 struct Run {
-    /// Log lines consumed at each decision point (replay only).
     cursors: Vec<usize>,
     actions: Vec<LegalAction>,
     steps: Vec<StepOutcome>,
@@ -222,8 +212,6 @@ fn live_run(source: Box<dyn LineSource>, config: LiveConfig) -> Run {
     run
 }
 
-/// The log as it would arrive live: a burst up to each decision point, the
-/// game waiting for the agent in between.
 fn bursts(log: &str, cursors: &[usize]) -> Vec<Vec<String>> {
     let lines: Vec<String> = log.lines().map(str::to_string).collect();
     let mut out = Vec::new();
@@ -263,8 +251,6 @@ fn live_game_over_a_growing_file() {
             let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
             for chunk in chunks {
                 let text: String = chunk.iter().map(|l| format!("{l}\n")).collect();
-                // Half a burst, a pause mid-line, then the rest: decisions
-                // wait for a quiet log, never act on a partial burst.
                 let (a, b) = text.as_bytes().split_at(text.len() / 2);
                 f.write_all(a).unwrap();
                 f.flush().unwrap();
@@ -297,24 +283,20 @@ fn file_tail_lines_truncation_and_replacement() {
     std::fs::write(&path, "one\r\ntw").unwrap();
     assert_eq!(tail.poll().unwrap(), ["one"], "CRLF stripped, partial line held");
     let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
-    // "é" split across two writes: never decoded half.
     f.write_all(b"o \xc3").unwrap();
     assert!(tail.poll().unwrap().is_empty());
     f.write_all(b"\xa9\nthree\n").unwrap();
     assert_eq!(tail.poll().unwrap(), ["two é", "three"]);
     assert!(tail.poll().unwrap().is_empty());
 
-    // Truncated in place (the game restarted its log): start over.
     std::fs::write(&path, "new\n").unwrap();
     assert_eq!(tail.poll().unwrap(), ["new"]);
 
-    // Replaced by a new file (rename over): start over even if longer.
     let other = dir.join("next.log");
     std::fs::write(&other, "fresh 1\nfresh 2\n").unwrap();
     std::fs::rename(&other, &path).unwrap();
     assert_eq!(tail.poll().unwrap(), ["fresh 1", "fresh 2"]);
 
-    // Opening at the end skips what is already there.
     let mut late = FileTail::open(&path, true);
     assert!(late.poll().unwrap().is_empty());
     std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"after\n").unwrap();

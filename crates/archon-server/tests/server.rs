@@ -1,11 +1,3 @@
-//! End-to-end serving on the reference backend and the tiny Qwen3-VL (and
-//! Qwen2.5-Omni, for audio) fixtures: a real HTTP server on 127.0.0.1, driven
-//! with reqwest.
-//!
-//! The proxy contract: prompt ids are exactly the template's ids, output ids
-//! are exactly the engine's (and carry its logprobs), usage agrees with both,
-//! streaming and non-streaming agree, and anything unsupported fails closed.
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -86,7 +78,6 @@ impl Server {
         (status, r.json().await.unwrap())
     }
 
-    /// SSE `(event name, data)` pairs of a streamed request.
     async fn stream(&self, path: &str, body: &Value) -> Vec<(Option<String>, String)> {
         let r = self.http.post(format!("{}{path}", self.url)).json(body).send().await.unwrap();
         assert_eq!(r.status(), 200);
@@ -136,7 +127,6 @@ fn data_url(bytes: &[u8]) -> String {
     format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
-/// A 16 kHz PCM16 WAV of a sine tone.
 fn wav(seconds: f64, hz: f32) -> Vec<u8> {
     let n = (seconds * 16_000.0) as usize;
     let samples = (0..n).map(|i| (i as f32 * hz * std::f32::consts::TAU / 16_000.0).sin() * 0.4).collect();
@@ -180,7 +170,6 @@ async fn chat_serves_exactly_what_the_engine_generates() {
         .await;
     assert_eq!(status, 200, "{r}");
 
-    // The prompt is the template's rendering of the same conversation.
     let image = archon_media::decode_image(&png(40, 36, 1)).unwrap();
     let messages = json!([
         {"role": "system", "content": "be brief"},
@@ -190,7 +179,6 @@ async fn chat_serves_exactly_what_the_engine_generates() {
     let prompt = s.state.processor.prepare(&messages, &render, &[Media::Image(image)]).unwrap();
     assert_eq!(ids(&r["prompt_token_ids"]), prompt.ids);
 
-    // The output is what the engine generates for that prompt.
     let media = prompt.media.into_iter().map(|m| MediaItem::new(m.input)).collect();
     let sampling = SamplingParams { ignore_eos: true, logprobs: 3, ..SamplingParams::greedy(12) };
     let direct = s.state.engine.submit(Request::new(prompt.ids.clone(), media, sampling)).collect().await.unwrap();
@@ -211,7 +199,6 @@ async fn chat_serves_exactly_what_the_engine_generates() {
     assert_eq!(r["model"], "tiny");
     assert_eq!(r["object"], "chat.completion");
 
-    // /tokenize renders the same prompt; /detokenize inverts the tokenizer.
     let (_, t) = s.post("/tokenize", &json!({"messages": image_chat(json!({}))["messages"]})).await;
     assert_eq!(ids(&t["tokens"]), prompt.ids);
     assert_eq!(t["count"], json!(prompt.ids.len()));
@@ -220,7 +207,6 @@ async fn chat_serves_exactly_what_the_engine_generates() {
     s.wait_idle().await;
 }
 
-/// Concatenated content, token ids and the final chunk's fields of a stream.
 fn fold_openai_stream(
     events: &[(Option<String>, String)],
     n: usize,
@@ -268,7 +254,6 @@ async fn streaming_matches_non_streaming() {
         assert_eq!(tokens[i], ids(&c["token_ids"]));
         assert_eq!(finish[i], c["finish_reason"]);
     }
-    // The repeat hits the prefix cache, so only cached_tokens may differ.
     let usage = usage.unwrap();
     for k in ["prompt_tokens", "completion_tokens", "total_tokens"] {
         assert_eq!(usage[k], full["usage"][k]);
@@ -290,7 +275,6 @@ async fn seeds_make_choices_reproducible() {
     let choices = |r: &Value| -> Vec<Vec<u32>> { (0..3).map(|i| ids(&r["choices"][i]["token_ids"])).collect() };
     assert_eq!(choices(&a), choices(&b));
     assert_ne!(choices(&a)[0], choices(&a)[1], "choices share a seed");
-    // Choice i is the single request seeded with seed + i.
     let (_, single) = s
         .post("/v1/chat/completions", &image_chat(json!({"return_token_ids": true, "temperature": 1.0, "seed": 9})))
         .await;
@@ -305,7 +289,6 @@ async fn stop_tokens_and_strings_end_choices() {
         s.post("/v1/chat/completions", &image_chat(json!({"return_token_ids": true, "max_tokens": 24}))).await;
     let out = ids(&base["choices"][0]["token_ids"]);
 
-    // A stop token id ends the choice on its first occurrence (excluded from the text).
     let stop = out[5];
     let first = out.iter().position(|&t| t == stop).unwrap();
     let (_, r) = s
@@ -322,7 +305,6 @@ async fn stop_tokens_and_strings_end_choices() {
     assert_eq!(c["message"]["content"], json!(tok.decode(&out[..first], true).unwrap()));
     assert_eq!(r["usage"]["completion_tokens"], json!(first + 1));
 
-    // A stop string truncates the text before its first match.
     let text = base["choices"][0]["message"]["content"].as_str().unwrap().to_string();
     let chars: Vec<char> = text.chars().collect();
     assert!(chars.len() > 8, "{text:?}");
@@ -367,7 +349,6 @@ async fn anthropic_messages_stream_and_not() {
     assert_eq!(r["usage"]["output_tokens"], json!(10));
     let text = r["content"][0]["text"].as_str().unwrap();
 
-    // Same prompt as the OpenAI form of the conversation.
     let (_, count) = s.post("/v1/messages/count_tokens", &body).await;
     let (_, o) = s.post("/v1/chat/completions", &image_chat(json!({"max_tokens": 10, "ignore_eos": false}))).await;
     assert_eq!(count["input_tokens"], o["usage"]["prompt_tokens"]);
@@ -413,7 +394,6 @@ async fn unsupported_requests_fail_closed() {
         json!({"n": 0}),
         json!({"add_generation_prompt": true, "continue_final_message": true}),
         json!({"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "", "format": "wav"}}]}]}),
-        // A valid clip, but Qwen3-VL has no audio tower: the processor refuses it.
         json!({"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": b64(&wav(0.5, 440.0)), "format": "wav"}}]}]}),
         json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "http://127.0.0.1:9/x.png"}}]}]}),
         json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "/etc/hosts"}}]}]}),
@@ -528,9 +508,6 @@ async fn every_generation_is_recorded() {
     s.wait_idle().await;
 }
 
-/// Audio in, over HTTP: an `input_audio` clip and a frame-list video with a
-/// WAV soundtrack (Qwen2.5-Omni `use_audio_in_video`) give the processor's
-/// prompt ids and exactly the engine's tokens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn omni_serves_audio_and_video_with_soundtrack() {
     let engine = EngineConfig { num_blocks: Some(256), max_batched_tokens: 256, ..engine_config() };

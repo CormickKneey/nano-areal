@@ -25,5 +25,4 @@ reqwest = { workspace = true, features = ["json"] }
 tokio = { workspace = true, features = ["net"] }
 
 [features]
-# Deliberately broken RL contracts (the rl suite must catch them).
 flaws = []

@@ -1,23 +1,13 @@
-//! LoRA adapters over a model's [`AdapterSite`]s, PEFT-compatible on disk.
-//!
-//! A site with factors `A (r, d_in)`, `B (d_out, r)` adds
-//! `delta(x) = (x A^T) B^T * alpha / r`, computed in `x`'s dtype after
-//! casting the factors (PEFT's `lora_B(lora_A(x)) * scaling`). Training
-//! keeps f32 factors; a serving snapshot ([`Lora::cast`]) pre-casts them to
-//! the compute dtype, which is bit-identical to the cast inside `delta`.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use archon_core::{Adapter, AdapterSite, Backend, DType, Error, HostData, Result, Tensor};
 use serde::{Deserialize, Serialize};
 
-/// Hyper-parameters of a LoRA adapter.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LoraConfig {
     pub rank: usize,
     pub alpha: f32,
-    /// Module names (last path component, e.g. `q_proj`) to adapt.
     pub targets: Vec<String>,
 }
 
@@ -41,16 +31,12 @@ impl LoraConfig {
     }
 }
 
-/// Factors of one adapted site.
 #[derive(Clone, Debug)]
 pub struct LoraPair<B: Backend> {
-    /// `(rank, d_in)`.
     pub a: Tensor<B>,
-    /// `(d_out, rank)`.
     pub b: Tensor<B>,
 }
 
-/// A LoRA adapter for a model's site list (see the module docs).
 #[derive(Clone, Debug)]
 pub struct Lora<B: Backend> {
     config: LoraConfig,
@@ -59,15 +45,10 @@ pub struct Lora<B: Backend> {
 }
 
 impl<B: Backend> Lora<B> {
-    /// PEFT's default init: `A ~ U(-1/sqrt(d_in), 1/sqrt(d_in))` (kaiming
-    /// uniform with `a = sqrt(5)`), `B = 0` — the adapter starts as a no-op.
-    /// Deterministic in `seed`; f32 factors.
     pub fn init(config: LoraConfig, sites: &[AdapterSite], seed: u64) -> Result<Self> {
         Self::init_with(config, sites, seed, 0.0)
     }
 
-    /// [`init`](Self::init) with `B ~ U(-b_bound, b_bound)` (tests: a
-    /// non-trivial adapter).
     pub fn init_with(config: LoraConfig, sites: &[AdapterSite], seed: u64, b_bound: f64) -> Result<Self> {
         config.validate()?;
         let r = config.rank;
@@ -94,7 +75,6 @@ impl<B: Backend> Lora<B> {
         Ok(Self { config, sites: sites.to_vec(), pairs })
     }
 
-    /// An adapter from explicit factors (validated against `sites`).
     pub fn from_pairs(config: LoraConfig, sites: &[AdapterSite], pairs: Vec<Option<LoraPair<B>>>) -> Result<Self> {
         config.validate()?;
         if pairs.len() != sites.len() {
@@ -130,18 +110,14 @@ impl<B: Backend> Lora<B> {
         &self.pairs
     }
 
-    /// Trainable tensors in a fixed order: `A`, `B` of each adapted site.
     pub fn tensors(&self) -> impl Iterator<Item = &Tensor<B>> {
         self.pairs.iter().flatten().flat_map(|p| [&p.a, &p.b])
     }
 
-    /// Number of trainable values.
     pub fn num_params(&self) -> usize {
         self.tensors().map(Tensor::numel).sum()
     }
 
-    /// The same adapter with every factor mapped (e.g. moved to another
-    /// backend, cast, or re-wrapped as parameters).
     pub fn map<C: Backend>(&self, mut f: impl FnMut(&Tensor<B>) -> Result<Tensor<C>>) -> Result<Lora<C>> {
         let pairs = self
             .pairs
@@ -151,13 +127,10 @@ impl<B: Backend> Lora<B> {
         Ok(Lora { config: self.config.clone(), sites: self.sites.clone(), pairs })
     }
 
-    /// Factors cast to `dtype` (a serving snapshot for activations of that dtype).
     pub fn cast(&self, dtype: DType) -> Result<Self> {
         self.map(|t| if t.dtype() == dtype { Ok(t.clone()) } else { t.cast(dtype) })
     }
 
-    /// Write `adapter_config.json` + `adapter_model.safetensors` (PEFT
-    /// layout, f32 factors) into `dir`.
     pub fn save_peft(&self, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir)?;
         let modules: Vec<&str> = self.config.targets.iter().map(String::as_str).collect();
@@ -184,8 +157,6 @@ impl<B: Backend> Lora<B> {
         write_safetensors(&dir.join("adapter_model.safetensors"), &tensors)
     }
 
-    /// Read a PEFT LoRA directory for `sites` (f32 factors). Sites without
-    /// factors in the file are not adapted.
     pub fn load_peft(dir: &Path, sites: &[AdapterSite]) -> Result<Self> {
         let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("adapter_config.json"))?)?;
         let rank = cfg["r"].as_u64().ok_or_else(|| Error::config("adapter_config.json: missing r"))? as usize;
@@ -241,8 +212,6 @@ impl<B: Backend> Adapter<B> for Lora<B> {
     }
 }
 
-/// A PEFT `target_modules` regex (full match) naming exactly the adapted
-/// sites' modules, so towers with same-named modules are not adapted.
 fn target_regex(sites: &[AdapterSite], modules: &[&str]) -> String {
     let mut prefixes: Vec<String> = sites
         .iter()
@@ -267,7 +236,6 @@ fn regex_escape(s: &str) -> String {
     s.chars().flat_map(|c| if c.is_ascii_alphanumeric() || c == '_' { vec![c] } else { vec!['\\', c] }).collect()
 }
 
-/// Minimal safetensors writer (f32 tensors, sorted keys).
 fn write_safetensors(path: &Path, tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Result<()> {
     let mut sorted: Vec<_> = tensors.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));

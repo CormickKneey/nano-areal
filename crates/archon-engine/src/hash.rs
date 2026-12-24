@@ -1,16 +1,12 @@
-//! Content hashes: media items and KV block chains.
-
 use archon_core::{MediaInput, MediaSpan, Modality};
 use archon_nn::BlockHash;
 use sha2::{Digest, Sha256};
 
 use crate::request::Weights;
 
-/// Content hash of a pre-processed media item.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MediaHash(pub [u8; 32]);
 
-/// sha256 over modality, grid, shape and the f32 values.
 pub fn media_hash(input: &MediaInput) -> MediaHash {
     let mut h = Sha256::new();
     h.update(b"archon-media-v1");
@@ -33,8 +29,6 @@ pub fn media_hash(input: &MediaInput) -> MediaHash {
     MediaHash(h.finalize().into())
 }
 
-/// Root of a request's block chain: requests share KV only under equal
-/// salts and weights.
 pub fn chain_root(salt: Option<&str>, weights: Weights) -> BlockHash {
     let mut h = Sha256::new();
     h.update(b"archon-kv-v1");
@@ -48,11 +42,6 @@ pub fn chain_root(salt: Option<&str>, weights: Weights) -> BlockHash {
     BlockHash(h.finalize().into())
 }
 
-/// Extend `chain` (hashes of blocks `0..chain.len()`) with every further
-/// full block of `tokens`. Block `i` hashes its parent, its token ids and,
-/// for each placeholder span it overlaps, the media item's hash and the
-/// embedding rows it carries — so equal hashes mean equal keys/values (a
-/// token's positions follow from everything before it).
 pub fn extend_chain(
     chain: &mut Vec<BlockHash>,
     root: &BlockHash,
@@ -96,7 +85,6 @@ mod tests {
     fn chains_separate_media_content_salt_weights_and_tokens() {
         let (img, other) = (media_hash(&image(0.5)), media_hash(&image(0.25)));
         assert_ne!(img, other);
-        // 2 text, 4 placeholders, 2 text; blocks of 4.
         let tokens = [1, 2, 9, 9, 9, 9, 3, 4];
         let spans = [MediaSpan { start: 2, len: 4, media: 0, offset: 0 }];
         let chain = |media: MediaHash, salt: Option<&str>, tokens: &[u32]| {
@@ -117,7 +105,6 @@ mod tests {
         t2[7] = 5;
         let edited = chain(img, None, &t2);
         assert!(edited[0] == base[0] && edited[1] != base[1]);
-        // Incremental extension equals the one-shot chain.
         let mut c = Vec::new();
         let root = chain_root(None, Weights::Policy);
         extend_chain(&mut c, &root, &tokens[..5], &spans, &[img], 4, true);

@@ -1,23 +1,3 @@
-//! archon-core: the contracts every other crate is written against.
-//!
-//! * [`Backend`] — the operator contract a compute backend implements. Only
-//!   primitives are required; fused operators (`linear`, `rms_norm`,
-//!   `layer_norm`, `rope`, `sdpa`, `softmax`, the quantized-weight ops
-//!   `dequantize` / `quantized_matmul` / `quantized_gather`, and the paged-KV
-//!   ops `scatter_rows` / `paged_attention`) have reference compositions as
-//!   default methods that a backend may override with fast kernels.
-//! * [`Tensor`] — an ergonomic, backend-generic handle used by model code.
-//! * [`WeightSource`] — named tensors from disk (safetensors) or memory.
-//! * [`Model`] — what the engine needs from a model family: media encoding,
-//!   host-side sequence layout, and a packed multi-sequence forward whose
-//!   attention goes through an [`AttentionStore`].
-//! * [`AttentionStore`] / [`KvStore`] — where keys and values live (dense,
-//!   paged, training batch) is the store's business, not the model's.
-//! * [`Media`] / [`MediaProcessor`] — raw request media and the family's
-//!   preprocessing into [`MediaInput`]s.
-//! * [`Adapter`] / [`Layered`] — the training seams: additive updates of a
-//!   model's linear layers (LoRA) and the decoder split at layer boundaries.
-
 pub mod adapter;
 pub mod attention;
 pub mod backend;

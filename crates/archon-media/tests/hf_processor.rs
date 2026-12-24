@@ -1,9 +1,3 @@
-//! Intermediate stages against the HF processor oracle in
-//! `fixtures/processor/qwen3-vl` (`tools/fixtures/gen_processor_fixtures.py`):
-//! resize kernels, decode, resized frames, frame indices. Final outputs
-//! (pixel values, grids, timestamps) are checked by `archon-conformance`'s
-//! processor suite.
-
 use std::path::{Path, PathBuf};
 
 use archon_core::{RgbImage, Video};
@@ -33,7 +27,6 @@ fn usizes(v: &Value) -> Vec<usize> {
     v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect()
 }
 
-/// `(mismatching bytes, max abs diff)`.
 fn diff(a: &[u8], b: &[u8]) -> (usize, u8) {
     assert_eq!(a.len(), b.len());
     a.iter().zip(b).fold((0, 0), |(n, m), (x, y)| (n + (x != y) as usize, m.max(x.abs_diff(*y))))
@@ -84,7 +77,6 @@ fn decode_matches_pil_convert_rgb() {
         let want = media(rgb);
         assert_eq!(got.hw(), want.hw(), "{input}");
         let (n, max) = diff(&got.data, &want.data);
-        // Includes a baseline 4:2:0 JPEG (Pillow q=90): zune-jpeg matches libjpeg-turbo exactly.
         assert_eq!((n, max), (0, 0), "{input}");
     }
 }
@@ -104,7 +96,6 @@ fn resized_images_bit_exact() {
             p.image.max_pixels = size["longest_edge"].as_u64().unwrap() as usize;
         }
         let tag = format!("{name}/{backend:?}");
-        // `rgb` is what HF sees (EXIF-transposed, so `input_hw` may be swapped).
         let img = media(case["rgb"].as_str().unwrap());
         let resized = p.resize_image(&img).unwrap();
         assert_eq!(resized.hw(), hw(&case["resized_hw"]), "{tag}");

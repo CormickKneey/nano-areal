@@ -1,5 +1,3 @@
-"""Dual-mode non-intrusive Battlegrounds GUI executor (VM HTTP, Quartz, Dry-Run)."""
-
 from __future__ import annotations
 
 import asyncio
@@ -46,8 +44,6 @@ class Point:
 
 @dataclass(frozen=True)
 class ExecutorCommand:
-    """Low-level pointer action derived from a Battlegrounds LegalAction."""
-
     kind: Literal["click", "drag"]
     x1: float
     y1: float
@@ -59,8 +55,6 @@ class ExecutorCommand:
 
 @dataclass
 class ExecutionResult:
-    """Result of executing an action or low-level pointer command."""
-
     ok: bool
     mode: str
     latency_ms: float = 0.0
@@ -72,8 +66,6 @@ class ExecutionResult:
 
 @dataclass(frozen=True)
 class CapturedFrame:
-    """One captured Hearthstone client frame resized for VLM perception."""
-
     jpeg_bytes: bytes
     width: int
     height: int
@@ -93,15 +85,11 @@ def _utc_now() -> str:
 
 REFERENCE_ASPECT_16_9: float = 16.0 / 9.0
 REFERENCE_ASPECT_16_10: float = 16.0 / 10.0
-# Calibrated reference aspect ratio for `BoardGeometry` tavern coordinates
-# (measured against 1920x1200 live screenshots `t11_s0087.jpg` / `t15_s0003.jpg`).
 BOARD_REFERENCE_ASPECT: float = REFERENCE_ASPECT_16_10
-# Standard 16:9 reference aspect ratio for fallback lobby/menu UI coordinates.
 UI_REFERENCE_ASPECT: float = REFERENCE_ASPECT_16_9
 
 
 def clamp01(value: float) -> float:
-    """Clamp a normalized coordinate strictly into [0.0, 1.0]."""
     if not math.isfinite(value):
         return 0.0
     return max(0.0, min(1.0, float(value)))
@@ -117,16 +105,6 @@ def project_reference_coords(
     max_coord: float = 0.99,
     round_digits: int | None = 4,
 ) -> tuple[float, float]:
-    """Project reference-aspect normalized coords onto a live window's aspect ratio.
-
-    Hearthstone scales its fixed-aspect UI to window height `H` and centers it
-    horizontally, adding wider side wooden pillarboxes on wider windows
-    (`W / H > ref_aspect`) and narrower margins on taller windows.
-
-    CRITICAL: Call this ONLY for hardcoded reference-space coordinates. Never
-    call this on VLM-predicted coordinates from a live captured frame (those
-    are already in actual window normalized space).
-    """
     lo = float(min_coord)
     hi = float(max_coord)
 
@@ -181,7 +159,6 @@ def normalize_overlay_coords(
     interrupted: bool = False,
     timestamp: str | None = None,
 ) -> dict[str, Any]:
-    """Convert pixel coordinates to normalized [0.0, 1.0] HUD overlay metadata."""
     w = max(1.0, float(geometry.width))
     h = max(1.0, float(geometry.height))
     nx1 = round(clamp01((float(x1) - geometry.offset_x) / w), 4)
@@ -212,7 +189,6 @@ def normalize_overlay(
     interrupted: bool = False,
     timestamp: str | None = None,
 ) -> dict[str, Any]:
-    """Convert an ExecutorCommand into normalized [0.0, 1.0] HUD overlay metadata."""
     return normalize_overlay_coords(
         cmd.kind,
         cmd.x1,
@@ -229,7 +205,6 @@ def normalize_overlay(
 def normalized_to_pixel(
     nx: float, ny: float, geometry: BoardGeometry
 ) -> Point:
-    """Map normalized [0.0, 1.0] viewport coordinates to screen pixels."""
     cx = clamp01(nx)
     cy = clamp01(ny)
     return Point(
@@ -244,7 +219,6 @@ def make_synthetic_jpeg_frame(
     quality: int = 70,
     step: int = 0,
 ) -> bytes:
-    """Create a valid, deterministic, changing RGB JPEG frame for dry-run/mock tests."""
     from PIL import Image, ImageDraw
 
     w = max(16, int(width))
@@ -254,7 +228,6 @@ def make_synthetic_jpeg_frame(
     bg_b = (72 + (step * 61)) % 180 + 20
     img = Image.new("RGB", (w, h), (bg_r, bg_g, bg_b))
     draw = ImageDraw.Draw(img)
-    # Moving tavern-card-like rectangles so consecutive frames have clear visual diff
     card_w = max(8, w // 8)
     card_h = max(8, h // 4)
     offset = (step * max(12, w // 12)) % max(1, w - card_w)
@@ -274,14 +247,6 @@ def make_synthetic_jpeg_frame(
 
 
 class BoardGeometry:
-    """Deterministic aspect-ratio-aware geometric coordinate calculator for BG.
-
-    Reference coordinates are stored on a 1280x720 virtual grid calibrated on
-    1920x1200 (16:10) Hearthstone Battlegrounds screenshots (`t11_s0087.jpg` and
-    `t15_s0003.jpg`), then projected dynamically to the live Hearthstone window
-    aspect ratio (`width / height`) and offset `(offset_x, offset_y)`.
-    """
-
     BASE_WIDTH = 1280.0
     BASE_HEIGHT = 720.0
     REF_ASPECT = BOARD_REFERENCE_ASPECT
@@ -335,33 +300,24 @@ class BoardGeometry:
         return start + idx * spacing
 
     def shop_slot(self, index: int, count: int) -> Point:
-        """Center coordinate of tavern shop offer `index` (0-based) out of `count`."""
         n = max(1, min(count, 7))
         spacing = 105.0 if n <= 6 else 95.0
         x = self._centered_x(index, n, center_x=640.0, spacing=spacing)
         return self._pt(x, 263.0)
 
     def timewarped_slot(self, index: int, count: int) -> Point:
-        """Center coordinate of Timewarped Tavern offer `index` of `count`.
-
-        Calibrated against 1920x1200 live screenshots (`t15_s0003.jpg`):
-        5 glowing cards centered at x=0.50 with spacing ~0.082 (~105px at 1280w)
-        and y=0.365 (~262.8px at 720h).
-        """
         n = max(1, min(count, 7))
         spacing = 105.0 if n <= 6 else 95.0
         x = self._centered_x(index, n, center_x=640.0, spacing=spacing)
         return self._pt(x, 262.8)
 
     def board_slot(self, index: int, count: int) -> Point:
-        """Center coordinate of board minion `index` (0-based) for `count` in 1..7."""
         n = max(1, min(count, 7))
         spacing = 108.0 if n <= 6 else 96.0
         x = self._centered_x(index, n, center_x=640.0, spacing=spacing)
         return self._pt(x, 400.0)
 
     def board_drop_slot(self, insert_pos_1based: int, current_count: int) -> Point:
-        """Drop target for playing a minion at 1-based position `insert_pos_1based`."""
         if current_count <= 0:
             return self._pt(640.0, 403.2)
         n = min(current_count, 7)
@@ -377,16 +333,13 @@ class BoardGeometry:
         return self._pt(x, 403.2)
 
     def hand_slot(self, index: int, count: int) -> Point:
-        """Center coordinate of hand card `index` (0-based) for `count` in 1..10."""
         n = max(1, min(count, 10))
-        # Narrow spacing gracefully as hand fills up
         span = min(440.0, max(72.0, (n - 1) * 68.0))
         spacing = span / max(1, n - 1) if n > 1 else 0.0
         x = self._centered_x(index, n, center_x=615.0, spacing=spacing)
         return self._pt(x, 669.6)
 
     def discover_slot(self, index: int, count: int) -> Point:
-        """Center coordinate for discover / hero-select option `index` (0-based)."""
         n = max(1, min(count, 8))
         if n <= 4:
             spacing = {1: 0.0, 2: 260.0, 3: 240.0, 4: 195.0}[n]
@@ -396,39 +349,30 @@ class BoardGeometry:
         return self._pt(x, 360.0)
 
     def upgrade_button(self) -> Point:
-        """Tavern Upgrade button center — calibrated on t11_s0087.jpg (0.400, 0.182)."""
         return self._pt(512.0, 131.0)
 
     def refresh_button(self) -> Point:
-        """Tavern Refresh button center — calibrated on t11_s0087.jpg (0.597, 0.182)."""
         return self._pt(764.0, 131.0)
 
     def freeze_button(self) -> Point:
-        """Tavern Freeze button center — calibrated on t11_s0087.jpg (0.658, 0.164)."""
         return self._pt(842.0, 118.0)
 
     def hero_power_button(self) -> Point:
-        """Hero Power button center — calibrated on t11_s0087.jpg (0.591, 0.803)."""
         return self._pt(756.0, 578.0)
 
     def end_turn_button(self) -> Point:
-        """End Turn / timer button — calibrated on t11_s0087.jpg (0.842, 0.457)."""
         return self._pt(1078.0, 329.0)
 
     def bob_sell_zone(self) -> Point:
-        """Drag target over Bartender Bob (0.500, 0.194) to sell a board minion."""
         return self._pt(640.0, 140.0)
 
     def hand_buy_drop_zone(self) -> Point:
-        """Drop target over the player's hero portrait (0.50, 0.77) to buy a card."""
         return self._pt(640.0, 554.4)
 
     def spell_cast_zone(self) -> Point:
-        """Neutral board center target for untargeted spells."""
         return self._pt(640.0, 360.0)
 
     def hero_confirm_button(self) -> Point:
-        """Centered Confirm (确认) button below hero portraits on HERO_SELECT."""
         return self._pt(640.0, 554.0)
 
     def to_dict(self) -> dict[str, float]:
@@ -448,7 +392,6 @@ DEFAULT_HEARTHSTONE_APP_PATHS: tuple[str, ...] = (
 
 
 def is_local_vm_url(url: str) -> bool:
-    """Return True if `url` targets the local host (`127.0.0.1`, `localhost`, `::1`)."""
     try:
         host = (urlparse(url).hostname or "").strip().lower()
     except Exception:
@@ -457,7 +400,6 @@ def is_local_vm_url(url: str) -> bool:
 
 
 def get_frontmost_app_name() -> str | None:
-    """Return the active macOS frontmost application name without TCC prompts."""
     if sys.platform != "darwin":
         return None
     try:
@@ -484,11 +426,6 @@ async def activate_hearthstone_app(
     app_paths: tuple[str, ...] = DEFAULT_HEARTHSTONE_APP_PATHS,
     settle_s: float = 0.15,
 ) -> bool:
-    """Bring Hearthstone to the foreground on macOS without Accessibility TCC.
-
-    Uses non-blocking `open -a` on `/Volumes/workspace/Hearthstone/Hearthstone.app`
-    (or existing standard paths) with fallback to `open -a Hearthstone`.
-    """
     if sys.platform != "darwin":
         return False
     if _is_hearthstone_app_name(get_frontmost_app_name()):
@@ -579,12 +516,6 @@ def detect_hearthstone_window_info(
     quartz_module: Any = None,
     titlebar_height: float = 28.0,
 ) -> dict[str, Any] | None:
-    """Detect the Hearthstone window and return geometry, window_id, and on_screen.
-
-    Checks `kCGWindowListOptionOnScreenOnly` first (`on_screen=True`), and falls
-    back to `kCGWindowListOptionAll` (`on_screen=False`) when Hearthstone is on
-    another Space or in the background.
-    """
     quartz = quartz_module
     if quartz is None:
         try:
@@ -635,18 +566,6 @@ def detect_hearthstone_window_bounds(
     quartz_module: Any = None,
     titlebar_height: float = 28.0,
 ) -> BoardGeometry | None:
-    """Detect the Hearthstone window and return its BoardGeometry.
-
-    Queries `CGWindowListCopyWindowInfo` with `kCGWindowListOptionOnScreenOnly`
-    first (falling back to `kCGWindowListOptionAll` if off-screen) and
-    `kCGNullWindowID` for the largest layer-0 window whose
-    `kCGWindowOwnerName` contains `"hearthstone"` (case-insensitive) or
-    `"炉石"` with width >= 400 and height >= 300.
-
-    Subtracts `titlebar_height` (default 28.0px) from height and shifts
-    `offset_y` down by `titlebar_height` when `y > 0` (windowed mode); skips
-    titlebar subtraction when `y <= 0` (fullscreen).
-    """
     info = detect_hearthstone_window_info(
         quartz_module=quartz_module,
         titlebar_height=titlebar_height,
@@ -657,7 +576,6 @@ def detect_hearthstone_window_bounds(
 
 
 def check_screen_recording_ready() -> bool | None:
-    """Return macOS Screen Recording preflight status, or None off macOS."""
     if sys.platform != "darwin":
         return None
     try:
@@ -673,7 +591,6 @@ def check_screen_recording_ready() -> bool | None:
 
 
 def check_accessibility_trusted() -> bool | None:
-    """Return macOS Accessibility trust via AXIsProcessTrusted, or None off macOS."""
     if sys.platform != "darwin":
         return None
     try:
@@ -695,14 +612,12 @@ def bezier_path(
     steps: int = 18,
     rng: random.Random | None = None,
 ) -> list[Point]:
-    """Generate a smooth cubic Bezier mouse trajectory between `start` and `end`."""
     if steps < 2:
         return [start, end]
     gen = rng or random.Random()
     dx = end.x - start.x
     dy = end.y - start.y
     dist = math.hypot(dx, dy)
-    # Perpendicular slight arc so movement looks natural rather than laser-straight
     jitter = min(40.0, max(4.0, dist * 0.08))
     c1 = Point(
         start.x + dx * 0.33 + gen.uniform(-jitter, jitter),
@@ -715,7 +630,6 @@ def bezier_path(
     points: list[Point] = []
     for i in range(steps + 1):
         t = i / steps
-        # Ease-in-out cubic parameter
         u = t * t * (3.0 - 2.0 * t)
         inv = 1.0 - u
         x = (
@@ -739,7 +653,6 @@ def action_to_commands(
     state: BattlegroundsState,
     geometry: BoardGeometry | None = None,
 ) -> list[ExecutorCommand]:
-    """Translate a high-level Battlegrounds LegalAction into pointer commands."""
     geom = geometry or BoardGeometry()
     p = action.params
 
@@ -828,8 +741,6 @@ def action_to_commands(
 
 
 class BaseExecutor(ABC):
-    """Abstract interface for Battlegrounds action executors."""
-
     mode: str = "base"
     click_pickup_drop: bool = False
     pickup_drop_delay_s: float = 0.18
@@ -838,7 +749,6 @@ class BaseExecutor(ABC):
         self.geometry = geometry or BoardGeometry()
 
     def update_geometry_from_bounds(self, bounds: Any) -> bool:
-        """Update `self.geometry` from a `{width, height, offset_x, offset_y}` dict."""
         if not isinstance(bounds, dict):
             return False
         if not all(k in bounds for k in ("width", "height", "offset_x", "offset_y")):
@@ -964,11 +874,9 @@ class BaseExecutor(ABC):
     async def health(self) -> dict[str, Any]: ...
 
     async def interrupt(self) -> dict[str, Any]:
-        """Abort any in-flight pointer action (Barge-In)."""
         return {"ok": True, "interrupted": False}
 
     async def launch_hearthstone(self, *, force_restart: bool = False) -> bool:
-        """Attempt to launch or restart Hearthstone (no-op on base executor)."""
         _ = force_restart
         return False
 
@@ -978,7 +886,6 @@ class BaseExecutor(ABC):
         height: int = 360,
         quality: int = 70,
     ) -> CapturedFrame | None:
-        """Capture and resize a Hearthstone viewport frame to JPEG."""
         t0 = time.monotonic()
         raw = await self.screenshot()
         if not raw:
@@ -1003,8 +910,6 @@ class BaseExecutor(ABC):
 
 
 class VMHttpExecutor(BaseExecutor):
-    """Forwards click/drag/screenshot over HTTP to `scripts/bg_vm_executor.py`."""
-
     mode = "vm"
     click_pickup_drop = True
 
@@ -1187,7 +1092,6 @@ class VMHttpExecutor(BaseExecutor):
         return data
 
     async def launch_hearthstone(self, *, force_restart: bool = False) -> bool:
-        """Ask BGExecutor (`POST /launch-hearthstone`) to launch/restart Hearthstone."""
         try:
             resp = await self._client.post(
                 "/launch-hearthstone",
@@ -1214,8 +1118,6 @@ VMRemoteExecutor = VMHttpExecutor
 
 
 class LocalMacExecutor(BaseExecutor):
-    """Local macOS executor using Quartz CGEvent with Bezier motion & idle guard."""
-
     mode = "local"
     click_pickup_drop = True
 
@@ -1272,7 +1174,6 @@ class LocalMacExecutor(BaseExecutor):
             self._last_focus_ts = time.monotonic()
 
     def refresh_window_geometry(self, quartz: Any = None) -> BoardGeometry | None:
-        """Refresh `self.geometry` from live Hearthstone window bounds if detected."""
         try:
             q = quartz if quartz is not None else self._import_quartz()
         except Exception:
@@ -1328,7 +1229,6 @@ class LocalMacExecutor(BaseExecutor):
         return {"ok": True, "interrupted": was_active, "was_active": was_active}
 
     async def _sleep_interruptible(self, seconds: float) -> bool:
-        """Sleep up to `seconds`; returns True if interrupted by cancel_event."""
         if self._cancel_event.is_set():
             return True
         try:
@@ -1428,7 +1328,6 @@ class LocalMacExecutor(BaseExecutor):
             await self._wait_for_idle_guard(quartz)
             start = Point(x1, y1)
             end = Point(x2, y2)
-            # Move to start, mouse down, follow Bezier curve while dragging, mouse up
             for pt in bezier_path(self._last_pos, start, steps=10, rng=self._rng):
                 if self._cancel_event.is_set():
                     return ExecutionResult(
@@ -1663,7 +1562,6 @@ class LocalMacExecutor(BaseExecutor):
         bnet_paths: tuple[str, ...] | None = None,
         restart_wait_s: float = 2.0,
     ) -> bool:
-        """Launch or restart local macOS Hearthstone via Battle.net launcher."""
         if sys.platform != "darwin":
             return False
         resolved_bnet_paths = (
@@ -1719,8 +1617,6 @@ class LocalMacExecutor(BaseExecutor):
 
 
 class DryRunExecutor(BaseExecutor):
-    """Deterministic in-memory executor for offline testing and CI."""
-
     mode = "dry-run"
 
     def __init__(
@@ -1825,7 +1721,6 @@ class DryRunExecutor(BaseExecutor):
             self._action_active = False
 
     async def screenshot(self) -> bytes | None:
-        # Minimal valid 1x1 transparent PNG
         return (
             b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
             b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
@@ -1875,7 +1770,6 @@ def create_executor(
     idle_guard_seconds: float = 0.0,
     auto_focus_hearthstone: bool | None = None,
 ) -> BaseExecutor:
-    """Factory creating the requested Battlegrounds executor."""
     if mode == "vm":
         return VMHttpExecutor(
             base_url=vm_url,

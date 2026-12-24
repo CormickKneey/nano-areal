@@ -1,7 +1,3 @@
-//! Qwen3-VL vision tower: patch embed + interpolated learned positions +
-//! axial-RoPE ViT blocks (per-frame attention) + 2x2 patch merger and
-//! DeepStack mergers.
-
 use archon_core::tensor::sdpa;
 use archon_core::{AttnMask, Backend, DType, Error, MediaEmbedding, MediaInput, Result, Tensor};
 use archon_nn::{Activation, LayerNorm, Linear, Weights, rope_tables};
@@ -39,7 +35,6 @@ impl<B: Backend> Merger<B> {
         })
     }
 
-    /// `(Np, hidden)` in block order -> `(Np / m^2, out_hidden)`.
     fn forward(&self, x: &Tensor<B>) -> Result<Tensor<B>> {
         let rows = x.numel() / self.width;
         let x = if self.postshuffle {
@@ -96,7 +91,6 @@ impl<B: Backend> VisionTower<B> {
             .collect::<Result<_>>()?;
         Ok(Self {
             patch,
-            // HF resamples the table in f32 and casts the sum to the compute dtype.
             pos_table: vb.get("pos_embed.weight", &[v.num_position_embeddings, hs])?.cast(DType::F32)?,
             blocks,
             merger: Merger::load(&vb.pp("merger"), c, false)?,
@@ -112,7 +106,6 @@ impl<B: Backend> VisionTower<B> {
         })
     }
 
-    /// Encode a batch of images/videos in one packed pass.
     pub fn forward(&self, inputs: &[&MediaInput]) -> Result<Vec<MediaEmbedding<B>>> {
         if inputs.is_empty() {
             return Ok(Vec::new());
@@ -195,7 +188,6 @@ impl<B: Backend> VisionTower<B> {
         let part = |i: usize, rope: bool| -> Result<Tensor<B>> {
             let mut t = qkv.slice(1, i, i + 1)?.reshape(&[np, hh, d])?;
             if rope {
-                // f32 tables: HF applies the vision rotary in f32.
                 t = t.rope(cos, sin)?;
             }
             t.permute(&[1, 0, 2])?.reshape(&[1, hh, np, d])

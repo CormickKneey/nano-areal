@@ -1,25 +1,17 @@
-//! One streaming `/v1/chat/completions` request, timed.
-
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde_json::Value;
 
-/// Timings of one request, seconds relative to send.
 #[derive(Clone, Debug, Default)]
 pub struct Sample {
-    /// First non-empty content (or reasoning) delta.
     pub ttft: f64,
-    /// Last content delta.
     pub last: f64,
-    /// Response stream closed.
     pub e2e: f64,
-    /// Content-bearing SSE chunks (a fallback token count).
     pub chunks: u64,
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
-    /// First characters of the generated text, for sanity checks.
     pub head: String,
 }
 
@@ -28,7 +20,6 @@ impl Sample {
         self.completion_tokens.unwrap_or(self.chunks)
     }
 
-    /// Per-request decode rate after the first token.
     pub fn decode_tps(&self) -> Option<f64> {
         let n = self.output_tokens();
         (n > 1 && self.last > self.ttft).then(|| (n - 1) as f64 / (self.last - self.ttft))
@@ -102,7 +93,6 @@ mod tests {
 
     use super::*;
 
-    /// Serves one SSE response whose events are split across writes.
     fn mock(events: &'static [&'static str]) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

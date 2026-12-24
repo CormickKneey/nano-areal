@@ -1,5 +1,3 @@
-//! archon's request processor against the HF processor oracle.
-
 use archon_conformance::fixture_dir;
 use archon_conformance::processor;
 

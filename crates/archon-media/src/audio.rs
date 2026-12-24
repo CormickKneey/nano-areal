@@ -1,26 +1,3 @@
-//! Audio: WAV decoding, resampling and the Whisper log-mel front end.
-//!
-//! * [`decode_wav`]: a minimal RIFF/WAVE parser (PCM 8/16/24/32-bit integer,
-//!   IEEE float 32/64, `WAVE_FORMAT_EXTENSIBLE` of those), channels averaged
-//!   to mono like `librosa.to_mono`, integers scaled like `soundfile`
-//!   (`x / 2^(bits-1)`, 8-bit unsigned centered at 128).
-//! * [`resample`]: band-limited sinc interpolation with a Hann window,
-//!   reproducing `torchaudio.functional.resample` defaults
-//!   (`lowpass_filter_width = 6`, `rolloff = 0.99`), computed in f64. HF
-//!   processors take 16 kHz input and do not resample, so parity fixtures
-//!   are 16 kHz and never go through this.
-//! * [`WhisperFeatureExtractor`]: HF `WhisperFeatureExtractor` (torch path,
-//!   as used by Qwen2-Audio / Qwen2.5-Omni): pad to `n_samples`, centered
-//!   STFT (reflect padding, periodic Hann, `n_fft`, `hop_length`), power
-//!   spectrum, Slaney mel filters (`norm = "slaney"`), `log10(max(x, 1e-10))`,
-//!   `max(x, global_max - 8)`, `(x + 4) / 4`, last frame dropped, and the
-//!   first `ceil(len / hop)` frames kept (the processor's
-//!   `feature_attention_mask`).
-//!
-//! HF computes the STFT and mel projection in f32; here they run in f64
-//! (with the f32-cast filter bank), so features agree to ~1e-5 rather than
-//! bit for bit.
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -33,7 +10,6 @@ use serde_json::Value;
 
 use crate::invalid;
 
-/// Decode a RIFF/WAVE file to mono samples in `[-1, 1]` at its own rate.
 pub fn decode_wav(bytes: &[u8]) -> Result<Audio> {
     let le16 = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]);
     let le32 = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
@@ -89,14 +65,12 @@ pub fn decode_wav(bytes: &[u8]) -> Result<Audio> {
     Audio::new(samples, rate)
 }
 
-/// Read and decode a WAV file.
 pub fn load_wav(path: impl AsRef<Path>) -> Result<Audio> {
     let path = path.as_ref();
     let bytes = std::fs::read(path).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
     decode_wav(&bytes)
 }
 
-/// Encode mono `audio` as 16-bit PCM WAV (round to nearest, clipped).
 pub fn encode_wav_pcm16(audio: &Audio) -> Vec<u8> {
     let n = audio.samples.len() * 2;
     let mut out = Vec::with_capacity(44 + n);
@@ -119,9 +93,6 @@ pub fn encode_wav_pcm16(audio: &Audio) -> Vec<u8> {
     out
 }
 
-/// Resample to `rate` Hz (`torchaudio.functional.resample` with its defaults:
-/// Hann-windowed sinc, 6 zero crossings, 0.99 rolloff). Identity when the
-/// rates already match.
 pub fn resample(audio: &Audio, rate: u32) -> Result<Audio> {
     if rate == 0 {
         return Err(invalid("resample to 0 Hz"));
@@ -166,21 +137,18 @@ fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
-/// Mel filter bank row: weights for FFT bins `start..start + weights.len()`.
 #[derive(Clone, Debug, PartialEq)]
 struct MelFilter {
     start: usize,
     weights: Vec<f64>,
 }
 
-/// HF `WhisperFeatureExtractor` (log-mel spectrogram front end).
 #[derive(Clone)]
 pub struct WhisperFeatureExtractor {
     pub feature_size: usize,
     pub sampling_rate: u32,
     pub hop_length: usize,
     pub n_fft: usize,
-    /// Inputs are zero-padded (or truncated) to this many samples.
     pub n_samples: usize,
     filters: Vec<MelFilter>,
     window: Vec<f64>,
@@ -199,19 +167,14 @@ impl std::fmt::Debug for WhisperFeatureExtractor {
     }
 }
 
-/// Raw `log10` mel spectrogram before Whisper's dynamic-range normalization.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogMel {
-    /// `(feature_size, frames)` row-major.
     pub data: Vec<f64>,
     pub frames: usize,
-    /// Maximum over every frame of the padded input (HF takes the max over
-    /// the whole `n_samples` window, silent padding included).
     pub max: f64,
 }
 
 impl WhisperFeatureExtractor {
-    /// `chunk_length` is in seconds (`n_samples = chunk_length * sampling_rate`).
     pub fn new(
         feature_size: usize,
         sampling_rate: u32,
@@ -232,12 +195,10 @@ impl WhisperFeatureExtractor {
         Ok(Self { feature_size, sampling_rate, hop_length, n_fft, n_samples, filters, window, fft })
     }
 
-    /// HF `WhisperFeatureExtractor` defaults (80 mel bins, 30 s).
     pub fn whisper_defaults() -> Result<Self> {
         Self::new(80, 16000, 160, 400, 30)
     }
 
-    /// Parse an HF `preprocessor_config.json` (Whisper keys).
     pub fn from_json(v: &Value) -> Result<Self> {
         if let Some(class) = v.get("feature_extractor_type").and_then(Value::as_str)
             && class != "WhisperFeatureExtractor"
@@ -270,17 +231,14 @@ impl WhisperFeatureExtractor {
         Ok(ex)
     }
 
-    /// Feature frames kept for `samples` input samples: `ceil(min(len, n_samples) / hop)`.
     pub fn num_frames(&self, samples: usize) -> usize {
         samples.min(self.n_samples).div_ceil(self.hop_length)
     }
 
-    /// STFT frames of the padded window (`n_samples / hop + 1`, minus the dropped last).
     fn total_frames(&self) -> usize {
         self.n_samples / self.hop_length
     }
 
-    /// `log10(max(mel, 1e-10))` of the kept frames, plus the global max.
     pub fn log_mel(&self, samples: &[f32]) -> Result<LogMel> {
         if samples.is_empty() {
             return Err(invalid("empty audio"));
@@ -289,8 +247,6 @@ impl WhisperFeatureExtractor {
         let total = self.total_frames();
         let frames = self.num_frames(len);
         let half = self.n_fft / 2;
-        // Frames past `computed` only see the zero padding (unless the input
-        // reaches the end of the window, whose reflection is then computed).
         let computed =
             if len + self.n_fft >= self.n_samples { total } else { ((len + half) / self.hop_length + 1).min(total) };
         let buf = |i: usize| if i < len { samples[i] as f64 } else { 0.0 };
@@ -334,13 +290,10 @@ impl WhisperFeatureExtractor {
         Ok(LogMel { data, frames, max })
     }
 
-    /// Whisper dynamic-range normalization: `(max(x, max - 8) + 4) / 4`.
     pub fn normalize(mel: &LogMel) -> Vec<f32> {
         mel.data.iter().map(|&x| ((x.max(mel.max - 8.0) + 4.0) / 4.0) as f32).collect()
     }
 
-    /// `(feature_size, frames)` input features of `audio` (must be at
-    /// `sampling_rate`; see [`resample`]).
     pub fn extract(&self, audio: &Audio) -> Result<HostTensor> {
         if audio.sample_rate != self.sampling_rate {
             return Err(invalid(format!(
@@ -353,10 +306,6 @@ impl WhisperFeatureExtractor {
     }
 }
 
-/// Audio items -> `(feature_size, frames)` log-mel features with grid
-/// `[frames, 1, 1]`. Clips at another rate are first [`resample`]d to
-/// `sampling_rate`; clips longer than `n_samples` are truncated (HF
-/// `truncation=True`).
 impl MediaProcessor for WhisperFeatureExtractor {
     fn modalities(&self) -> &[Modality] {
         &[Modality::Audio]
@@ -384,8 +333,6 @@ fn mel_to_hertz(m: f64) -> f64 {
     if m >= 15.0 { 1000.0 * ((6.4f64.ln() / 27.0) * (m - 15.0)).exp() } else { 200.0 * m / 3.0 }
 }
 
-/// HF `mel_filter_bank(n_bins, n_mels, 0, 8000, rate, norm="slaney",
-/// mel_scale="slaney")` (f64), cast to f32 as the torch path does.
 fn mel_filters(n_bins: usize, n_mels: usize, rate: u32) -> Vec<MelFilter> {
     let mel_max = hertz_to_mel(8000.0);
     let step = mel_max / (n_mels + 1) as f64;
@@ -424,7 +371,6 @@ mod tests {
         for (a, b) in audio.samples.iter().zip(&back.samples) {
             assert!((a - b).abs() <= 1.0 / 32768.0, "{a} vs {b}");
         }
-        // Stereo float32 is averaged to mono.
         let mut wav = encode_wav_pcm16(&audio);
         wav.truncate(36);
         let body: Vec<u8> = [0.25f32, 0.75, -1.0, 0.0].iter().flat_map(|x| x.to_le_bytes()).collect();

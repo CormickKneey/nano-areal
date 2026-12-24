@@ -1,6 +1,3 @@
-//! Deliberately broken implementations must be caught (rattle's `tests/flaws`).
-//! If one of these starts passing, a suite has lost its teeth.
-
 use archon_conformance::model::{FixtureTol, check_model};
 use archon_conformance::{Report, backend, engine, fixture_dir, kv, model, processor};
 use archon_core::attention::paged_attention_composed;
@@ -32,7 +29,6 @@ const ADD_RMS_STALE: u8 = 10;
 const RMS_ROPE_UNWEIGHTED: u8 = 11;
 const QMM_REV_NO_BIAS: u8 = 12;
 
-/// `Reference` with flaw `K` injected.
 #[derive(Copy, Clone, Default, Debug)]
 struct Flawed<const K: u8>;
 
@@ -117,7 +113,6 @@ impl<const K: u8> Backend for Flawed<K> {
     fn add_rms_norm(x: &CpuTensor, r: &CpuTensor, w: &CpuTensor, eps: f32) -> Result<(CpuTensor, CpuTensor)> {
         let (s, n) = Reference::add_rms_norm(x, r, w, eps)?;
         if K == ADD_RMS_STALE {
-            // Normalizes the residual stream before the update landed.
             return Ok((s, Reference::rms_norm(x, w, eps)?));
         }
         Ok((s, n))
@@ -152,14 +147,11 @@ impl<const K: u8> Backend for Flawed<K> {
         spec: QuantSpec,
     ) -> Result<CpuTensor> {
         if K == QMM_REV_NO_BIAS {
-            // Drops the affine offset: right for zero-point-free codes only.
             let zeros = Reference::full(biases.shape(), 0.0, Reference::dtype(biases))?;
             return Reference::quantized_matmul_rev(g, w, scales, &zeros, spec);
         }
-        // The default composition, over this backend's (possibly flawed) dequantize.
         Self::matmul(g, &Self::dequantize(w, scales, biases, spec)?)
     }
-    // `quantized_matmul` / `quantized_gather` keep their defaults over this.
     fn dequantize(w: &CpuTensor, scales: &CpuTensor, biases: &CpuTensor, spec: QuantSpec) -> Result<CpuTensor> {
         if K == NIBBLE_REVERSED {
             let (bits, n) = (spec.bits, spec.per_word());
@@ -193,13 +185,11 @@ impl<const K: u8> Backend for Flawed<K> {
         scale: f32,
     ) -> Result<CpuTensor> {
         if K == PAGED_TOP_LEFT {
-            // Causal from the first key: row i sees keys 0..=i, not the cache.
             let seqs = meta.seqs().iter().map(|s| PagedSeq { kv_len: s.q_len, ..s.clone() }).collect();
             let top_left = PagedMeta::<Reference>::new(meta.block_size(), meta.num_blocks(), seqs)?;
             return Reference::paged_attention(q, k_pool, v_pool, &top_left, scale);
         }
         if K == BATCH_VARIANT {
-            // Numerics that depend on the batch: within tolerance, not invariant.
             let scale = scale * (1.0 + 1e-6 * (meta.seqs().len() - 1) as f32);
             return paged_attention_composed::<Self>(q, k_pool, v_pool, meta, scale);
         }
@@ -279,8 +269,6 @@ fn engine_suite_catches_leaked_preemption() {
     assert_caught(&engine_suite::<Reference>(Flaw::LeakOnPreempt), "preempt");
 }
 
-/// A batch-variant backend passes solo but not concurrent serving in exact
-/// mode.
 #[test]
 fn engine_suite_catches_batch_variant_backend() {
     let report = engine_suite::<Flawed<BATCH_VARIANT>>(Flaw::None);
@@ -303,7 +291,6 @@ fn fixture_suite_catches_missing_rotation() {
     assert_caught(&fixture::<Flawed<ROPE_NO_ROTATE>>(), "logits");
 }
 
-/// Load the fixture checkpoint with an edited config.
 fn mutated(edit: impl FnOnce(&mut serde_json::Value)) -> Report {
     mutated_in("tiny-qwen3-vl", edit)
 }
@@ -321,10 +308,6 @@ fn mutated_in(fixture: &str, edit: impl FnOnce(&mut serde_json::Value)) -> Repor
 
 #[test]
 fn fixture_suite_catches_collapsed_mrope() {
-    // M-RoPE collapsed to 1-D (every frequency on the temporal axis). Smaller
-    // section edits such as [8, 4, 4] only move frequencies j >= 12, which at
-    // theta = 5e6 rotate < 1e-5 rad per position: below f32 noise at fixture
-    // lengths (measured logit change ~5e-6), so they are not a testable flaw.
     let report = mutated(|c| c["text_config"]["rope_parameters"]["mrope_section"] = serde_json::json!([16, 0, 0]));
     assert_caught(&report, "image: logits full");
 }
@@ -342,9 +325,6 @@ fn fixture_suite_catches_wrong_rope_theta() {
     assert_caught(&report, "text: logits full");
 }
 
-// ---- Qwen2.5-Omni model flaws ----
-
-/// `archon_models::flaws` are per thread: the suite runs on this one.
 fn omni_fixture_with(flaw: ModelFlaw) -> Report {
     set_model_flaw(flaw);
     let report = model::check_fixture::<Reference>(fixture_dir("tiny-qwen2.5-omni"));
@@ -374,13 +354,10 @@ fn omni_fixture_suite_catches_sequential_tmrope() {
     assert!(!report.has_failure("image_audio: positions"), "{report}");
 }
 
-// ---- processor flaws: one component replaced per run ----
-
 fn processor_suite(subject: &dyn processor::Subject) -> Report {
     processor::check(&fixture_dir("processor/qwen3-vl"), subject).expect("fixture run")
 }
 
-/// Images resized by `resize` (target size and all), then archon's normalize + patchify.
 struct ImageResize(fn(&QwenVlProcessor, &RgbImage) -> Result<RgbImage>);
 
 struct ImageResizeProcessor(QwenVlProcessor, fn(&QwenVlProcessor, &RgbImage) -> Result<RgbImage>);
@@ -405,8 +382,6 @@ impl processor::Subject for ImageResize {
     }
 }
 
-/// Bicubic with a fixed 4-tap support: downscaling aliases instead of
-/// widening the filter (torchvision `antialias=False`).
 fn resize_no_antialias(img: &RgbImage, oh: usize, ow: usize) -> Result<RgbImage> {
     fn cubic(x: f64) -> f64 {
         let (a, x) = (-0.75, x.abs());
@@ -444,7 +419,6 @@ fn resize_no_antialias(img: &RgbImage, oh: usize, ow: usize) -> Result<RgbImage>
 
 #[test]
 fn processor_suite_catches_wrong_cubic_kernel() {
-    // Pillow's a = -0.5 kernel on torchvision (a = -0.75) cases.
     let report = processor_suite(&ImageResize(|p, img| {
         let (h, w) = p.image_hw(img.height, img.width)?;
         resize_bicubic(img, h, w, Resampler::Pillow)
@@ -463,8 +437,6 @@ fn processor_suite_catches_missing_antialias() {
 
 #[test]
 fn processor_suite_catches_half_up_rounding() {
-    // smart_resize rounds with Python's round (ties to even): 336 / 32 = 10.5
-    // -> 10. Nudging exact ties up by a pixel reproduces half-up rounding.
     let report = processor_suite(&ImageResize(|p, img| {
         let f = p.image.patching.factor();
         let nudge = |x: usize| if x % f == f / 2 { x + 1 } else { x };
@@ -474,8 +446,6 @@ fn processor_suite_catches_half_up_rounding() {
     assert_caught(&report, "image/half/torchvision");
 }
 
-/// Video timestamps taken from the first frame of each temporal patch
-/// instead of the mean of its first and last.
 struct FirstFrameTimes(QwenVlProcessor);
 
 impl MediaProcessor for FirstFrameTimes {
@@ -509,7 +479,6 @@ fn processor_suite_catches_wrong_timestamps() {
     assert_caught(&report, "chat/video/expanded");
 }
 
-/// `tojson` as compact serde_json (`{"a":1}`) instead of Python `json.dumps`.
 struct CompactTojson;
 
 impl processor::Subject for CompactTojson {
@@ -525,8 +494,6 @@ fn processor_suite_catches_compact_tojson() {
     assert_caught(&processor_suite(&CompactTojson), "chat/tools/rendered");
 }
 
-/// Expands video pads inside the template's `<|vision_start|>...<|vision_end|>`
-/// wrapper instead of replacing it (an extra start/end pair around all frames).
 struct KeepsVideoWrapper(Expander);
 
 impl PromptExpander for KeepsVideoWrapper {
@@ -552,7 +519,6 @@ fn processor_suite_catches_kept_video_wrapper() {
     assert!(!report.has_failure("chat/image/expanded"), "{report}");
 }
 
-/// Every deliberately broken backward rule fails the gradient suite.
 #[test]
 fn grad_suite_catches_backward_flaws() {
     use archon_conformance::grad;
@@ -570,8 +536,6 @@ fn grad_suite_catches_backward_flaws() {
     }
 }
 
-/// A buffer without the staleness filter and a truncation policy that keeps
-/// truncated rewards both fail the rl contracts.
 #[test]
 fn rl_contracts_catch_flaws() {
     use archon_conformance::rl;
@@ -587,7 +551,6 @@ fn rl_contracts_catch_flaws() {
     }
 }
 
-/// Whisper log-mel without the dynamic-range clamp `max(x, max - 8)`.
 struct UnclampedLogMel(WhisperFeatureExtractor);
 
 impl MediaProcessor for UnclampedLogMel {

@@ -2,11 +2,6 @@ use std::marker::PhantomData;
 
 use archon_core::{Backend, BinaryOp, DType, HostData, ReduceOp, Result, UnaryOp};
 
-/// `B` with only its primitives: every fused operator (`softmax`, `linear`,
-/// `rms_norm`, `layer_norm`, `rope`, `sdpa`) falls back to the default
-/// composition in `archon_core::Backend`. Running the suites on `Composed<B>`
-/// checks those compositions on `B`'s primitives, independently of any fast
-/// kernels `B` overrides them with.
 #[derive(Debug)]
 pub struct Composed<B>(PhantomData<B>);
 

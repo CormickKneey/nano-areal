@@ -1,10 +1,5 @@
-//! Structured Battlegrounds snapshot (port of `power_log.py`'s
-//! `BattlegroundsState`, `HeroState`, `MinionState`, `HandCardState`,
-//! `DiscoverOption`, `TimewarpedOffer`). Dropped: `mmr_before/after`.
-
 use serde::{Deserialize, Serialize};
 
-/// Standard initial upgrade cost from the given tavern tier to the next one.
 pub fn default_upgrade_cost(tier: i32) -> i32 {
     match tier {
         1 => 5,
@@ -15,7 +10,6 @@ pub fn default_upgrade_cost(tier: i32) -> i32 {
     }
 }
 
-/// Match phase.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -28,7 +22,6 @@ pub enum Phase {
 }
 
 impl Phase {
-    /// Python string form (`"recruiting"`, ...).
     pub fn as_str(self) -> &'static str {
         match self {
             Phase::Lobby => "lobby",
@@ -40,7 +33,6 @@ impl Phase {
     }
 }
 
-/// The local player's hero and hero power.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeroState {
     pub entity_id: u32,
@@ -59,19 +51,16 @@ pub struct HeroState {
 }
 
 impl HeroState {
-    /// `max(0, health) + max(0, armor)`.
     pub fn effective_hp(&self) -> i32 {
         self.health.max(0) + self.armor.max(0)
     }
 }
 
-/// A minion on the board or in Bob's shop.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MinionState {
     pub entity_id: u32,
     pub card_id: String,
     pub name: String,
-    /// 1-based zone position.
     pub position: i32,
     pub atk: i32,
     pub health: i32,
@@ -107,7 +96,6 @@ impl Default for MinionState {
 }
 
 impl MinionState {
-    /// Minion with Python's defaults (cost 3, tier 1, `max_health = health`).
     pub fn new(entity_id: u32, card_id: &str, name: &str, position: i32, atk: i32, health: i32) -> Self {
         Self {
             entity_id,
@@ -122,7 +110,6 @@ impl MinionState {
     }
 }
 
-/// A card in the local player's hand.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandCard {
     pub entity_id: u32,
@@ -157,19 +144,16 @@ impl Default for HandCard {
 }
 
 impl HandCard {
-    /// Minion card (cost 0, as bought minions are in BG).
     pub fn minion(entity_id: u32, card_id: &str, name: &str, position: i32, atk: i32, health: i32) -> Self {
         Self { entity_id, card_id: card_id.into(), name: name.into(), position, atk, health, ..Self::default() }
     }
 }
 
-/// One discover / hero-select option.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoverOption {
     pub entity_id: u32,
     pub card_id: String,
     pub name: String,
-    /// 0-based option index.
     pub index: usize,
     pub card_type: String,
     pub atk: i32,
@@ -177,7 +161,6 @@ pub struct DiscoverOption {
     pub text: String,
 }
 
-/// One offer of the Special/Timewarped Tavern (paid with Chronum).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimewarpedOffer {
     pub entity_id: u32,
@@ -194,11 +177,9 @@ pub struct TimewarpedOffer {
     pub text: String,
 }
 
-/// Snapshot of a Battlegrounds match from the local player's view.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameState {
     pub game_id: String,
-    /// Battlegrounds turn (1-based once recruiting starts).
     pub turn: u32,
     pub phase: Phase,
     pub local_player_id: u32,
@@ -218,11 +199,9 @@ pub struct GameState {
     pub chronum_left: i32,
     pub chronum_max: i32,
     pub shop_frozen: bool,
-    /// `dealt - taken` of the last combat.
     pub last_combat_hp_delta: i32,
     pub last_player_damage_taken: i32,
     pub last_opponent_damage_dealt: i32,
-    /// Final placement 1..=8 once known.
     pub placement: Option<u8>,
 }
 

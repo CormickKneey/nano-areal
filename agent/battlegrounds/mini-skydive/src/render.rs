@@ -1,9 +1,3 @@
-//! Deterministic synthetic "screenshot" of a [`GameState`] (new in Rust; the
-//! idea comes from `executor.py`'s `make_synthetic_jpeg_frame`). Used as the
-//! image key frame for simulated / replayed games so that a VLM gets a
-//! multimodal prompt. No text rendering: slots are coloured blocks laid out
-//! with [`BoardGeometry`], colours derived from minion stats and tribe.
-
 use image::{Rgb, RgbImage};
 
 use crate::executor::{BoardGeometry, Point};
@@ -26,7 +20,6 @@ fn tribe_hue(tribe: &str) -> u8 {
     tribe.bytes().fold(17u8, |acc, b| acc.wrapping_mul(31).wrapping_add(b))
 }
 
-/// Card colour: red ∝ attack, green ∝ health, blue from tribe; frozen cards are tinted blue.
 fn card_color(atk: i32, health: i32, tribe: &str, frozen: bool) -> [u8; 3] {
     let mut c = [channel(atk, 24), channel(health, 24), 60 + tribe_hue(tribe) % 140];
     if frozen {
@@ -35,7 +28,6 @@ fn card_color(atk: i32, health: i32, tribe: &str, frozen: bool) -> [u8; 3] {
     c
 }
 
-/// Draws a card centred at `center` (1280×720 geometry already scaled to the image).
 fn draw_card(img: &mut RgbImage, center: Point, w: i64, h: i64, color: [u8; 3], highlight: bool) {
     let (x, y) = (center.x.round() as i64 - w / 2, center.y.round() as i64 - h / 2);
     let border = if highlight { [255, 215, 0] } else { [20, 20, 20] };
@@ -43,8 +35,6 @@ fn draw_card(img: &mut RgbImage, center: Point, w: i64, h: i64, color: [u8; 3], 
     fill_rect(img, x, y, w, h, color);
 }
 
-/// Renders `state` as a `width × height` RGB frame. Pure function of the
-/// state: identical states give identical frames.
 pub fn render_frame(state: &GameState, width: u32, height: u32) -> RgbImage {
     let (width, height) = (width.max(16), height.max(16));
     let geom = BoardGeometry::new(width as f64, height as f64, 0.0, 0.0);
@@ -83,7 +73,6 @@ pub fn render_frame(state: &GameState, width: u32, height: u32) -> RgbImage {
         draw_card(&mut img, at, scaled(150.0, sx), scaled(200.0, sy), color, true);
     }
 
-    // Hero HP bar (green = health, grey = armor, dark red = missing) above the hero portrait.
     let (bar_x, bar_y, bar_w, bar_h) = (scaled(440.0, sx), scaled(600.0, sy), scaled(400.0, sx), scaled(14.0, sy));
     fill_rect(&mut img, bar_x, bar_y, bar_w, bar_h, [90, 10, 10]);
     if let Some(hero) = &state.hero {
@@ -97,7 +86,6 @@ pub fn render_frame(state: &GameState, width: u32, height: u32) -> RgbImage {
         draw_card(&mut img, hp, scaled(40.0, sx), scaled(40.0, sy), power_color, false);
     }
 
-    // Gold pips (bottom right) and tavern tier pips (top left).
     let pip = scaled(16.0, sx);
     for i in 0..state.max_gold.clamp(0, 10) as i64 {
         let color = if i < state.gold as i64 { [250, 200, 40] } else { [80, 70, 40] };
@@ -106,7 +94,6 @@ pub fn render_frame(state: &GameState, width: u32, height: u32) -> RgbImage {
     for i in 0..state.tavern_tier.clamp(0, 6) as i64 {
         fill_rect(&mut img, scaled(20.0, sx) + i * (pip + 4), scaled(20.0, sy), pip, pip, [180, 90, 220]);
     }
-    // Turn progress strip along the top edge.
     let turn_w = (width as i64 * state.turn.min(20) as i64) / 20;
     fill_rect(&mut img, 0, 0, turn_w, scaled(6.0, sy), [220, 220, 220]);
     if let Some(place) = state.placement {

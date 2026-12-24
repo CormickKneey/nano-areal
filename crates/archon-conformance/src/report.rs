@@ -1,6 +1,5 @@
 use std::fmt;
 
-/// `|got - want| <= atol + rtol * |want|`, elementwise.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Tol {
     pub atol: f32,
@@ -12,8 +11,6 @@ impl Tol {
         Self { atol, rtol }
     }
 
-    /// Max absolute error and whether every element is within tolerance.
-    /// Non-finite values must match exactly (same infinity / both NaN).
     pub fn compare(&self, got: &[f32], want: &[f32]) -> (f32, bool) {
         if got.len() != want.len() {
             return (f32::INFINITY, false);
@@ -38,7 +35,6 @@ pub struct Check {
     pub name: String,
     pub max_abs: f32,
     pub tol: Tol,
-    /// `None` = passed; otherwise why it failed.
     pub failure: Option<String>,
 }
 
@@ -61,7 +57,6 @@ impl Report {
         self.checks.push(Check { name: name.into(), max_abs, tol, failure: Some(why.into()) });
     }
 
-    /// Record a comparison of `got` against `want`.
     pub fn compare(&mut self, name: impl Into<String>, got: &[f32], want: &[f32], tol: Tol) {
         let (max, ok) = tol.compare(got, want);
         if ok {
@@ -90,7 +85,6 @@ impl Report {
         self.failures().any(|c| c.name.contains(name_contains))
     }
 
-    /// One line per check with its max error (for `--nocapture` runs).
     pub fn details(&self) -> String {
         let mut s = format!("{}\n", self.subject);
         for c in &self.checks {

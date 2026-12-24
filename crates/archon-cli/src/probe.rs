@@ -1,5 +1,3 @@
-//! `archon probe`: what this Mac offers archon.
-
 use std::time::Instant;
 
 use anyhow::Result;
@@ -13,15 +11,16 @@ use serde_json::{Value, json};
 
 #[derive(Args, Debug)]
 pub struct ProbeArgs {
-    /// Also measure square GEMM throughput (bf16, f32, f32 with TF32).
     #[arg(long)]
+    #[arg(help = "Also measure square GEMM throughput (bf16, f32, f32 with TF32)")]
     gemm: bool,
-    /// GEMM side length for `--gemm`.
     #[arg(long, default_value_t = 4096)]
+    #[arg(help = "GEMM side length for `--gemm`")]
     gemm_size: usize,
-    /// Also measure the decode roofline: streaming-read, 4-bit qmv and bf16
-    /// matvec bandwidth over ~1 GiB working sets (well past the SLC).
     #[arg(long)]
+    #[arg(
+        help = "Also measure the decode roofline: streaming-read, 4-bit qmv and bf16 matvec bandwidth over ~1 GiB working sets (well past the SLC)"
+    )]
     bandwidth: bool,
     #[arg(long)]
     json: bool,
@@ -85,17 +84,12 @@ pub fn run(args: ProbeArgs) -> Result<()> {
     Ok(())
 }
 
-/// Effective GB/s (1e9 B/s) of the reads that bound decode.
 struct Bandwidth {
-    /// Row-sum over a 1 GiB f32 array.
     stream: f64,
-    /// 4-bit (group 64) matvec chain shaped like a 4B decoder MLP.
     qmv_q4: f64,
-    /// The same chain with dense bf16 weights.
     mv_bf16: f64,
 }
 
-/// Decoder MLP shape of the M1 target (Qwen3-VL-4B: hidden 2560, mlp 9728).
 const BW_HIDDEN: usize = 2560;
 const BW_MLP: usize = 9728;
 
@@ -112,13 +106,10 @@ fn bandwidth_bench() -> Result<Bandwidth> {
     let stream = (rows * cols * 4) as f64 / stream / 1e9;
     drop(big);
 
-    // Dependent up/down pairs, like decode: each step reads one whole matrix
-    // to produce the next activation.
     let spec = QuantSpec::affine(4, 64)?;
     let quant = |rng: &mut XorShift, out: usize, inp: usize| -> Result<[<Mlx as Backend>::Tensor; 3]> {
         let packed = spec.packed_cols(inp)?;
         let words: Vec<u32> = (0..out * packed).map(|_| rng.next() as u32).collect();
-        // Codes are uniform in [0, 15]; scale so each output keeps unit variance.
         let scale = 1.0 / ((inp as f32).sqrt() * 4.61);
         let groups = inp / spec.group_size;
         let w = Mlx::from_host(HostData::U32(&words), &[out, packed])?;
@@ -170,7 +161,6 @@ fn nbytes(t: &<Mlx as Backend>::Tensor) -> usize {
     Mlx::shape(t).iter().product::<usize>() * Mlx::dtype(t).size()
 }
 
-/// Median wall time of 10 runs after 2 warmups.
 fn median_secs(mut f: impl FnMut() -> Result<()>) -> Result<f64> {
     let mut secs = Vec::new();
     for i in 0..12 {
@@ -194,13 +184,11 @@ impl XorShift {
         self.0
     }
 
-    /// Uniform in `[-amp, amp)`.
     fn f32s(&mut self, n: usize, amp: f32) -> Vec<f32> {
         (0..n).map(|_| ((self.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * amp).collect()
     }
 }
 
-/// TFLOP/s of `n x n @ n x n` for bf16, f32 and f32 with TF32 (median of 10).
 fn gemm_bench(n: usize) -> Result<[f64; 3]> {
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let host: Vec<f32> = (0..n * n)

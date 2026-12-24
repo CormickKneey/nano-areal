@@ -1,17 +1,3 @@
-"""Multimodal SFT dataset recorder for Hearthstone Battlegrounds online RL.
-
-Self-contained, append-only, crash-safe directory layout under ``dataset_dir``::
-
-    dataset_dir/
-      images/<match_id>/t<turn:02d>_s<step:04d>.jpg
-      episodes_live/<match_id>.jsonl
-      episodes.jsonl
-      sft_turns.jsonl
-
-All file I/O is non-fatal (errors are caught and logged as warnings) so dataset
-recording can never interrupt a 7x24 online RL loop.
-"""
-
 from __future__ import annotations
 
 import json
@@ -34,13 +20,11 @@ def _utc_now() -> str:
 
 
 def sanitize_match_id(match_id: str) -> str:
-    """Return a filesystem-safe directory/file stem for ``match_id``."""
     cleaned = _SAFE_NAME_RE.sub("_", str(match_id or "").strip()).strip("._")
     return cleaned or "unknown_match"
 
 
 def read_jsonl_records(path: Path) -> list[dict[str, Any]]:
-    """Read valid JSON object lines from ``path``, skipping corrupt/blank lines."""
     if not path.is_file():
         return []
     records: list[dict[str, Any]] = []
@@ -79,8 +63,6 @@ def _coerce_hero_name(hero: Any) -> str:
 
 
 class BattlegroundsSFTDatasetRecorder:
-    """Append-only, crash-safe multimodal SFT dataset recorder for gameplay turns."""
-
     def __init__(
         self,
         dataset_dir: Path | str,
@@ -184,7 +166,6 @@ class BattlegroundsSFTDatasetRecorder:
         timestamp: str | None = None,
         response_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Record one gameplay decision immediately into crash-safe live staging."""
         try:
             if not self._ensure_base_dirs():
                 return None
@@ -308,7 +289,6 @@ class BattlegroundsSFTDatasetRecorder:
         policy_version: str = "v0",
         adapter_path: Path | str | None = None,
     ) -> dict[str, Any] | None:
-        """Backfill match outcome onto staged turns, commit to JSONL, clean staging."""
         try:
             if not self._ensure_base_dirs():
                 return None

@@ -1,8 +1,3 @@
-//! Audio front end against the HF oracle in `fixtures/processor/qwen2.5-omni`
-//! (`tools/fixtures/gen_omni_fixtures.py --processor`): WAV decode and
-//! `WhisperFeatureExtractor` log-mel features, plus the Qwen2-VL video frame
-//! sampling / resize targets of the same fixture.
-
 use std::path::{Path, PathBuf};
 
 use archon_core::{RgbImage, Video};
@@ -10,7 +5,6 @@ use archon_media::qwen_vl::{QwenVlProcessor, VideoKind};
 use archon_media::{ImageBackend, WhisperFeatureExtractor, load_image, load_wav};
 use serde_json::Value;
 
-/// HF computes the log-mel in f32 torch (`torch.stft`), archon in f64.
 const LOG_MEL_TOL: f32 = 1e-4;
 
 fn root() -> PathBuf {
@@ -69,7 +63,6 @@ fn qwen2_vl_video_sampling_matches_hf() {
         let mut p = p.clone();
         let cfg = p.video.as_mut().unwrap();
         cfg.sample_frames = case["sample"].as_bool().unwrap();
-        // `Qwen2_5OmniProcessor.videos_kwargs`: the call-time video pixel range.
         cfg.pixels.min_pixels = 128 * 28 * 28;
         cfg.pixels.max_pixels = 768 * 28 * 28;
         let n = case["num_frames"].as_u64().unwrap() as usize;

@@ -1,25 +1,3 @@
-//! `archon-server`: OpenAI- and Anthropic-compatible HTTP serving over one
-//! [`EngineHandle`].
-//!
-//! * `POST /v1/chat/completions` — OpenAI chat (stream / non-stream, `n`,
-//!   tools, logprobs, vLLM extensions such as `return_token_ids`,
-//!   `stop_token_ids`, `top_k`, `min_p`, `ignore_eos`, `min_tokens`);
-//! * `POST /v1/messages`, `/v1/messages/count_tokens` — Anthropic Messages;
-//! * `GET /v1/models`, `POST /tokenize`, `POST /detokenize`;
-//! * `GET /health`, `GET /metrics` (Prometheus text), `GET /version`.
-//!
-//! Requests are fail-closed: sampling features the engine does not implement
-//! (penalties, structured output, forced tool choice, audio output) are rejected
-//! with 400 instead of being ignored, and the token accounting contract of
-//! [`generate`] turns any engine/server disagreement into a 500.
-//!
-//! Every completed generation is offered to an optional [`InteractionSink`]
-//! (exact prompt ids, media hashes, output tokens and logprobs): the hook the
-//! RL runtime uses to record agent trajectories without changing the agent.
-//! Request headers [`EPISODE_HEADER`], [`ADAPTER_HEADER`] and
-//! [`RECORD_HEADER`] tag a request for it; [`router_with`] mounts extra
-//! routes (the RL runtime's agent API) behind the same auth.
-
 pub mod anthropic;
 pub mod error;
 pub mod generate;
@@ -45,8 +23,6 @@ pub use error::{ApiError, ApiResult, Dialect};
 pub use generate::{ChoiceEnd, ChoiceRecord, Collector, Conversation, Finish, GenSpec, Piece, Prepared, StopReason};
 pub use media::{MediaLoader, MediaPolicy, MediaRef, Source};
 
-/// Sampling defaults for fields a request omits (from the checkpoint's
-/// `generation_config.json`, or the OpenAI defaults).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SamplingDefaults {
     pub temperature: Option<f32>,
@@ -74,10 +50,7 @@ impl SamplingDefaults {
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
-    /// Model id reported by `/v1/models` and in responses (requests may name
-    /// any model; one model is served).
     pub model_name: String,
-    /// Required as `Authorization: Bearer <key>` or `x-api-key` on API routes.
     pub api_key: Option<String>,
     pub media: MediaPolicy,
     pub defaults: SamplingDefaults,
@@ -96,15 +69,10 @@ impl Default for ServerConfig {
     }
 }
 
-/// Header naming the episode a request belongs to (see [`Interaction::episode`]).
 pub const EPISODE_HEADER: &str = "x-archon-episode";
-/// `base`: run the request on the base weights alone ([`Weights::Base`]),
-/// even while an adapter is served; `policy` (the default): base + adapter.
 pub const ADAPTER_HEADER: &str = "x-archon-adapter";
-/// `0`: the request is not for training (see [`Interaction::record`]).
 pub const RECORD_HEADER: &str = "x-archon-record";
 
-/// A request's recording tags (headers plus its resolved temperature).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tags {
     pub episode: Option<String>,
@@ -114,9 +82,6 @@ pub struct Tags {
 }
 
 impl Tags {
-    /// [`EPISODE_HEADER`] counts if it is non-empty visible ASCII of at most
-    /// 128 bytes (anything else is ignored); [`ADAPTER_HEADER`] and
-    /// [`RECORD_HEADER`] must be one of their values (400 otherwise).
     pub(crate) fn of(headers: &HeaderMap) -> ApiResult<Self> {
         let episode = headers
             .get(EPISODE_HEADER)
@@ -137,29 +102,19 @@ impl Tags {
     }
 }
 
-/// One completed generation (all choices), as served.
 #[derive(Clone, Debug)]
 pub struct Interaction {
     pub id: String,
     pub dialect: Dialect,
-    /// The [`EPISODE_HEADER`] of the request: an agent's turns share it, so
-    /// a sink can chain them into one trajectory (`archon_rl::EpisodeRecorder`).
     pub episode: Option<String>,
-    /// The weights that served it (base-weight tokens are not the policy's).
     pub weights: Weights,
-    /// False when the client sent `x-archon-record: 0` (not for training).
     pub record: bool,
-    /// The sampling temperature: the behavior logprobs are
-    /// `log_softmax(logits / temperature)`.
     pub temperature: f32,
     pub prompt: Vec<u32>,
-    /// The prompt's media, in placeholder order.
     pub media: Vec<MediaItem>,
     pub choices: Vec<ChoiceRecord>,
 }
 
-/// Receives every completed generation (called on the async runtime: keep
-/// it cheap or hand off to a channel).
 pub trait InteractionSink: Send + Sync {
     fn record(&self, interaction: Interaction);
 }
@@ -194,7 +149,6 @@ impl AppState {
         Ok(Arc::new(Self { engine, processor, media, config, sink, started, counter: AtomicU64::new(0) }))
     }
 
-    /// A process-unique id with `prefix` (`chatcmpl-`, `msg_`, `call_`, ...).
     pub fn new_id(&self, prefix: &str) -> String {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}{:016x}", splitmix64(self.started ^ splitmix64(n)))
@@ -234,10 +188,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     router_with(state, Router::new())
 }
 
-/// [`router`] plus `extra` routes (already given their state) behind the
-/// same auth and body limit.
 pub fn router_with(state: Arc<AppState>, extra: Router) -> Router {
-    // `route_layer` panics on a router without routes.
     let extra =
         if extra.has_routes() { extra.route_layer(middleware::from_fn_with_state(state.clone(), auth)) } else { extra };
     let api = Router::new()
@@ -258,7 +209,6 @@ pub fn router_with(state: Arc<AppState>, extra: Router) -> Router {
         .layer(DefaultBodyLimit::max(state.config.max_body_bytes))
 }
 
-/// Serve until `shutdown` resolves.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     state: Arc<AppState>,
@@ -267,7 +217,6 @@ pub async fn serve(
     serve_with(listener, state, Router::new(), shutdown).await
 }
 
-/// [`serve`] with extra routes (see [`router_with`]).
 pub async fn serve_with(
     listener: tokio::net::TcpListener,
     state: Arc<AppState>,
@@ -284,7 +233,6 @@ fn presented_keys(headers: &HeaderMap) -> impl Iterator<Item = &str> {
     bearer.into_iter().chain(x)
 }
 
-/// Comparison without an early exit on the first differing byte.
 fn same_key(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }

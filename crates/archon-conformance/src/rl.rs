@@ -1,19 +1,3 @@
-//! The rl suite: the RL runtime on a fixture, end to end through the engine
-//! handle (rollouts, buffer, idle-job training, adapter swaps).
-//!
-//! * contracts (model-free): the buffer's off-policy filter at consumption
-//!   and the truncation policy (v0.2's S5 cases).
-//! * sync (η = 0): every trained token was sampled by the version being
-//!   trained, and the trainer's logprobs equal the engine's (bit for bit on
-//!   an exact backend) — the on-policy theorem at system level.
-//! * reproducible (exact backends): two runs with one seed write identical
-//!   trajectories and adapters.
-//! * async (η = 1): rollouts overlap training, and no consumed group lags
-//!   more than η versions; token versions never decrease within a
-//!   trajectory.
-//! * learning: a toy verifiable reward rises.
-//! * replay: the trajectory log round-trips with its media.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,12 +19,8 @@ const GROUP: usize = 4;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// The backend is batch invariant: logprob equality and reproducibility
-    /// are exact.
     pub exact: bool,
-    /// Updates per run.
     pub steps: u64,
-    /// Tokens sampled per completion.
     pub max_new: usize,
 }
 
@@ -60,7 +40,6 @@ fn check(report: &mut Report, name: String, ok: bool, why: &str) {
     }
 }
 
-/// The model-free contracts (also run by [`check_fixture`]).
 pub fn check_contracts() -> Report {
     let mut report = Report::new("rl contracts");
     contracts(&mut report);
@@ -74,7 +53,6 @@ fn contracts(report: &mut Report) {
         t.reward = 1.0;
         t
     };
-    // v0.2: versions 0..=4 queued, the trainer at 3.
     for max in [0u64, 2] {
         let buffer = Buffer::new();
         for v in 0..5 {
@@ -111,8 +89,6 @@ struct Fixture {
     tasks: Vec<Task>,
 }
 
-/// The toy task: every prompt of the fixture; the reward is the fraction of
-/// even completion token ids.
 fn env(f: &Fixture, max_new: usize) -> Arc<dyn Environment> {
     Arc::new(SingleTurn {
         tasks: Arc::new(f.tasks.clone()),
@@ -132,12 +108,10 @@ fn env(f: &Fixture, max_new: usize) -> Arc<dyn Environment> {
     })
 }
 
-/// Per process, family and backend, so suites in one test binary run in parallel.
 fn run_dir<B: Backend>(family: &str, name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("archon-rl-{}-{family}-{}-{name}", std::process::id(), B::NAME))
 }
 
-/// One run of `steps` updates on a fresh engine.
 fn run<B: Backend>(f: &Fixture, s: &Settings, eta: u64, groups: usize, out: &Path) -> Result<RunSummary> {
     let _ = std::fs::remove_dir_all(out);
     let dir = f.dir.clone();
@@ -178,7 +152,6 @@ fn files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     Ok(out)
 }
 
-/// Run the rl suite on the fixture in `dir`.
 pub fn check_fixture<B: Backend>(dir: impl AsRef<Path>, settings: &Settings) -> Result<Report> {
     let dir = dir.as_ref();
     let manifest = Manifest::read(dir)?;
@@ -197,7 +170,6 @@ pub fn check_fixture<B: Backend>(dir: impl AsRef<Path>, settings: &Settings) -> 
     let f = Fixture { dir: dir.to_path_buf(), tasks };
     let tol = if settings.exact { EXACT } else { Tol::new(2e-3, 0.0) };
 
-    // Sync.
     let a = run_dir::<B>(&manifest.family, "sync-a");
     let sync = run::<B>(&f, settings, 0, 2, &a)?;
     let log = load_trajectories(&a)?;
@@ -227,11 +199,9 @@ pub fn check_fixture<B: Backend>(dir: impl AsRef<Path>, settings: &Settings) -> 
         &format!("per step {rewards:.3?}"),
     );
 
-    // Reproducible.
     if settings.exact {
         let b = run_dir::<B>(&manifest.family, "sync-b");
         run::<B>(&f, settings, 0, 2, &b)?;
-        // Metrics carry timings; the log, media and adapter must not differ.
         for (name, sub, only) in
             [("trajectory log", "", Some("trajectories.jsonl")), ("media", "media", None), ("adapter", "adapter", None)]
         {
@@ -245,7 +215,6 @@ pub fn check_fixture<B: Backend>(dir: impl AsRef<Path>, settings: &Settings) -> 
     }
     let _ = std::fs::remove_dir_all(&a);
 
-    // Async.
     let c = run_dir::<B>(&manifest.family, "async");
     let eta = 1;
     let asynch = run::<B>(&f, settings, eta, 2, &c)?;
