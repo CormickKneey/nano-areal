@@ -10,4 +10,4 @@ pub use lora::{Lora, LoraConfig, LoraPair};
 pub use loss::{LossConfig, LossKind, LossStats};
 pub use optim::{AdamW, AdamWConfig, OptimStats};
 pub use store::PackedCausal;
-pub use trainer::{Accumulation, LossGrads, Sample, StepReport, StepTiming, TrainConfig, Trainer};
+pub use trainer::{Accumulation, LossGrads, Sample, StepReport, StepTiming, TrainConfig, Trainer, TrainerCheckpoint};

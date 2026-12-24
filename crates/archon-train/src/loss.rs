@@ -9,6 +9,7 @@ pub enum LossKind {
     Gspo,
     #[serde(rename = "drgrpo")]
     DrGrpo,
+    Sft,
 }
 
 impl LossKind {
@@ -20,21 +21,26 @@ impl LossKind {
             LossKind::Cispo => "cispo",
             LossKind::Gspo => "gspo",
             LossKind::DrGrpo => "drgrpo",
+            LossKind::Sft => "sft",
         }
     }
 
     pub fn scales_advantages(self) -> bool {
-        self != LossKind::DrGrpo
+        !matches!(self, LossKind::DrGrpo | LossKind::Sft)
     }
 }
 
 impl std::str::FromStr for LossKind {
     type Err = Error;
     fn from_str(s: &str) -> Result<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|k| k.name() == s)
-            .ok_or_else(|| Error::invalid(format!("Unknown loss {s:?}. Expected one of: grpo, cispo, gspo, drgrpo")))
+        match s {
+            "grpo" => Ok(LossKind::Grpo),
+            "cispo" => Ok(LossKind::Cispo),
+            "gspo" => Ok(LossKind::Gspo),
+            "drgrpo" => Ok(LossKind::DrGrpo),
+            "sft" => Ok(LossKind::Sft),
+            _ => Err(Error::invalid(format!("Unknown loss {s:?}. Expected one of: grpo, cispo, gspo, drgrpo, sft"))),
+        }
     }
 }
 
@@ -226,6 +232,13 @@ pub fn sequence_terms(
     }
     let mut cross = vec![0.0; n];
     match cfg.kind {
+        LossKind::Sft => {
+            for i in 0..n {
+                per[i] += -lp[i];
+                dper[i] += -1.0;
+                t.ratio_sum += mask[i];
+            }
+        }
         LossKind::Gspo => {
             let len = mask.iter().sum::<f64>().max(1.0);
             let s = ((0..n).map(|i| (lp[i] - old[i]) * mask[i]).sum::<f64>() / len).exp();

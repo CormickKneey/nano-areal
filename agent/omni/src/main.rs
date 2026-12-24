@@ -389,6 +389,7 @@ fn train<B: Backend>(a: &TrainArgs) -> Result<()> {
         record_trajectories: true,
         record_media: false,
         log: true,
+        ..RunConfig::default()
     };
     std::fs::create_dir_all(&a.out)?;
     let device = archon_mlx::device_info().ok().map(|d| format!("{} ({})", d.name, d.architecture));

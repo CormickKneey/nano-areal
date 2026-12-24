@@ -515,6 +515,7 @@ fn train<B: Backend>(m: &ModelArgs, rl: &RlOpts, games: Arc<dyn GameFactory>, ev
         record_trajectories: true,
         record_media: false,
         log: true,
+        ..RunConfig::default()
     };
     std::fs::create_dir_all(&rl.out)?;
     let device = archon_mlx::device_info().ok().map(|d| format!("{} ({})", d.name, d.architecture));

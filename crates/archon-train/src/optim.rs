@@ -24,6 +24,7 @@ pub struct OptimStats {
     pub step: u64,
 }
 
+#[derive(Clone)]
 pub struct AdamW<B: Backend> {
     cfg: AdamWConfig,
     step: u64,

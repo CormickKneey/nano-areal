@@ -359,6 +359,34 @@ fn sequence_terms_sum_to_the_batch_loss() {
 }
 
 #[test]
+fn sft_nll_and_analytic_gradient_match_finite_differences() {
+    let c = Case {
+        lp: vec![vec![-0.3, -1.2, -0.05, -2.0], vec![-0.7, -0.4, -1.5, -0.9]],
+        old: None,
+        reference: vec![vec![-0.5, -1.0, -0.1, -1.0], vec![-0.6, -0.6, -1.2, -0.7]],
+        masks: vec![vec![1.0, 1.0, 0.0, 0.0], vec![1.0, 1.0, 1.0, 0.0]],
+        rewards: vec![0.0, 0.0],
+    };
+    let c0 = cfg(LossKind::Sft, 0.0);
+    let (l, g, s) = c.run(&c0);
+    assert!(close(l, 0.82), "{l}");
+    assert_eq!(s.loss_name, "sft");
+    assert!(close(s.ratio_mean, 1.0));
+    assert_rows(&g, &[vec![-0.2, -0.2, 0.0, 0.0], vec![-0.2, -0.2, -0.2, 0.0]]);
+    let num = c.numeric(&c0);
+    for (a, b) in g.iter().flatten().zip(num.iter().flatten()) {
+        assert!((a - b).abs() < 1e-5, "{g:?} vs {num:?}");
+    }
+    let c_kl = cfg(LossKind::Sft, 0.1);
+    let (_, g_kl, _) = c.run(&c_kl);
+    let num_kl = c.numeric(&c_kl);
+    for (a, b) in g_kl.iter().flatten().zip(num_kl.iter().flatten()) {
+        assert!((a - b).abs() < 1e-5, "{g_kl:?} vs {num_kl:?}");
+    }
+    assert_eq!("sft".parse::<LossKind>().unwrap(), LossKind::Sft);
+}
+
+#[test]
 fn sequence_terms_require_aligned_token_rows() {
     let norm = Norm { tokens: 1.0, seqs: 1 };
     let (two, three) = ([0.0; 2], [0.0; 3]);

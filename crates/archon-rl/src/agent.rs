@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -17,7 +17,7 @@ use crate::episode::{EpisodeRecorder, RecorderStats};
 use crate::runner::{Hooks, StepMetrics};
 use crate::trajectory::Trajectory;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EpisodeReward {
     pub id: String,
     pub reward: f64,
@@ -25,6 +25,16 @@ pub struct EpisodeReward {
     pub group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advantage: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub info: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_changed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_valid: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_kind: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -125,6 +135,7 @@ impl AgentApi {
                 p.steps += 1;
                 p.last = Some(m.clone());
             })),
+            ..Hooks::default()
         }
     }
 
@@ -174,6 +185,23 @@ impl AgentApi {
             }
             for t in &mut ts {
                 t.advantage = e.advantage;
+                for (k, &v) in &e.info {
+                    if v.is_finite() {
+                        t.info.insert(k.clone(), v);
+                    }
+                }
+                if let Some(sc) = e.state_changed {
+                    t.info.insert("state_changed".into(), f64::from(u8::from(sc)));
+                }
+                if let Some(av) = e.action_valid {
+                    t.info.insert("action_valid".into(), f64::from(u8::from(av)));
+                }
+                if let Some(out) = &e.episode_outcome {
+                    t.meta.insert("episode_outcome".into(), out.clone());
+                }
+                if let Some(kind) = &e.decision_kind {
+                    t.meta.insert("decision_kind".into(), kind.clone());
+                }
             }
             trajectories.append(&mut ts);
         }

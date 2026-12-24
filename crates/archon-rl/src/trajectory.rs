@@ -48,6 +48,7 @@ pub struct Trajectory {
     pub reward: f64,
     pub advantage: Option<f64>,
     pub info: BTreeMap<String, f64>,
+    pub meta: BTreeMap<String, String>,
     pub text: String,
 }
 
@@ -78,6 +79,7 @@ impl Trajectory {
             reward: 0.0,
             advantage: None,
             info: BTreeMap::new(),
+            meta: BTreeMap::new(),
             text: String::new(),
         }
     }
@@ -154,6 +156,7 @@ impl Trajectory {
             reward: self.reward,
             advantage: self.advantage,
             info: self.info.clone(),
+            meta: self.meta.clone(),
             text: self.text.clone(),
         }
     }
@@ -174,6 +177,7 @@ impl Trajectory {
             reward: r.reward,
             advantage: r.advantage,
             info: r.info,
+            meta: r.meta,
             text: r.text,
         };
         t.validate()?;
@@ -200,6 +204,8 @@ pub struct Record {
     pub advantage: Option<f64>,
     #[serde(default)]
     pub info: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub meta: BTreeMap<String, String>,
     #[serde(default)]
     pub text: String,
 }
