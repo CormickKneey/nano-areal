@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use archon_bench::{ServeConfig, ServeReport, markdown, run_serve};
+use archon_bench::{ServeConfig, ServeReport, gate, markdown, run_serve};
 use clap::{Args, Subcommand};
 use serde_json::{Map, Value};
 
@@ -19,6 +19,14 @@ pub enum BenchCmd {
         #[arg(required = true)]
         #[arg(help = "Report JSON files")]
         reports: Vec<PathBuf>,
+    },
+    #[command(about = "Check a `serve` report against the per-concurrency best of baseline reports")]
+    Gate {
+        #[arg(help = "Report JSON file to check")]
+        report: PathBuf,
+        #[arg(long, required = true, num_args = 1..)]
+        #[arg(help = "Baseline report JSON files (target: min TTFT p50, max decode tok/s/req p50, max output tok/s)")]
+        baseline: Vec<PathBuf>,
     },
 }
 
@@ -67,17 +75,29 @@ pub fn run(cmd: BenchCmd) -> Result<()> {
         BenchCmd::Engine(a) => crate::bench_engine::run(*a),
         BenchCmd::Train(a) => crate::bench_train::run(*a),
         BenchCmd::Table { reports } => {
-            let reports = reports
-                .iter()
-                .map(|p| -> Result<ServeReport> {
-                    let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
-                    serde_json::from_str(&text).with_context(|| format!("parsing {}", p.display()))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            print!("{}", markdown(&reports));
+            print!("{}", markdown(&read_reports(&reports)?));
+            Ok(())
+        }
+        BenchCmd::Gate { report, baseline } => {
+            let report = read_reports(std::slice::from_ref(&report))?.remove(0);
+            let result = gate(&report, &read_reports(&baseline)?)?;
+            print!("{}", result.markdown());
+            if !result.passed() {
+                bail!("{}: {} of {} checks failed", report.label, result.failures(), result.verdicts.len());
+            }
             Ok(())
         }
     }
+}
+
+fn read_reports(paths: &[PathBuf]) -> Result<Vec<ServeReport>> {
+    paths
+        .iter()
+        .map(|p| -> Result<ServeReport> {
+            let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", p.display()))
+        })
+        .collect()
 }
 
 fn serve(a: ServeArgs) -> Result<()> {
