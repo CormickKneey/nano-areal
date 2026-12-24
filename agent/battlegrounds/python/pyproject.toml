@@ -6,7 +6,6 @@ build-backend = "hatchling.build"
 name = "skydive"
 version = "0.3.0"
 description = "Hearthstone Battlegrounds RL agent that trains online against the archon runtime"
-readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "openai>=1.0",
