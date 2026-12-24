@@ -240,6 +240,7 @@ impl<B: Backend> Engine<B> {
         let never = [Modality::Image, Modality::Video, Modality::Audio]
             .into_iter()
             .filter_map(|m| spec.special.placeholder(m))
+            .filter(|_| !cfg.has(Flaw::SamplesPlaceholders))
             .collect();
         Ok(Self {
             eos,

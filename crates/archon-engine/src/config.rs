@@ -44,6 +44,7 @@ pub enum Flaw {
     PrefixIgnoresMedia,
     RngBySlot,
     LeakOnPreempt,
+    SamplesPlaceholders,
 }
 
 impl EngineConfig {

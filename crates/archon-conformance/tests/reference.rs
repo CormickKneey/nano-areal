@@ -36,6 +36,19 @@ fn reference_engine_suite_is_exact_qwen2_5_omni() {
 }
 
 #[test]
+fn reference_engine_suite_is_exact_at_any_generation_length() {
+    for fixture in ["tiny-qwen3-vl", "tiny-qwen2.5-omni"] {
+        for max_new in [1, 2, 16] {
+            let mut settings = engine::Settings::new(true);
+            settings.max_new = max_new;
+            let report = engine::check_fixture::<Reference>(fixture_dir(fixture), &settings).expect("engine run");
+            println!("{}", report.details());
+            report.assert_ok();
+        }
+    }
+}
+
+#[test]
 fn reference_matches_hf_tiny_qwen3_vl() {
     let report = model::check_fixture::<Reference>(fixture_dir("tiny-qwen3-vl")).expect("fixture run");
     println!("{}", report.details());

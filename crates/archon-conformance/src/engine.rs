@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use archon_core::{
-    Backend, Error, HostTensor, KvStore, LogitsRows, MediaEmbedding, MediaInput, MediaMeta, Model, Result,
+    Backend, Error, HostTensor, KvStore, LogitsRows, MediaEmbedding, MediaInput, MediaMeta, Modality, Model, Result,
     SafetensorsStore, SeqChunk, forward_step,
 };
 use archon_engine::sampling::log_softmax_at;
@@ -74,13 +74,20 @@ fn cached_tokens(got: &Outputs, id: RequestId) -> Option<usize> {
     }
 }
 
-fn argmax(row: &[f32]) -> u32 {
-    row.iter().enumerate().fold(0, |b, (j, &v)| if v > row[b] { j } else { b }) as u32
+fn argmax(row: &[f32], never: &[u32]) -> u32 {
+    let allowed = |j: usize| !never.contains(&(j as u32));
+    let first = (0..row.len()).find(|&j| allowed(j)).unwrap_or(0);
+    row.iter().enumerate().fold(first, |b, (j, &v)| if allowed(j) && v > row[b] { j } else { b }) as u32
 }
 
 fn oracle<B: Backend>(model: &dyn Model<B>, prompt: &[u32], media: &[MediaItem], max_new: usize) -> Result<Oracle> {
     let metas: Vec<MediaMeta> = media.iter().map(|m| m.input.meta).collect();
     let mut layout = model.layout(prompt, &metas)?;
+    let special = &model.spec().special;
+    let never: Vec<u32> = [Modality::Image, Modality::Video, Modality::Audio]
+        .into_iter()
+        .filter_map(|m| special.placeholder(m))
+        .collect();
     let embeds = model.encode_media(&media.iter().map(|m| &*m.input).collect::<Vec<_>>())?;
     let refs: Vec<&MediaEmbedding<B>> = embeds.iter().collect();
     let mut store = DenseStore::<B>::new(model.spec().num_layers);
@@ -93,7 +100,7 @@ fn oracle<B: Backend>(model: &dyn Model<B>, prompt: &[u32], media: &[MediaItem],
         let chunk = SeqChunk { tokens: &tokens[start..], layout: &l, media: &refs, logits: LogitsRows::Last };
         let row = forward_step(model, &mut store, &[seq], &[chunk], None)?.pop().flatten();
         let row = row.ok_or_else(|| Error::invalid("oracle step returned no logits"))?.to_vec_f32()?;
-        let t = argmax(&row);
+        let t = argmax(&row, &never);
         start = tokens.len();
         tokens.push(t);
         layout.push_text(1);
@@ -264,17 +271,20 @@ impl<B: Backend> Suite<'_, B> {
 
     fn preempt(&mut self) -> Result<()> {
         let tight = self.cases.iter().map(|c| self.blocks(c)).max().unwrap_or(1) + 1;
+        let prompts = self.cases.iter().map(|c| c.prompt.len()).sum();
         for prefix in [true, false] {
             let scenario = if prefix { "preempt" } else { "preempt (no prefix cache)" };
             let mut e = self.engine(|cfg| {
                 cfg.num_blocks = Some(tight);
-                cfg.max_batched_tokens = 16;
+                cfg.max_batched_tokens = prompts;
                 cfg.prefix_caching = prefix;
             })?;
             let got = run(&mut e, self.all(&greedy(self.settings.max_new), 0))?;
             self.outputs(scenario, &got, 0);
-            let n = e.stats().preemptions;
-            self.ck.expect(format!("{scenario}: preempted"), n > 0, || "no request was preempted".into());
+            if self.settings.max_new > 1 {
+                let n = e.stats().preemptions;
+                self.ck.expect(format!("{scenario}: preempted"), n > 0, || "no request was preempted".into());
+            }
             self.ck.released(scenario, &e);
         }
         Ok(())
@@ -364,8 +374,9 @@ impl<B: Backend> Suite<'_, B> {
             cfg.max_num_seqs = 2;
         })?;
         let case = |i: usize| &self.cases[i % self.cases.len()];
+        let running = greedy(self.settings.max_new.max(2));
         for i in 0..4 {
-            e.add_request(RequestId(i as u64), request(case(i), &sampling))?;
+            e.add_request(RequestId(i as u64), request(case(i), if i == 2 { &sampling } else { &running }))?;
         }
         let mut got = Outputs::new();
         step(&mut e, &mut got)?;

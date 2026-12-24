@@ -270,6 +270,15 @@ fn engine_suite_catches_leaked_preemption() {
 }
 
 #[test]
+fn engine_suite_catches_placeholder_sampling() {
+    let mut settings = engine::Settings::new(true);
+    settings.max_new = 16;
+    settings.base.flaw = Flaw::SamplesPlaceholders;
+    let report = engine::check_fixture::<Reference>(fixture_dir("tiny-qwen2.5-omni"), &settings).expect("engine run");
+    assert_caught(&report, "solo: video");
+}
+
+#[test]
 fn engine_suite_catches_batch_variant_backend() {
     let report = engine_suite::<Flawed<BATCH_VARIANT>>(Flaw::None);
     assert_caught(&report, "concurrent: ");
