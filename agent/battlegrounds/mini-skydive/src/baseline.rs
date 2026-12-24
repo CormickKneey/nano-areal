@@ -1,13 +1,7 @@
-//! Scripted baseline policies (no model): the yardsticks a trained policy
-//! is compared against in the simulator.
-
 use crate::game::Observation;
 use crate::prompt::{ActionType, LegalAction};
 use crate::rng::SplitMix64;
 
-/// "Buy the strongest, play everything" heuristic: play a card, else buy the
-/// shop's highest-stat minion, else use a useful hero power, else upgrade,
-/// else end the turn.
 pub fn greedy(obs: &Observation) -> LegalAction {
     let by_type = |t: ActionType| obs.actions.iter().filter(move |a| a.action_type == t);
     let hero_power_useful = obs.state.board.first().is_some_and(|m| !m.keywords.iter().any(|k| k == "Reborn"));
@@ -26,12 +20,10 @@ pub fn greedy(obs: &Observation) -> LegalAction {
         .clone()
 }
 
-/// Uniformly random legal action.
 pub fn random(obs: &Observation, rng: &mut SplitMix64) -> LegalAction {
     obs.actions[rng.index(obs.actions.len())].clone()
 }
 
-/// Ends the turn immediately (or takes the first action when it cannot).
 pub fn passive(obs: &Observation) -> LegalAction {
     obs.actions.iter().find(|a| a.action_type == ActionType::EndTurn).unwrap_or(&obs.actions[0]).clone()
 }

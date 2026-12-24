@@ -1,8 +1,3 @@
-//! `archon serve`: the OpenAI/Anthropic-compatible server over one engine.
-//! With `--train`, it also trains a LoRA policy online on an agent's
-//! rewarded episodes (`/v1/rl/*`, docs/CONTRACTS.md §2j) and serves each
-//! update as soon as it is made.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -41,105 +36,104 @@ impl From<Precision> for DType {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum GenerationDefaults {
-    /// Sampling defaults and extra eos ids from `generation_config.json`.
+    #[value(help = "Sampling defaults and extra eos ids from `generation_config.json`")]
     Auto,
-    /// OpenAI defaults (temperature 1, top_p 1) and the model config's eos.
+    #[value(help = "OpenAI defaults (temperature 1, top_p 1) and the model config's eos")]
     None,
 }
 
 #[derive(Args, Debug)]
 pub struct ServeArgs {
-    /// Checkpoint directory, or an HF repo id already in the hub cache.
     #[arg(long)]
+    #[arg(help = "Checkpoint directory, or an HF repo id already in the hub cache")]
     model: String,
     #[arg(long, value_enum, default_value_t = BackendKind::Mlx)]
     backend: BackendKind,
-    /// Compute dtype of unquantized weights and activations.
     #[arg(long, value_enum, default_value_t = Precision::Bf16)]
+    #[arg(help = "Compute dtype of unquantized weights and activations")]
     dtype: Precision,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
     #[arg(long, default_value_t = 8000)]
     port: u16,
-    /// Model id reported by the API (default: --model).
     #[arg(long)]
+    #[arg(help = "Model id reported by the API (default: --model)")]
     served_model_name: Option<String>,
-    /// Required as `Authorization: Bearer` or `x-api-key` on API routes.
     #[arg(long)]
+    #[arg(help = "Required as `Authorization: Bearer` or `x-api-key` on API routes")]
     api_key: Option<String>,
     #[arg(long, default_value_t = 16)]
     max_num_seqs: usize,
-    /// KV pool size.
     #[arg(long, default_value_t = 2.0)]
+    #[arg(help = "KV pool size")]
     kv_cache_gib: f64,
-    /// Tokens per engine step (decodes + prefill chunks).
     #[arg(long, default_value_t = 2048)]
+    #[arg(help = "Tokens per engine step (decodes + prefill chunks)")]
     max_batched_tokens: usize,
-    /// Longest request, prompt + output (default and cap: the KV pool).
     #[arg(long)]
+    #[arg(help = "Longest request, prompt + output (default and cap: the KV pool)")]
     max_model_len: Option<usize>,
     #[arg(long, default_value_t = 16)]
     block_size: usize,
-    /// Media embedding rows encoded per step.
     #[arg(long, default_value_t = 2048)]
+    #[arg(help = "Media embedding rows encoded per step")]
     max_encoder_tokens: usize,
-    /// Encoder output cache (0 disables it).
     #[arg(long, default_value_t = 512)]
+    #[arg(help = "Encoder output cache (0 disables it)")]
     encoder_cache_mib: usize,
     #[arg(long)]
     no_prefix_caching: bool,
-    /// Sampling seed of requests without one.
     #[arg(long, default_value_t = 0)]
+    #[arg(help = "Sampling seed of requests without one")]
     seed: u64,
     #[arg(long, value_enum, default_value_t = GenerationDefaults::Auto)]
     generation_config: GenerationDefaults,
-    /// Let requests reference http(s) media (off: SSRF).
     #[arg(long)]
+    #[arg(help = "Let requests reference http(s) media (off: SSRF)")]
     allow_remote_media: bool,
-    /// Let requests reference local files under this directory.
     #[arg(long)]
+    #[arg(help = "Let requests reference local files under this directory")]
     allowed_local_media_path: Option<PathBuf>,
-    /// Skip the startup request that compiles the kernels.
     #[arg(long)]
+    #[arg(help = "Skip the startup request that compiles the kernels")]
     no_warmup: bool,
-    /// MLX keeps freed GPU buffers for reuse up to this much (MLX's default,
-    /// the device's memory limit, lets the footprint grow far past the live
-    /// working set).
     #[arg(long, default_value_t = 1.0)]
+    #[arg(
+        help = "MLX keeps freed GPU buffers for reuse up to this much (MLX's default, the device's memory limit, lets the footprint grow far past the live working set)"
+    )]
     mlx_cache_gib: f64,
     #[command(flatten)]
     rl: TrainArgs,
 }
 
-/// Online RL for an agent (`--train`).
 #[derive(Args, Debug)]
+#[command(about = "Online RL for an agent (`--train`)")]
 pub struct TrainArgs {
-    /// Serve a LoRA policy and train it on the episodes the agent rewards
-    /// over `/v1/rl/groups`.
     #[arg(long)]
+    #[arg(help = "Serve a LoRA policy and train it on the episodes the agent rewards over `/v1/rl/groups`")]
     train: bool,
-    /// Run directory: config, metrics.jsonl, trajectories, adapter.
     #[arg(long, requires = "train")]
+    #[arg(help = "Run directory: config, metrics.jsonl, trajectories, adapter")]
     out: Option<PathBuf>,
-    /// Continue the policy saved in `<out>/adapter` (weights and version;
-    /// optimizer moments restart).
     #[arg(long, requires = "train", conflicts_with = "init_adapter")]
+    #[arg(help = "Continue the policy saved in `<out>/adapter` (weights and version; optimizer moments restart)")]
     resume: bool,
-    /// Start from this PEFT LoRA adapter (e.g. an SFT one) at version 0.
     #[arg(long, requires = "train")]
+    #[arg(help = "Start from this PEFT LoRA adapter (e.g. an SFT one) at version 0")]
     init_adapter: Option<PathBuf>,
-    /// Updates before exiting (0: until stopped; the adapter is saved either way).
     #[arg(long, default_value_t = 0)]
+    #[arg(help = "Updates before exiting (0: until stopped; the adapter is saved either way)")]
     steps: u64,
-    /// Submitted groups per update.
     #[arg(long, default_value_t = 1)]
+    #[arg(help = "Submitted groups per update")]
     groups_per_step: usize,
-    /// Max policy versions between sampling and training.
     #[arg(long, default_value_t = 1)]
+    #[arg(help = "Max policy versions between sampling and training")]
     max_offpolicyness: u64,
-    /// The agent's sampling temperature: requests sampled at another one
-    /// (greedy included) are not trained on.
     #[arg(long, default_value_t = 1.0)]
+    #[arg(
+        help = "The agent's sampling temperature: requests sampled at another one (greedy included) are not trained on"
+    )]
     train_temperature: f32,
     #[arg(long, value_enum, default_value_t = LossArg::Grpo)]
     loss: LossArg,
@@ -151,25 +145,25 @@ pub struct TrainArgs {
     rank: usize,
     #[arg(long, default_value_t = 4096)]
     micro_batch_tokens: usize,
-    /// Keep the reward of completions cut at max_tokens (default: 0).
     #[arg(long)]
+    #[arg(help = "Keep the reward of completions cut at max_tokens (default: 0)")]
     keep_truncated: bool,
-    /// Save the adapter every N updates (and at the end).
     #[arg(long, default_value_t = 10)]
+    #[arg(help = "Save the adapter every N updates (and at the end)")]
     save_every: u64,
-    /// A training micro-batch waits at most this long for an idle engine.
     #[arg(long, default_value_t = 2.0)]
+    #[arg(help = "A training micro-batch waits at most this long for an idle engine")]
     train_max_wait_s: f64,
-    /// Episodes recorded but not yet rewarded, at most (each holds its
-    /// prompt's media); the oldest are dropped.
     #[arg(long, default_value_t = 1024)]
+    #[arg(
+        help = "Episodes recorded but not yet rewarded, at most (each holds its prompt's media); the oldest are dropped"
+    )]
     max_open_episodes: usize,
-    /// Rewarded groups waiting for the trainer before submissions block
-    /// (default: --groups-per-step).
     #[arg(long)]
+    #[arg(help = "Rewarded groups waiting for the trainer before submissions block (default: --groups-per-step)")]
     max_queued_groups: Option<usize>,
-    /// Also store the trajectories' preprocessed media (large).
     #[arg(long)]
+    #[arg(help = "Also store the trajectories' preprocessed media (large)")]
     record_media: bool,
 }
 
@@ -283,8 +277,6 @@ fn spawn<E: Backend>(cfg: EngineConfig, dir: PathBuf, opts: LoadOptions) -> Resu
     })?)
 }
 
-/// Serve and train until the steps are done or a shutdown signal: the run
-/// then finishes its step and saves the adapter, and the server drains.
 async fn serve_train<B: Backend>(
     listener: tokio::net::TcpListener,
     engine: EngineHandle,
@@ -395,8 +387,6 @@ async fn serve_train<B: Backend>(
     Ok(())
 }
 
-/// One small image request, so the first client does not pay for kernel
-/// compilation.
 fn warmup(engine: &EngineHandle, processor: &archon_models::Processor) -> Result<()> {
     let image = RgbImage::new(224, 224, vec![127; 224 * 224 * 3])?;
     let messages = json!([{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "hi"}]}]);
@@ -409,7 +399,6 @@ fn warmup(engine: &EngineHandle, processor: &archon_models::Processor) -> Result
     Ok(())
 }
 
-/// Ctrl-C or SIGTERM starts a graceful shutdown; a second one exits at once.
 async fn shutdown_signal() {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
     tokio::select! {

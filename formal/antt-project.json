@@ -1,0 +1,10 @@
+{
+  "name": "archon",
+  "src": "src",
+  "mounts": {
+    "std": "../third_party/rattle/antt/lib",
+    "native": "../third_party/rattle/antt/lib/native",
+    "text": "../third_party/rattle/antt/lib/native-text"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

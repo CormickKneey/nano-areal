@@ -1,6 +1,3 @@
-//! Ports of the relevant v0.2 `scripts/test_battlegrounds.py` tests plus
-//! simulator / replay / render tests that are new in Rust.
-
 use std::collections::BTreeMap;
 
 use mini_skydive::baseline::greedy;
@@ -205,8 +202,6 @@ fn board_geometry_centering_and_commands() {
             Command::Wait { .. } => panic!("unexpected wait"),
         }
     }
-    // Anchors are calibrated at 16:10 and projected to the window's aspect
-    // (#24): exact at 16:10, offsets from the center contract by 0.9 at 16:9.
     let scaled = BoardGeometry::new(640.0, 360.0, 100.0, 50.0);
     assert_eq!(scaled.end_turn_button(), Point::new(617.1, 214.5));
     assert_eq!(executor::normalized_to_pixel(0.5, 2.0, &scaled), Point::new(420.0, 410.0));
@@ -314,7 +309,6 @@ fn end_turn(obs: &Observation) -> LegalAction {
     obs.actions.iter().find(|a| a.action_type == ActionType::EndTurn).unwrap().clone()
 }
 
-/// Plays one match; returns (placement, outcomes).
 fn play(game: &mut dyn Game, mut policy: impl FnMut(&Observation) -> LegalAction) -> (u8, Vec<StepOutcome>) {
     let mut outcomes = Vec::new();
     while let Some(obs) = game.observe().unwrap() {
@@ -371,8 +365,6 @@ fn simulator_actions_matter_for_placement() {
 
 #[test]
 fn sim_dry_run_agent_loop_and_rewards() {
-    // Mirrors the v0.2 dry-run agent: mock model output → strict parse →
-    // executor → simulator; rewards per step (seed 7, 2 turns).
     let mut game = sim(7, 2);
     let mut executor = DryRunExecutor::default();
     let (mut steps, mut deltas) = (Vec::new(), BTreeMap::new());

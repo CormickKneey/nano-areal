@@ -1,0 +1,649 @@
+[
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [],
+      "include": false,
+      "chunks": [
+        "Hello",
+        " world"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "Hello",
+        " world"
+      ],
+      "flush": "",
+      "hit": null,
+      "whole": {
+        "text": "Hello world",
+        "hit": null
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "</s>"
+      ],
+      "include": false,
+      "chunks": []
+    },
+    "output": {
+      "pushes": [],
+      "flush": "",
+      "hit": null,
+      "whole": {
+        "text": "",
+        "hit": null
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "</s>"
+      ],
+      "include": false,
+      "chunks": [
+        "",
+        ""
+      ]
+    },
+    "output": {
+      "pushes": [
+        "",
+        ""
+      ],
+      "flush": "",
+      "hit": null,
+      "whole": {
+        "text": "",
+        "hit": null
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        ""
+      ],
+      "include": false,
+      "chunks": [
+        "a",
+        "b"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "a",
+        "b"
+      ],
+      "flush": "",
+      "hit": null,
+      "whole": {
+        "text": "ab",
+        "hit": null
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "",
+        "END"
+      ],
+      "include": false,
+      "chunks": [
+        "fooEN",
+        "Dbar"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "foo",
+        ""
+      ],
+      "flush": "",
+      "hit": "END",
+      "whole": {
+        "text": "foo",
+        "hit": "END"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "</s>"
+      ],
+      "include": false,
+      "chunks": [
+        "Hello </",
+        "s> tail"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "Hello ",
+        ""
+      ],
+      "flush": "",
+      "hit": "</s>",
+      "whole": {
+        "text": "Hello ",
+        "hit": "</s>"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "</s>"
+      ],
+      "include": true,
+      "chunks": [
+        "Hello </",
+        "s> tail"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "Hello ",
+        "</s>"
+      ],
+      "flush": "",
+      "hit": "</s>",
+      "whole": {
+        "text": "Hello </s>",
+        "hit": "</s>"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "</s>"
+      ],
+      "include": false,
+      "chunks": [
+        "a<",
+        "/",
+        "s",
+        ">b"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "a",
+        "",
+        "",
+        ""
+      ],
+      "flush": "",
+      "hit": "</s>",
+      "whole": {
+        "text": "a",
+        "hit": "</s>"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "</s>"
+      ],
+      "include": false,
+      "chunks": [
+        "x</",
+        "y"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "x",
+        "</y"
+      ],
+      "flush": "",
+      "hit": null,
+      "whole": {
+        "text": "x</y",
+        "hit": null
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "</s>"
+      ],
+      "include": false,
+      "chunks": [
+        "abc</"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "abc"
+      ],
+      "flush": "</",
+      "hit": null,
+      "whole": {
+        "text": "abc</",
+        "hit": null
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "."
+      ],
+      "include": false,
+      "chunks": [
+        "a.",
+        "more",
+        "text"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "a",
+        "",
+        ""
+      ],
+      "flush": "",
+      "hit": ".",
+      "whole": {
+        "text": "a",
+        "hit": "."
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "STOP"
+      ],
+      "include": true,
+      "chunks": [
+        "STOP after"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "STOP"
+      ],
+      "flush": "",
+      "hit": "STOP",
+      "whole": {
+        "text": "STOP",
+        "hit": "STOP"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "STOP"
+      ],
+      "include": false,
+      "chunks": [
+        "STOP after"
+      ]
+    },
+    "output": {
+      "pushes": [
+        ""
+      ],
+      "flush": "",
+      "hit": "STOP",
+      "whole": {
+        "text": "",
+        "hit": "STOP"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "world",
+        "lo"
+      ],
+      "include": false,
+      "chunks": [
+        "hel",
+        "lo world"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "he",
+        "l"
+      ],
+      "flush": "",
+      "hit": "lo",
+      "whole": {
+        "text": "hel",
+        "hit": "lo"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "world",
+        "lo"
+      ],
+      "include": true,
+      "chunks": [
+        "hello world"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "hello"
+      ],
+      "flush": "",
+      "hit": "lo",
+      "whole": {
+        "text": "hello",
+        "hit": "lo"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "x"
+      ],
+      "include": false,
+      "chunks": [
+        "axbxc"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "a"
+      ],
+      "flush": "",
+      "hit": "x",
+      "whole": {
+        "text": "a",
+        "hit": "x"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "aab"
+      ],
+      "include": false,
+      "chunks": [
+        "aa",
+        "a",
+        "b"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "",
+        "a",
+        ""
+      ],
+      "flush": "",
+      "hit": "aab",
+      "whole": {
+        "text": "a",
+        "hit": "aab"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "<|im_end|>",
+        "<|endoftext|>"
+      ],
+      "include": false,
+      "chunks": [
+        "ok<|im",
+        "_e",
+        "nd|>junk"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "ok",
+        "",
+        ""
+      ],
+      "flush": "",
+      "hit": "<|im_end|>",
+      "whole": {
+        "text": "ok",
+        "hit": "<|im_end|>"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "<|im_end|>",
+        "<|endoftext|>"
+      ],
+      "include": true,
+      "chunks": [
+        "ok<|end",
+        "oftext|>"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "ok",
+        "<|endoftext|>"
+      ],
+      "flush": "",
+      "hit": "<|endoftext|>",
+      "whole": {
+        "text": "ok<|endoftext|>",
+        "hit": "<|endoftext|>"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "日本"
+      ],
+      "include": false,
+      "chunks": [
+        "今日",
+        "本です"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "今",
+        ""
+      ],
+      "flush": "",
+      "hit": "日本",
+      "whole": {
+        "text": "今",
+        "hit": "日本"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "é!"
+      ],
+      "include": true,
+      "chunks": [
+        "café",
+        "!x"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "caf",
+        "é!"
+      ],
+      "flush": "",
+      "hit": "é!",
+      "whole": {
+        "text": "café!",
+        "hit": "é!"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "\n\n"
+      ],
+      "include": false,
+      "chunks": [
+        "line\n",
+        "\nnext"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "line",
+        ""
+      ],
+      "flush": "",
+      "hit": "\n\n",
+      "whole": {
+        "text": "line",
+        "hit": "\n\n"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "b",
+        "abc"
+      ],
+      "include": false,
+      "chunks": [
+        "ab",
+        "c"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "a",
+        ""
+      ],
+      "flush": "",
+      "hit": "b",
+      "whole": {
+        "text": "",
+        "hit": "abc"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "b",
+        "abc"
+      ],
+      "include": false,
+      "chunks": [
+        "abc"
+      ]
+    },
+    "output": {
+      "pushes": [
+        ""
+      ],
+      "flush": "",
+      "hit": "abc",
+      "whole": {
+        "text": "",
+        "hit": "abc"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "ab",
+        "abc"
+      ],
+      "include": true,
+      "chunks": [
+        "xab",
+        "cd"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "xab",
+        ""
+      ],
+      "flush": "",
+      "hit": "ab",
+      "whole": {
+        "text": "xabc",
+        "hit": "abc"
+      }
+    }
+  },
+  {
+    "input": {
+      "fn": "stop",
+      "stops": [
+        "ab",
+        "abc"
+      ],
+      "include": true,
+      "chunks": [
+        "xabcd"
+      ]
+    },
+    "output": {
+      "pushes": [
+        "xabc"
+      ],
+      "flush": "",
+      "hit": "abc",
+      "whole": {
+        "text": "xabc",
+        "hit": "abc"
+      }
+    }
+  }
+]

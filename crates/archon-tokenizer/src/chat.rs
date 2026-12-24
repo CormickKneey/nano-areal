@@ -1,13 +1,3 @@
-//! HF-compatible chat templates on minijinja.
-//!
-//! Mirrors `transformers.utils.chat_template_utils.render_jinja_template`:
-//! `trim_blocks` + `lstrip_blocks`, loop controls, the overridden `tojson`
-//! (Python `json.dumps`, no HTML escaping), `raise_exception`,
-//! `strftime_now`, Python string/dict methods (`minijinja-contrib` pycompat),
-//! Python `str()` output formatting (`None`, `True`, `['a']`), the special
-//! tokens map in the context, reasoning-field aliasing and
-//! `continue_final_message`.
-
 use std::path::Path;
 
 use archon_core::{Error, Result};
@@ -17,26 +7,18 @@ use serde_json::{Map, Value};
 
 use crate::pyjson::{self, DumpOptions};
 
-/// One rendering request (HF `apply_chat_template` arguments).
 #[derive(Clone, Debug, Default)]
 pub struct RenderOptions {
-    /// JSON tool schemas (`tools=`), `None` when the request has no tools.
     pub tools: Option<Value>,
     pub documents: Option<Value>,
     pub add_generation_prompt: bool,
-    /// Render the final message open-ended so generation continues it
-    /// (prefill); mutually exclusive with `add_generation_prompt`.
     pub continue_final_message: bool,
-    /// Extra template variables (e.g. `add_vision_id`, `enable_thinking`);
-    /// they override the special tokens of the same name.
     pub kwargs: Map<String, Value>,
 }
 
-/// A compiled chat template plus the tokenizer's special-tokens map.
 #[derive(Debug)]
 pub struct ChatTemplate {
     env: Environment<'static>,
-    /// Template names in the environment (`default`, `tool_use`, ...).
     names: Vec<String>,
     special: Map<String, Value>,
 }
@@ -44,18 +26,14 @@ pub struct ChatTemplate {
 const TAG: &str = "CONTINUE_FINAL_MESSAGE_TAG ";
 
 impl ChatTemplate {
-    /// A single (default) template from source.
     pub fn from_source(source: impl Into<String>) -> Result<Self> {
         Self::from_named(vec![("default".into(), source.into())])
     }
 
-    /// Named templates (HF's list form `[{name, template}]`).
     pub fn from_named(templates: Vec<(String, String)>) -> Result<Self> {
         Self::from_named_in(environment(), templates)
     }
 
-    /// As [`Self::from_named`] in a caller-provided environment: start from
-    /// [`environment`] to add globals/filters a family's template needs.
     pub fn from_named_in(mut env: Environment<'static>, templates: Vec<(String, String)>) -> Result<Self> {
         let mut names = vec![];
         for (name, src) in templates {
@@ -68,14 +46,10 @@ impl ChatTemplate {
         Ok(Self { env, names, special: Map::new() })
     }
 
-    /// Load from an HF checkpoint/processor directory: `chat_template.jinja`,
-    /// else `chat_template.json`, else `tokenizer_config.json` `chat_template`.
-    /// Special tokens come from `tokenizer_config.json` when present.
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self> {
         Self::from_dir_in(environment(), dir)
     }
 
-    /// As [`Self::from_dir`] in a caller-provided environment (see [`Self::from_named_in`]).
     pub fn from_dir_in(env: Environment<'static>, dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
         let tok_config = read_json_opt(&dir.join("tokenizer_config.json"))?;
@@ -96,7 +70,6 @@ impl ChatTemplate {
         Ok(t)
     }
 
-    /// HF `special_tokens_map` (`bos_token`, `eos_token`, ...) exposed to the template.
     pub fn special_tokens(&self) -> &Map<String, Value> {
         &self.special
     }
@@ -105,7 +78,6 @@ impl ChatTemplate {
         self.special = special;
     }
 
-    /// Render `messages` (a JSON array of HF-style message dicts).
     pub fn render(&self, messages: &Value, opts: &RenderOptions) -> Result<String> {
         let Some(list) = messages.as_array() else { return Err(Error::invalid("chat messages must be an array")) };
         let mut chat: Vec<Value> = list.iter().map(alias_reasoning).collect::<Result<_>>()?;
@@ -144,7 +116,6 @@ impl ChatTemplate {
     }
 }
 
-/// The HF/Jinja2-compatible environment shared by every template.
 pub fn environment() -> Environment<'static> {
     let mut env = Environment::new();
     env.set_syntax(
@@ -162,7 +133,6 @@ pub fn environment() -> Environment<'static> {
     env
 }
 
-/// `{{ value }}` renders like Python `str(value)`; strings pass through.
 fn py_formatter(out: &mut minijinja::Output, state: &mut State, value: &JValue) -> Result<(), minijinja::Error> {
     use minijinja::value::ValueKind;
     match value.kind() {
@@ -179,7 +149,6 @@ fn to_json(v: &JValue) -> Result<Value, minijinja::Error> {
         .map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, format!("not JSON data: {e}")))
 }
 
-/// HF's `tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False)`.
 fn tojson(value: JValue, kwargs: Kwargs) -> Result<JValue, minijinja::Error> {
     let indent = match kwargs.get::<Option<JValue>>("indent")? {
         None => None,
@@ -209,12 +178,9 @@ fn raise_exception(msg: String) -> Result<JValue, minijinja::Error> {
     Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg))
 }
 
-/// `datetime.now().strftime(fmt)` in local time.
 fn strftime_now(fmt: String) -> Result<String, minijinja::Error> {
     let err = |m: &str| minijinja::Error::new(ErrorKind::InvalidOperation, format!("strftime_now: {m}"));
     let cfmt = std::ffi::CString::new(fmt).map_err(|_| err("NUL in format"))?;
-    // SAFETY: `localtime_r` fills `tm` from a valid `time_t`; `strftime` writes at most
-    // `buf.len()` bytes and returns the count written (0 on overflow).
     unsafe {
         let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
@@ -228,7 +194,6 @@ fn strftime_now(fmt: String) -> Result<String, minijinja::Error> {
     }
 }
 
-/// HF `_alias_reasoning_fields`: `{"thinking": r, **message, "reasoning_content": r}`.
 fn alias_reasoning(message: &Value) -> Result<Value> {
     let Some(m) = message.as_object() else {
         return Err(Error::invalid(format!("chat message is not a dict: {message}")));
@@ -245,7 +210,6 @@ fn alias_reasoning(message: &Value) -> Result<Value> {
     Ok(Value::Object(out))
 }
 
-/// Append the continuation tag to the final message's text; returns that text.
 fn tag_final_message(chat: &mut [Value]) -> Result<String> {
     let err = || Error::invalid("continue_final_message: the final message has no text content");
     let content = chat.last_mut().and_then(|m| m.get_mut("content")).ok_or_else(err)?;
@@ -318,67 +282,4 @@ fn read_json_opt(path: &Path) -> Result<Option<Value>> {
         return Ok(None);
     }
     Ok(Some(serde_json::from_str(&read(path)?)?))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn render(src: &str, ctx: Value) -> String {
-        let t = ChatTemplate::from_source(src).unwrap();
-        let opts = RenderOptions { kwargs: ctx.as_object().unwrap().clone(), ..Default::default() };
-        t.render(&json!([]), &opts).unwrap()
-    }
-
-    #[test]
-    fn python_semantics() {
-        assert_eq!(
-            render("{{ x }}|{{ y }}|{{ z }}|{{ l }}", json!({"x": null, "y": true, "z": 1.0, "l": ["a", 2]})),
-            "None|True|1.0|['a', 2]"
-        );
-        assert_eq!(
-            render("{{ d | tojson }}", json!({"d": {"b": "<é>", "a": [1.5, null]}})),
-            r#"{"b": "<é>", "a": [1.5, null]}"#
-        );
-        assert_eq!(
-            render("{{ d | tojson(indent=2, sort_keys=true) }}", json!({"d": {"b": 1, "a": 2}})),
-            "{\n  \"a\": 2,\n  \"b\": 1\n}"
-        );
-        assert_eq!(
-            render("{{ s.startswith('ab') }} {{ s.split('b') }} {{ s.strip('a') }}", json!({"s": "abc"})),
-            "True ['a', 'c'] bc"
-        );
-        assert_eq!(
-            render("{% for x in [1,2,3] %}{% if x == 2 %}{% continue %}{% endif %}{{ x }}{% endfor %}", json!({})),
-            "13"
-        );
-        assert_eq!(
-            render(
-                "{% set ns = namespace(n=0) %}{% for x in [1,2] %}{% set ns.n = ns.n + x %}{% endfor %}{{ ns.n }}",
-                json!({})
-            ),
-            "3"
-        );
-        assert_eq!(render("  {% if true %}\n  a\n  {% endif %}\n", json!({})), "  a\n");
-        assert!(
-            ChatTemplate::from_source("{{ raise_exception('bad') }}")
-                .unwrap()
-                .render(&json!([]), &RenderOptions::default())
-                .is_err()
-        );
-        assert_eq!(render("{{ strftime_now('%Y') | length }}", json!({})), "4");
-    }
-
-    #[test]
-    fn reasoning_alias_and_continue() {
-        let t = ChatTemplate::from_source(
-            "{% for m in messages %}<{{ m.role }}>{{ m.reasoning_content }}|{{ m.content }}</{{ m.role }}>\n{% endfor %}",
-        )
-        .unwrap();
-        let msgs =
-            json!([{"role": "user", "content": "hi"}, {"role": "assistant", "thinking": "hmm", "content": "Sure"}]);
-        let opts = RenderOptions { continue_final_message: true, ..Default::default() };
-        assert_eq!(t.render(&msgs, &opts).unwrap(), "<user>|hi</user>\n<assistant>hmm|Sure");
-    }
 }

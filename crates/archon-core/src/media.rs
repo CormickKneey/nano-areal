@@ -1,14 +1,6 @@
-//! Raw media and the preprocessing contract.
-//!
-//! Requests carry decoded [`Media`]; a family's [`MediaProcessor`] turns each
-//! item into model-ready [`MediaInput`]s (resize + normalize + patchify for
-//! vision). The engine only sees this trait, so a new family or a new
-//! preprocessing algorithm plugs in without touching the engine.
-
 use crate::model::{MediaInput, Modality};
 use crate::{Error, Result};
 
-/// Decoded 8-bit RGB image, row-major `(height, width, 3)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RgbImage {
     pub width: usize,
@@ -24,13 +16,11 @@ impl RgbImage {
         Ok(Self { width, height, data })
     }
 
-    /// `(height, width)`.
     pub fn hw(&self) -> (usize, usize) {
         (self.height, self.width)
     }
 }
 
-/// Decoded mono audio: samples in `[-1, 1]` at `sample_rate` Hz.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Audio {
     pub samples: Vec<f32>,
@@ -48,20 +38,11 @@ impl Audio {
         Ok(Self { samples, sample_rate })
     }
 
-    /// Duration in seconds.
     pub fn seconds(&self) -> f64 {
         self.samples.len() as f64 / self.sample_rate as f64
     }
 }
 
-/// A clip as decoded frames at a known source frame rate.
-///
-/// `fps` is the rate of `frames` (not a sampling target): a processor that
-/// samples (e.g. Qwen3-VL at 2 fps) selects among these frames and derives
-/// timestamps from it. Pre-sampled frames are passed with their effective rate.
-///
-/// `audio` is the clip's soundtrack, for families that interleave it with
-/// the frames (Qwen2.5-Omni `use_audio_in_video`); others reject it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Video {
     pub frames: Vec<RgbImage>,
@@ -81,14 +62,12 @@ impl Video {
         Ok(Self { frames, fps, audio: None })
     }
 
-    /// Attach the clip's soundtrack.
     pub fn with_audio(mut self, audio: Audio) -> Self {
         self.audio = Some(audio);
         self
     }
 }
 
-/// One raw media item of a request, in prompt order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Media {
     Image(RgbImage),
@@ -106,33 +85,20 @@ impl Media {
     }
 }
 
-/// Processor output for one media item.
-///
-/// A [`Video`] with a soundtrack processes into two items, the video then its
-/// audio with `soundtrack = true`; the family's prompt expander and layout
-/// interleave their placeholder runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProcessedMedia {
     pub input: MediaInput,
-    /// Presentation time in seconds of each temporal grid step (videos; empty
-    /// for images). Families that print timestamps into the prompt use these.
     pub times: Vec<f64>,
-    /// Audio item that is the soundtrack of the preceding video item.
     pub soundtrack: bool,
 }
 
 impl ProcessedMedia {
-    /// A standalone item (not a soundtrack).
     pub fn new(input: MediaInput, times: Vec<f64>) -> Self {
         Self { input, times, soundtrack: false }
     }
 }
 
-/// Turns raw media into model inputs. Implementations must be deterministic
-/// functions of `(config, media)`; conformance checks them bit-exactly against
-/// the HF processor of the family.
 pub trait MediaProcessor: Send + Sync {
-    /// Modalities this processor accepts.
     fn modalities(&self) -> &[Modality];
 
     fn process(&self, media: &Media) -> Result<ProcessedMedia>;

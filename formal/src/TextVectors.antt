@@ -1,0 +1,72 @@
+from Prim.Native.Char use Char
+from Prim.Native.String use String, ◌∷◌ as ◌∷ˢ◌, ◌++◌ as ◌++ˢ◌
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌, map
+from std.Option use Option, some, none
+from archon.Json use str, arr, obj, strs, boolean, opt, case
+from archon.Text use Matcher, State, new, fresh, push, flush, chars, concat
+
+pub implode : List Char → String
+implode [] = ""
+implode (c ∷ t) = c ∷ˢ implode t
+
+pub pushes : Matcher → State → List (List Char) → List String × State
+pushes m st [] = ([], st)
+pushes m st (c ∷ cs) =
+    let p = push m st c in
+    let r = pushes m p.1 cs in
+    (implode p.0 ∷ r.0, r.1)
+
+pub opt_map : Option (List Char) → Option String
+opt_map none = none
+opt_map (some s) = some (implode s)
+
+pub run : Matcher → List (List Char) → List String × String × Option String
+run m cs =
+    let r = pushes m fresh cs in
+    let f = flush r.1 in
+    (r.0, implode f.0, opt_map f.1.1)
+
+pub joined : List String → String
+joined [] = ""
+joined (s ∷ l) = s ++ˢ joined l
+
+pub scase : List String → Bool → List String → String
+scase stops include chunks =
+    let m = new (map chars stops) include in
+    let cs = map chars chunks in
+    let r = run m cs in
+    let w = run m (concat cs ∷ []) in
+    case (obj (("fn", str "stop") ∷ ("stops", strs stops) ∷ ("include", boolean include) ∷ ("chunks", strs chunks) ∷ []))
+        (obj (("pushes", strs r.0) ∷ ("flush", str r.1) ∷ ("hit", opt str r.2)
+            ∷ ("whole", obj (("text", str (joined w.0 ++ˢ w.1)) ∷ ("hit", opt str w.2) ∷ [])) ∷ []))
+
+pub text : String
+text = arr (
+    scase [] false ("Hello" ∷ " world" ∷ []) ∷
+    scase ("</s>" ∷ []) false [] ∷
+    scase ("</s>" ∷ []) false ("" ∷ "" ∷ []) ∷
+    scase ("" ∷ []) false ("a" ∷ "b" ∷ []) ∷
+    scase ("" ∷ "END" ∷ []) false ("fooEN" ∷ "Dbar" ∷ []) ∷
+    scase ("</s>" ∷ []) false ("Hello </" ∷ "s> tail" ∷ []) ∷
+    scase ("</s>" ∷ []) true ("Hello </" ∷ "s> tail" ∷ []) ∷
+    scase ("</s>" ∷ []) false ("a<" ∷ "/" ∷ "s" ∷ ">b" ∷ []) ∷
+    scase ("</s>" ∷ []) false ("x</" ∷ "y" ∷ []) ∷
+    scase ("</s>" ∷ []) false ("abc</" ∷ []) ∷
+    scase ("." ∷ []) false ("a." ∷ "more" ∷ "text" ∷ []) ∷
+    scase ("STOP" ∷ []) true ("STOP after" ∷ []) ∷
+    scase ("STOP" ∷ []) false ("STOP after" ∷ []) ∷
+    scase ("world" ∷ "lo" ∷ []) false ("hel" ∷ "lo world" ∷ []) ∷
+    scase ("world" ∷ "lo" ∷ []) true ("hello world" ∷ []) ∷
+    scase ("x" ∷ []) false ("axbxc" ∷ []) ∷
+    scase ("aab" ∷ []) false ("aa" ∷ "a" ∷ "b" ∷ []) ∷
+    scase ("<|im_end|>" ∷ "<|endoftext|>" ∷ []) false ("ok<|im" ∷ "_e" ∷ "nd|>junk" ∷ []) ∷
+    scase ("<|im_end|>" ∷ "<|endoftext|>" ∷ []) true ("ok<|end" ∷ "oftext|>" ∷ []) ∷
+    scase ("日本" ∷ []) false ("今日" ∷ "本です" ∷ []) ∷
+    scase ("é!" ∷ []) true ("café" ∷ "!x" ∷ []) ∷
+    scase ("\n\n" ∷ []) false ("line\n" ∷ "\nnext" ∷ []) ∷
+    scase ("b" ∷ "abc" ∷ []) false ("ab" ∷ "c" ∷ []) ∷
+    scase ("b" ∷ "abc" ∷ []) false ("abc" ∷ []) ∷
+    scase ("ab" ∷ "abc" ∷ []) true ("xab" ∷ "cd" ∷ []) ∷
+    scase ("ab" ∷ "abc" ∷ []) true ("xabcd" ∷ []) ∷
+    [])

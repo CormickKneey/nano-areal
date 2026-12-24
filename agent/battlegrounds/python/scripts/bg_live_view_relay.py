@@ -1,24 +1,4 @@
 #!/usr/bin/env python3
-"""Read-only ultra-low-latency Live View Relay + Cloudflare Tunnel URL publisher.
-
-Security boundary:
-  - Binds to `127.0.0.1` by default (never exposed directly on LAN; publish only
-    via a local Cloudflare Tunnel).
-  - Strictly READ-ONLY: serves ONLY `GET /stream.mjpg`, `GET /frame.jpg`,
-    `GET /health`, and CORS `OPTIONS` for those paths. Every other path returns
-    `404` and every other HTTP method (`POST`, `PUT`, `DELETE`, `PATCH`, etc.)
-    returns `405`.
-  - Single upstream fan-out fetcher polls the VM `/frame` endpoint once and
-    broadcasts frames to all connected viewers (capped at `--max-viewers`).
-  - Adaptive polling: polls at `--active-fps` (default 3.0 FPS) while viewers
-    are connected or `/frame.jpg` was hit within the last 10s; throttles down
-    to `--idle-fps` (default 0.25 FPS) when nobody is watching.
-  - Optional `--cloudflared` supervisor runs a quick tunnel, extracts the
-    `https://*.trycloudflare.com` URL from stderr, atomically writes
-    `<base_url>/stream.mjpg` to `--url-file`, auto-restarts with backoff on
-    exit, and clears `--url-file` on clean SIGINT/SIGTERM shutdown.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -78,7 +58,6 @@ _MAX_DRAIN_BYTES = 65536
 
 
 def extract_jpeg_from_response(resp: httpx.Response) -> bytes | None:
-    """Extract raw JPEG bytes from VM `/frame` (raw JPEG or JSON `image_b64`)."""
     raw = resp.content
     if not raw:
         return None
@@ -107,7 +86,6 @@ def extract_jpeg_from_response(resp: httpx.Response) -> bytes | None:
 
 
 def extract_trycloudflare_url(text: str) -> str | None:
-    """Extract the first `https://<subdom>.trycloudflare.com` URL from text."""
     if not text:
         return None
     match = TRYCLOUDFLARE_URL_RE.search(text)
@@ -117,7 +95,6 @@ def extract_trycloudflare_url(text: str) -> str | None:
 
 
 def detect_cloudflared_bin(explicit_bin: str | None = None) -> str:
-    """Locate the `cloudflared` executable."""
     if explicit_bin:
         cleaned = str(explicit_bin).strip()
         if cleaned:
@@ -142,7 +119,6 @@ def detect_cloudflared_bin(explicit_bin: str | None = None) -> str:
 
 
 def atomic_write_text(path: Path | str, content: str) -> Path:
-    """Atomically write UTF-8 text to `path` via temp file + fsync + replace."""
     dst = Path(path).expanduser()
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -165,7 +141,6 @@ def atomic_write_text(path: Path | str, content: str) -> Path:
 
 
 def write_stream_url_file(url_file: Path | str, base_url: str) -> str:
-    """Atomically write `<base_url>/stream.mjpg\\n` to `url_file`."""
     cleaned = base_url.strip().rstrip("/")
     stream_url = (
         cleaned if cleaned.endswith("/stream.mjpg") else f"{cleaned}/stream.mjpg"
@@ -175,14 +150,12 @@ def write_stream_url_file(url_file: Path | str, base_url: str) -> str:
 
 
 def clear_stream_url_file(url_file: Path | str) -> None:
-    """Atomically clear `url_file` (empty string) so viewers return to standby."""
     atomic_write_text(url_file, "")
 
 
 def build_supabase_realtime_ws_url(
     supabase_url: str, api_key: str
 ) -> tuple[str, str]:
-    """Build `(full_ws_url_with_apikey, redacted_ws_url)` for Supabase Realtime."""
     cleaned_url = str(supabase_url or "").strip()
     cleaned_key = str(api_key or "").strip()
     if not cleaned_url:
@@ -214,7 +187,6 @@ def prepare_broadcast_jpeg(
     quality: int = DEFAULT_BROADCAST_QUALITY,
     max_b64_bytes: int = MAX_BROADCAST_B64_BYTES,
 ) -> tuple[str, int, int]:
-    """Resize/re-encode JPEG for Realtime broadcast, enforcing `<= max_b64_bytes`."""
     from PIL import Image
 
     target_w = max(64, int(max_width))
@@ -246,8 +218,6 @@ def prepare_broadcast_jpeg(
 
 
 class FrameRelayHub:
-    """Single upstream `/frame` poller with adaptive FPS and multi-viewer fan-out."""
-
     def __init__(
         self,
         *,
@@ -347,7 +317,6 @@ class FrameRelayHub:
             self._supabase_status_fn = fn
 
     def set_supabase_demand(self, active_viewers: int, *, fps: float) -> None:
-        """Update VM polling demand from Supabase Realtime presence/ping viewers."""
         new_fps = max(0.0, float(fps)) if int(active_viewers) > 0 else 0.0
         with self._cond:
             prev_fps = self._supabase_demand_fps
@@ -357,7 +326,6 @@ class FrameRelayHub:
             self._wake_event.set()
 
     def acquire_viewer(self) -> bool:
-        """Reserve a concurrent `/stream.mjpg` slot, or return False if at cap."""
         with self._cond:
             if self._active_viewers >= self.max_viewers:
                 return False
@@ -375,7 +343,6 @@ class FrameRelayHub:
         self._wake_event.set()
 
     def fetch_once(self) -> bytes | None:
-        """Poll upstream VM `/frame` once and broadcast to waiting viewers."""
         try:
             resp = self._client.get(
                 f"{self.vm_url}/frame",
@@ -423,7 +390,6 @@ class FrameRelayHub:
     def get_latest_frame(
         self, *, wait_timeout_s: float = 1.5
     ) -> tuple[bytes, int, float] | None:
-        """Return `(jpeg_bytes, seq, age_seconds)` if fresh within stale threshold."""
         self.record_frame_request()
         deadline = time.monotonic() + max(0.0, float(wait_timeout_s))
         with self._cond:
@@ -442,7 +408,6 @@ class FrameRelayHub:
     def wait_for_next_frame(
         self, last_seq: int, *, timeout_s: float = 1.0
     ) -> tuple[bytes, int] | None:
-        """Wait for a fresh frame newer than `last_seq` (or `None` on timeout)."""
         deadline = time.monotonic() + max(0.05, float(timeout_s))
         with self._cond:
             while not self._stop_event.is_set():
@@ -457,7 +422,6 @@ class FrameRelayHub:
             return None
 
     def health_snapshot(self) -> dict[str, Any]:
-        """Build `/health` JSON payload (never includes keys or secrets)."""
         now = time.monotonic()
         with self._cond:
             has_frame = self._frame_bytes is not None
@@ -526,7 +490,6 @@ class FrameRelayHub:
                     break
                 cur_fps = self.current_poll_fps(now)
                 if cur_fps > prev_fps:
-                    # Immediately accelerate when local or Supabase viewers arrive.
                     fast_deadline = t0 + (1.0 / max(cur_fps, 1e-3))
                     if now >= fast_deadline:
                         break
@@ -566,8 +529,6 @@ class FrameRelayHub:
 
 
 class LiveViewRelayServer(ThreadingHTTPServer):
-    """Multi-threaded read-only HTTP server with daemon threads."""
-
     daemon_threads = True
     allow_reuse_address = True
 
@@ -581,8 +542,6 @@ class LiveViewRelayServer(ThreadingHTTPServer):
 
 
 class ReadOnlyLiveViewHandler(BaseHTTPRequestHandler):
-    """Strict read-only HTTP handler for `/stream.mjpg`, `/frame.jpg`, `/health`."""
-
     protocol_version = "HTTP/1.1"
     server: LiveViewRelayServer  # type: ignore[assignment]
 
@@ -766,8 +725,6 @@ class ReadOnlyLiveViewHandler(BaseHTTPRequestHandler):
 
 
 class CloudflaredSupervisor:
-    """Supervise `cloudflared tunnel --no-autoupdate --url <local_url>`."""
-
     def __init__(
         self,
         *,
@@ -928,8 +885,6 @@ class CloudflaredSupervisor:
 
 
 class SupabaseRealtimeVideoPublisher:
-    """Presence-gated Supabase Realtime Phoenix WebSocket video frame publisher."""
-
     def __init__(
         self,
         *,
@@ -1079,7 +1034,6 @@ class SupabaseRealtimeVideoPublisher:
                 pass
 
     def sync_demand(self, now: float | None = None) -> int:
-        """Prune expired viewer pings and sync VM polling demand on `self.hub`."""
         ts = time.monotonic() if now is None else float(now)
         with self._lock:
             connected = self._connected
@@ -1091,7 +1045,6 @@ class SupabaseRealtimeVideoPublisher:
     def handle_message(
         self, msg: dict[str, Any], *, now: float | None = None
     ) -> int:
-        """Process an incoming Phoenix message and return updated viewer count."""
         ts = time.monotonic() if now is None else float(now)
         event = str(msg.get("event") or "")
         payload = msg.get("payload")
@@ -1150,7 +1103,6 @@ class SupabaseRealtimeVideoPublisher:
         return viewers
 
     def status_snapshot(self, now: float | None = None) -> dict[str, Any]:
-        """Safe `/health` summary (never exposes keys, URLs, or secrets)."""
         ts = time.monotonic() if now is None else float(now)
         with self._lock:
             viewers = self._prune_and_count_locked(ts)
@@ -1425,7 +1377,6 @@ def create_relay_server(
     port: int = DEFAULT_PORT,
     hub: FrameRelayHub,
 ) -> LiveViewRelayServer:
-    """Create a configured `LiveViewRelayServer` bound to `(host, port)`."""
     return LiveViewRelayServer((host, int(port)), hub)
 
 

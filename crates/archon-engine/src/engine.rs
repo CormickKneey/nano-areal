@@ -1,5 +1,3 @@
-//! The synchronous engine: request queue, scheduler and step execution.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -18,88 +16,52 @@ use rayon::prelude::*;
 
 use crate::sampling::{SamplingParams, sample};
 
-/// Static facts about a loaded engine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineInfo {
     pub model_type: String,
     pub vocab_size: usize,
     pub eos: Vec<u32>,
-    /// Longest request (prompt + output tokens).
     pub max_model_len: usize,
     pub block_size: usize,
     pub num_blocks: usize,
 }
 
-/// Counters since start and current gauges.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EngineStats {
-    /// Forward steps run.
     pub steps: u64,
     pub running: usize,
     pub waiting: usize,
     pub kv_blocks_total: usize,
-    /// Blocks referenced by sequences (cached-but-unreferenced blocks are
-    /// available, so this is 0 when idle).
     pub kv_blocks_used: usize,
-    /// Blocks registered in the prefix cache (referenced or evictable).
     pub kv_blocks_cached: usize,
     pub prompt_tokens: u64,
-    /// Prompt tokens served from the prefix cache at first admission.
     pub cached_tokens: u64,
-    /// Tokens run through the model (prefill chunks, decodes, recompute).
     pub forward_tokens: u64,
     pub generated_tokens: u64,
     pub preemptions: u64,
-    /// Media items run through the encoder.
     pub media_encoded: u64,
-    /// Media items served from the encoder cache.
     pub encode_cache_hits: u64,
     pub encode_cache_bytes: usize,
-    /// Cumulative wall time per step phase.
     pub time: StepTimes,
-    /// Version of the adapter being served (0 = base model).
     pub policy_version: u64,
-    /// Adapter swaps ([`Engine::set_adapter`]).
     pub adapter_swaps: u64,
 }
 
-/// Cumulative engine-thread wall time (microseconds) per step phase.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StepTimes {
-    /// Scheduling and prefix-cache bookkeeping.
     pub schedule_us: u64,
-    /// Media encoding (graph build and evaluation).
     pub encode_us: u64,
-    /// Building the forward graph.
     pub build_us: u64,
-    /// Evaluating the forward graph and reading back the logits.
     pub eval_us: u64,
-    /// Sampling and committing results.
     pub sample_us: u64,
 }
 
-/// A continuous-batching engine over one model.
-///
-/// Each [`step`](Self::step) schedules a token budget across running
-/// requests (decodes first, then prefill chunks, then new admissions in
-/// arrival order), encodes the media the step's chunks reach, runs one packed
-/// forward over the paged KV pool and samples every request whose chunk
-/// reached its last token. Requests that do not fit the KV pool preempt the
-/// most recently admitted ones, which are recomputed later (from the prefix
-/// cache where their blocks survive).
-///
-/// Invariants (checked by `archon-conformance`'s engine suite): a request's
-/// output does not depend on which requests share its steps, how its prompt
-/// is chunked, prefix-cache hits or preemption (bit-exact on a
-/// batch-invariant backend); every KV block is released when no request
-/// holds it.
 pub struct Engine<B: Backend> {
     model: Arc<dyn Model<B>>,
     cfg: EngineConfig,
     store: PagedStore<B>,
     encoder: EncodeCache<B>,
     eos: Vec<u32>,
-    /// Media placeholder ids: never sampled.
     never: Vec<u32>,
     vocab: usize,
     max_model_len: usize,
@@ -113,25 +75,18 @@ pub struct Engine<B: Backend> {
 
 struct Seq<B: Backend> {
     id: RequestId,
-    /// Prompt then generated tokens; the last generated one is not in KV yet.
     tokens: Vec<u32>,
     prompt_len: usize,
     layout: SequenceLayout,
     media: Vec<MediaItem>,
     media_hashes: Vec<MediaHash>,
-    /// Embedding rows of each item.
     media_rows: Vec<usize>,
-    /// Token index after the item's last placeholder.
     media_end: Vec<usize>,
-    /// Encoder outputs pinned while their placeholders are being prefilled.
     embeds: Vec<Option<Arc<MediaEmbedding<B>>>>,
     root: BlockHash,
-    /// Block hash chain over the full blocks of `tokens` (prefix caching).
     hashes: Vec<BlockHash>,
     kv: Option<SeqId>,
-    /// Tokens in KV.
     computed: usize,
-    /// Prefix-cache hit at first admission.
     cached: Option<usize>,
     sampling: SamplingParams,
     seed: u64,
@@ -167,7 +122,6 @@ impl<B: Backend> Seq<B> {
     }
 }
 
-/// Media the step encodes, each content hash once.
 #[derive(Default)]
 struct EncodePlan {
     order: Vec<(MediaHash, Arc<MediaInput>)>,
@@ -187,18 +141,11 @@ impl EncodePlan {
 }
 
 struct Schedule {
-    /// `(running index, tokens)` in step order.
     plan: Vec<(usize, usize)>,
     encode: EncodePlan,
-    /// By running index (admissions are never preempted).
     preempted: Vec<bool>,
 }
 
-/// How far a chunk `start..start + n` of `s` may run under the encoder
-/// budget, and which of its media items the step must encode. Items pinned
-/// by the request, found in the encoder cache (pinned now) or already in
-/// `plan` are free; an item that would overflow `budget` cuts the chunk
-/// before its first placeholder unless the step encodes nothing else.
 fn media_cut<B: Backend>(
     s: &mut Seq<B>,
     cache: &mut EncodeCache<B>,
@@ -243,7 +190,6 @@ fn splitmix64(x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// The same error for every request of a failed step.
 fn replicate(e: &Error) -> Error {
     let msg = e.to_string();
     match e {
@@ -294,6 +240,7 @@ impl<B: Backend> Engine<B> {
         let never = [Modality::Image, Modality::Video, Modality::Audio]
             .into_iter()
             .filter_map(|m| spec.special.placeholder(m))
+            .filter(|_| !cfg.has(Flaw::SamplesPlaceholders))
             .collect();
         Ok(Self {
             eos,
@@ -346,15 +293,10 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    /// Requests queued or running.
     pub fn has_work(&self) -> bool {
         !self.waiting.is_empty() || !self.running.is_empty()
     }
 
-    /// Queue a request. Fails (and queues nothing) when `id` is live or the
-    /// request is invalid for the model: empty prompt, ids outside the vocab,
-    /// placeholders not matching `media`, bad sampling parameters, or
-    /// `prompt + max_tokens` beyond the model length.
     pub fn add_request(&mut self, id: RequestId, req: Request) -> Result<()> {
         if self.waiting.iter().chain(&self.running).any(|s| s.id == id) {
             return Err(Error::invalid(format!("request {id:?} is already live")));
@@ -419,8 +361,6 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
-    /// Drop a live request, releasing its KV blocks; returns its
-    /// [`FinishReason::Abort`] event, or `None` for an unknown id.
     pub fn abort(&mut self, id: RequestId) -> Option<Output> {
         let seq = if let Some(i) = self.waiting.iter().position(|s| s.id == id) {
             self.waiting.remove(i)?
@@ -429,31 +369,20 @@ impl<B: Backend> Engine<B> {
             self.running.remove(i)
         };
         if let Some(kv) = seq.kv {
-            // Live sequences are known to the store; nothing to recover otherwise.
             let _ = self.store.remove_seq(kv);
         }
         Some(Output { id, event: Event::Finished { reason: FinishReason::Abort, usage: seq.usage() } })
     }
 
-    /// Abort every live request.
     pub fn abort_all(&mut self) -> Vec<Output> {
         let ids: Vec<RequestId> = self.running.iter().chain(&self.waiting).map(|s| s.id).collect();
         ids.into_iter().filter_map(|id| self.abort(id)).collect()
     }
 
-    /// Version of the policy being served (0 = base model).
     pub fn policy_version(&self) -> u64 {
         self.policy_version
     }
 
-    /// Serve `adapter` (`None`: the base model) as policy `version` from the
-    /// next step on. The base weights are untouched. KV computed under the
-    /// previous policy is dropped: the prefix cache is reset and running
-    /// requests are recomputed (their tokens so far are kept), so every
-    /// later token is sampled from — and its logprob is exactly that of —
-    /// the new policy alone. Media encodings are kept (encoders take no
-    /// adapter). Fails (changing nothing) when `adapter` was built for
-    /// another site list.
     pub fn set_adapter(&mut self, adapter: Option<Arc<dyn Adapter<B>>>, version: u64) -> Result<()> {
         let sites = self.model.adapter_sites().len();
         if let Some(a) = &adapter
@@ -480,16 +409,11 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
-    /// Forget cached KV blocks and encoder outputs (e.g. after a weight
-    /// update).
     pub fn reset_caches(&mut self) {
         self.store.reset_prefix_cache();
         self.encoder.clear();
     }
 
-    /// Run one step and return its events. Request failures (a failed
-    /// forward, a request that cannot fit the pool) come back as
-    /// [`Event::Error`]; `Err` means the engine's own state is broken.
     pub fn step(&mut self) -> Result<Vec<Output>> {
         let mut out = Vec::new();
         let t0 = Instant::now();
@@ -618,10 +542,8 @@ impl<B: Backend> Engine<B> {
             let mut hit = PrefixHit::default();
             if self.cfg.prefix_caching {
                 s.extend_hashes(bs, with_media);
-                // Leave at least the last token to compute: it yields the logits.
                 let cap = ((s.tokens.len() - 1) / bs).min(s.hashes.len());
                 hit = self.store.prefix_hit(&s.hashes[..cap]);
-                // Wait for a running request that is computing our next block.
                 if hit.blocks < cap {
                     let next = s.hashes[hit.blocks];
                     let pending =
@@ -666,7 +588,6 @@ impl<B: Backend> Engine<B> {
         Ok(Schedule { plan, encode, preempted })
     }
 
-    /// Encode, forward and read back the logits rows of a scheduled step.
     fn run(&mut self, sched: &Schedule) -> Result<Vec<Option<Vec<f32>>>> {
         if !sched.encode.order.is_empty() {
             let t = Instant::now();
@@ -696,7 +617,6 @@ impl<B: Backend> Engine<B> {
             }
         }
 
-        // Each chunk's spans index a compact list of the embeddings it uses.
         let t_build = Instant::now();
         let running = &self.running;
         let mut layouts = Vec::with_capacity(sched.plan.len());
@@ -731,8 +651,6 @@ impl<B: Backend> Engine<B> {
             .collect();
         let seqs: Vec<SeqId> =
             sched.plan.iter().map(|&(i, _)| running[i].kv.expect("planned requests hold kv")).collect();
-        // Base-weight requests ride in the same forward with the adapter
-        // masked off on their rows.
         let base = |&(i, _): &(usize, usize)| running[i].weights == Weights::Base;
         let masked;
         let adapter: Option<&dyn Adapter<B>> = match self.adapter.as_deref() {
@@ -748,9 +666,6 @@ impl<B: Backend> Engine<B> {
         let t_eval = Instant::now();
         self.stats.time.build_us += (t_eval - t_build).as_micros() as u64;
 
-        // Every sampled row as one f32 matrix, evaluated with this step's KV
-        // writes and read back in one copy (a per-row cast would cost lazy
-        // backends one more device round trip per request).
         let vocab = self.vocab;
         let picked = logits
             .iter()
@@ -774,8 +689,6 @@ impl<B: Backend> Engine<B> {
         Ok(rows)
     }
 
-    /// Commit a step's progress: cache full blocks, release media no longer
-    /// needed, sample, and finish requests.
     fn advance(
         &mut self,
         sched: &Schedule,
@@ -801,7 +714,6 @@ impl<B: Backend> Engine<B> {
         let pick = |&(row, p, generated, rng): &(&[f32], &SamplingParams, usize, (u64, u64))| {
             sample(row, p, (eos, never), generated, rng)
         };
-        // Rows are independent; a draw depends only on its own row and stream.
         let mut picks = match jobs.len() {
             0 | 1 => jobs.iter().map(pick).collect::<Vec<_>>(),
             _ => jobs.par_iter().map(pick).collect(),

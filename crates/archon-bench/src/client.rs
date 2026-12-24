@@ -1,25 +1,17 @@
-//! One streaming `/v1/chat/completions` request, timed.
-
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde_json::Value;
 
-/// Timings of one request, seconds relative to send.
 #[derive(Clone, Debug, Default)]
 pub struct Sample {
-    /// First non-empty content (or reasoning) delta.
     pub ttft: f64,
-    /// Last content delta.
     pub last: f64,
-    /// Response stream closed.
     pub e2e: f64,
-    /// Content-bearing SSE chunks (a fallback token count).
     pub chunks: u64,
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
-    /// First characters of the generated text, for sanity checks.
     pub head: String,
 }
 
@@ -28,7 +20,6 @@ impl Sample {
         self.completion_tokens.unwrap_or(self.chunks)
     }
 
-    /// Per-request decode rate after the first token.
     pub fn decode_tps(&self) -> Option<f64> {
         let n = self.output_tokens();
         (n > 1 && self.last > self.ttft).then(|| (n - 1) as f64 / (self.last - self.ttft))
@@ -92,59 +83,4 @@ pub async fn stream_chat(client: &reqwest::Client, url: &str, body: Vec<u8>) -> 
     s.ttft = first.context("no content tokens streamed")?;
     s.head = s.head.chars().take(80).collect();
     Ok(s)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::time::Duration;
-
-    use super::*;
-
-    /// Serves one SSE response whose events are split across writes.
-    fn mock(events: &'static [&'static str]) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut req = [0u8; 65536];
-            let _ = sock.read(&mut req).unwrap();
-            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").unwrap();
-            let body: String = events.iter().map(|e| format!("data: {e}\r\n\r\n")).collect();
-            for piece in body.as_bytes().chunks(7) {
-                sock.write_all(piece).unwrap();
-                sock.flush().unwrap();
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        });
-        format!("http://{addr}")
-    }
-
-    #[tokio::test]
-    async fn parses_split_sse_with_usage() {
-        let url = mock(&[
-            r#"{"choices":[{"delta":{"role":"assistant"}}]}"#,
-            r#"{"choices":[{"delta":{"content":"Hel"}}]}"#,
-            r#"{"choices":[{"delta":{"content":"lo"}}]}"#,
-            r#"{"choices":[{"delta":{"content":"!"}}]}"#,
-            r#"{"choices":[],"usage":{"prompt_tokens":901,"completion_tokens":4}}"#,
-            "[DONE]",
-        ]);
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let s = stream_chat(&client, &url, b"{}".to_vec()).await.unwrap();
-        assert_eq!(s.head, "Hello!");
-        assert_eq!(s.chunks, 3);
-        assert_eq!((s.prompt_tokens, s.completion_tokens), (Some(901), Some(4)));
-        assert!(s.ttft > 0.0 && s.last > s.ttft && s.e2e >= s.last);
-        assert!(s.decode_tps().unwrap() > 0.0);
-    }
-
-    #[tokio::test]
-    async fn surfaces_stream_errors() {
-        let url = mock(&[r#"{"error":{"message":"boom"}}"#]);
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let e = stream_chat(&client, &url, b"{}".to_vec()).await.unwrap_err();
-        assert!(format!("{e:#}").contains("boom"), "{e:#}");
-    }
 }

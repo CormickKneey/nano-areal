@@ -6,10 +6,6 @@ use archon_core::{AttentionStore, AttnMask, Backend, Error, KvStore, Result, Seq
 
 use super::{Step, no_step, open_step, unknown};
 
-/// Contiguous per-sequence KV: each layer holds `(1, Hkv, len, D)` keys and
-/// values grown by concatenation; attention is one causal
-/// [`Backend::sdpa`] per sequence. Steps are staged and swapped in on
-/// commit.
 pub struct DenseStore<B: Backend> {
     layers: usize,
     next: u32,
@@ -26,7 +22,6 @@ struct Seq<B: Backend> {
 
 struct DenseStep<B: Backend> {
     step: Step,
-    /// `[sequence][layer]` keys/values including this step's rows.
     staged: Vec<Vec<Option<Kv<B>>>>,
 }
 
@@ -40,7 +35,6 @@ impl<B: Backend> DenseStore<B> {
     }
 }
 
-/// `(n, H, D)` rows -> `(1, H, n, D)`.
 fn heads_first<B: Backend>(t: &Tensor<B>, start: usize, n: usize, heads: usize, d: usize) -> Result<Tensor<B>> {
     t.slice(0, start, start + n)?.permute(&[1, 0, 2])?.reshape(&[1, heads, n, d])
 }

@@ -1,0 +1,210 @@
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, ap
+from std.Logic use ◌≢◌
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌, bit_xor
+from native.Nat use mod-lt, div-eq_of_lt, div-lt_iff_lt-mul, div-add-mod, mul-lt-mul_of_pos_right, mul-le-mul_left
+from native.Bits use bit_xor-div-two-pow, zero-bit_xor
+
+abbrev pub word : ℕ
+word = 4294967296
+
+abbrev pub M0 : ℕ
+M0 = 0xD2511F53
+
+abbrev pub M1 : ℕ
+M1 = 0xCD9E8D57
+
+abbrev pub W0 : ℕ
+W0 = 0x9E3779B9
+
+abbrev pub W1 : ℕ
+W1 = 0xBB67AE85
+
+abbrev pub Ctr : Type 0
+Ctr = ℕ × ℕ × ℕ × ℕ
+
+abbrev pub Key : Type 0
+Key = ℕ × ℕ
+
+pub xor : ℕ → ℕ → ℕ
+xor a b = bit_xor a b
+
+pub round : Ctr → Key → Ctr
+round c k =
+    let p0 = M0 * c.0 in
+    let p1 = M1 * c.2 in
+    (xor (xor (p1 / word) c.1) k.0, p1 % word, xor (xor (p0 / word) c.3) k.1, p0 % word)
+
+pub bump : Key → Key
+bump k = ((k.0 + W0) % word, (k.1 + W1) % word)
+
+pub rounds : ℕ → Ctr → Key → Ctr
+rounds zero c k = c
+rounds (suc n) c k = rounds n (round c (bump k)) (bump k)
+
+pub philox4x32_10 : Ctr → Key → Ctr
+philox4x32_10 c k = rounds 9 (round c k) k
+
+pub lo : ℕ → ℕ
+lo x = x % word
+
+pub hi : ℕ → ℕ
+hi x = (x / word) % word
+
+pub uniform_bits : ℕ → ℕ → ℕ
+uniform_bits seed draw =
+    let x = philox4x32_10 (lo draw, hi draw, 0, 0) (lo seed, hi seed) in
+    (x.0 * word + x.1) / 2048
+
+abbrev pub unit : ℕ
+unit = 9007199254740992
+
+pub kat_zero : philox4x32_10 (0, 0, 0, 0) (0, 0) ≡ (0x6627e8d5, 0xe169c58d, 0xbc57ac4c, 0x9b00dbd8)
+unfolding philox4x32_10 rounds round xor bump
+kat_zero = refl
+
+pub kat_ones : philox4x32_10 (0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff) (0xffffffff, 0xffffffff)
+    ≡ (0x408f276d, 0x41c83b0e, 0xa20bc7c6, 0x6d5451fd)
+unfolding philox4x32_10 rounds round xor bump
+kat_ones = refl
+
+pub kat_pi : philox4x32_10 (0x243f6a88, 0x85a308d3, 0x13198a2e, 0x03707344) (0xa4093822, 0x299f31d0)
+    ≡ (0xd16cfe09, 0x94fdcceb, 0x5001e420, 0x24126ea1)
+unfolding philox4x32_10 rounds round xor bump
+kat_pi = refl
+
+word-pow : 2 ^ 32 ≡ word
+word-pow = refl
+
+word-pos : 0 < word
+word-pos = grind_qf
+
+xor-word : (a b : ℕ) → a < word → b < word → xor a b < word
+unfolding xor
+xor-word a b ha hb =
+    let e = bit_xor-div-two-pow 32 a b in
+    let la : a < 2 ^ 32 = grind_qf (ha, word-pow) in
+    let lb : b < 2 ^ 32 = grind_qf (hb, word-pow) in
+    let za : a / 2 ^ 32 ≡ 0 = div-eq_of_lt la in
+    let zb : b / 2 ^ 32 ≡ 0 = div-eq_of_lt lb in
+    let z : bit_xor a b / word ≡ 0 = grind_qf (e, za, zb, zero-bit_xor 0, word-pow) in
+    grind_qf (div-add-mod (bit_xor a b) word, mod-lt (bit_xor a b) word-pos, z)
+
+high-word : (m c : ℕ) → m < word → c < word → m * c / word < word
+high-word m c hm hc =
+    let le : m * c ≤ m * word = mul-le-mul_left m (grind_qf hc) in
+    let lt : m * word < word * word = mul-lt-mul_of_pos_right hm word-pos in
+    let t : m * c < word * word = grind_qf (le, lt) in
+    (div-lt_iff_lt-mul word-pos).1 t
+
+pub Words : Ctr → Type 0
+Words c = (c.0 < word) × (c.1 < word) × (c.2 < word) × (c.3 < word)
+
+round-words : (c : Ctr) (k : Key) → Words c → k.0 < word → k.1 < word → Words (round c k)
+unfolding round Words
+round-words c k w h0 h1 =
+    let m0 : M0 < word = grind_qf in
+    let m1 : M1 < word = grind_qf in
+    (xor-word (xor (M1 * c.2 / word) c.1) k.0 (xor-word (M1 * c.2 / word) c.1 (high-word M1 c.2 m1 w.2) w.1) h0,
+     mod-lt (M1 * c.2) word-pos,
+     xor-word (xor (M0 * c.0 / word) c.3) k.1 (xor-word (M0 * c.0 / word) c.3 (high-word M0 c.0 m0 w.0) w.3) h1,
+     mod-lt (M0 * c.0) word-pos)
+
+rounds-words : (n : ℕ) (c : Ctr) (k : Key) → Words c → Words (rounds n c k)
+unfolding rounds bump
+rounds-words zero c k w = w
+rounds-words (suc n) c k w =
+    rounds-words n (round c (bump k)) (bump k)
+        (round-words c (bump k) w (mod-lt (k.0 + W0) word-pos) (mod-lt (k.1 + W1) word-pos))
+
+pub philox_words : (c : Ctr) (k : Key) → Words c → k.0 < word → k.1 < word → Words (philox4x32_10 c k)
+unfolding philox4x32_10
+philox_words c k w h0 h1 = rounds-words 9 (round c k) k (round-words c k w h0 h1)
+
+pub uniform_below_one : (seed draw : ℕ) → uniform_bits seed draw < unit
+unfolding uniform_bits lo hi Words
+uniform_below_one seed draw =
+    let w = philox_words (draw % word, draw / word % word, 0, 0) (seed % word, seed / word % word)
+        (mod-lt draw word-pos, mod-lt (draw / word) word-pos, word-pos, word-pos)
+        (mod-lt seed word-pos) (mod-lt (seed / word) word-pos) in
+    let x = philox4x32_10 (draw % word, draw / word % word, 0, 0) (seed % word, seed / word % word) in
+    let h0 : x.0 ≤ word - 1 = grind_qf (w.0) in
+    let m : word * x.0 ≤ word * (word - 1) = mul-le-mul_left word h0 in
+    let top : x.0 * word + x.1 < unit * 2048 = grind_qf (w.1, m) in
+    let pos : 0 < 2048 = grind_qf in
+    (div-lt_iff_lt-mul pos).1 top
+
+pub record Row : Type 0 where
+  pub seed : ℕ
+  pub generated : ℕ
+
+pub draw : Row → ℕ
+draw r = uniform_bits r.seed r.generated
+
+pub by_tokens : ℕ → Row → ℕ
+by_tokens k r = r.generated
+
+pub by_slot : ℕ → Row → ℕ
+by_slot k r = k
+
+unfoldable pub batch_from : (ℕ → Row → ℕ) → ℕ → List Row → List ℕ
+batch_from idx k [] = []
+batch_from idx k (r ∷ rs) = uniform_bits r.seed (idx k r) ∷ batch_from idx (suc k) rs
+
+pub batch : (ℕ → Row → ℕ) → List Row → List ℕ
+batch idx rows = batch_from idx 0 rows
+
+unfoldable pub draws : List Row → List ℕ
+draws [] = []
+draws (r ∷ rs) = draw r ∷ draws rs
+
+unfoldable pub at : {A : Type 0} → List A → ℕ → Option A
+at [] k = none
+at (x ∷ xs) zero = some x
+at (x ∷ xs) (suc k) = at xs k
+
+by_tokens-from : (k : ℕ) (rows : List Row) → batch_from by_tokens k rows ≡ draws rows
+unfolding by_tokens draw draws batch_from
+by_tokens-from k [] = refl
+by_tokens-from k (r ∷ rs) = ap (λ t. uniform_bits r.seed r.generated ∷ t) (by_tokens-from (suc k) rs)
+
+pub batch_is_per_row : (rows : List Row) → batch by_tokens rows ≡ draws rows
+unfolding batch
+batch_is_per_row rows = by_tokens-from 0 rows
+
+pub draws-at : (rows : List Row) (i : ℕ) (r : Row) → at rows i ≡ some r → at (draws rows) i ≡ some (draw r)
+unfolding at draw draws
+draws-at [] i r h = absurd (grind_qf h)
+draws-at (x ∷ xs) zero r h = ap (λ y. some (draw y)) (grind_qf h)
+draws-at (x ∷ xs) (suc i) r h = draws-at xs i r h
+
+pub draws-append : (a b : List Row) → draws (a ++ b) ≡ draws a ++ draws b
+unfolding draws
+draws-append [] b = refl
+draws-append (x ∷ xs) b = ap (λ t. draw x ∷ t) (draws-append xs b)
+
+pub draw_independent_of_position :
+    (b₁ b₂ : List Row) (i j : ℕ) (r : Row) → at b₁ i ≡ some r → at b₂ j ≡ some r
+      → at (batch by_tokens b₁) i ≡ at (batch by_tokens b₂) j
+draw_independent_of_position b₁ b₂ i j r h₁ h₂ =
+    let e₁ = batch_is_per_row b₁ in
+    let e₂ = batch_is_per_row b₂ in
+    grind_qf (e₁, e₂, draws-at b₁ i r h₁, draws-at b₂ j r h₂)
+
+pub draw_independent_of_composition :
+    (a b : List Row) → batch by_tokens (a ++ b) ≡ batch by_tokens a ++ batch by_tokens b
+draw_independent_of_composition a b =
+    grind_qf (batch_is_per_row (a ++ b), batch_is_per_row a, batch_is_per_row b, draws-append a b)
+
+pub draw_keyed_by_seed_and_count :
+    (r : Row) (b : List Row) (i : ℕ) → at b i ≡ some r → at (batch by_tokens b) i ≡ some (uniform_bits r.seed r.generated)
+unfolding draw
+draw_keyed_by_seed_and_count r b i h = grind_qf (batch_is_per_row b, draws-at b i r h)
+
+pub origin : Row
+origin = record { seed = 0; generated = 0 }
+
+pub slot_keyed_depends_on_position : at (batch by_slot (origin ∷ [])) 0 ≢ at (batch by_slot (origin ∷ origin ∷ [])) 1
+unfolding batch batch_from at by_slot origin uniform_bits philox4x32_10 rounds round xor bump lo hi
+slot_keyed_depends_on_position e = grind_qf e

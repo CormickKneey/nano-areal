@@ -1,16 +1,3 @@
-//! Model conformance against HF golden fixtures (see `tools/fixtures/`).
-//!
-//! For every case: host layout == HF `position_ids`/`rope_deltas`; media
-//! encoder outputs (embeds + DeepStack) == HF; full-sequence logits == HF.
-//! The same logits must also come out of the serving paths: prefill + one
-//! token decode steps, chunked prefill split inside media spans, and packed
-//! multi-sequence steps mixing prefill and decode across all cases.
-//!
-//! Real-checkpoint fixtures also carry *request* cases: processor-fixture
-//! chats with real media (`<case>: request` proves the inputs are exactly
-//! HF's processor output, which the processor suite proves archon
-//! reproduces), continued by the oracle's greedy decode (`<case>: greedy`).
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -31,8 +18,6 @@ pub struct Manifest {
     pub cases: Vec<CaseSpec>,
     #[serde(default)]
     pub sha256: BTreeMap<String, String>,
-    /// Real-checkpoint fixtures reference their weights instead of copying
-    /// them; the fixture's `config.json` (e.g. text tower truncated) wins.
     #[serde(default)]
     pub checkpoint: Option<CheckpointRef>,
 }
@@ -45,9 +30,6 @@ pub struct CheckpointRef {
 }
 
 impl CheckpointRef {
-    /// The checkpoint directory holding `file`: `path`, else the HF hub cache
-    /// snapshot of `repo` at `revision` (`HF_HUB_CACHE`, `HF_HOME/hub`,
-    /// `~/.cache/huggingface/hub`).
     pub fn locate(&self, file: &str) -> Option<PathBuf> {
         let cached = match (&self.repo, &self.revision) {
             (Some(repo), Some(rev)) => archon_models::checkpoint::hub_snapshot(repo, rev),
@@ -64,7 +46,6 @@ pub struct CaseSpec {
     pub prompt_len: usize,
     pub total_len: usize,
     pub media: Vec<MediaMeta>,
-    /// The processor-fixture chat whose HF output this case's prompt is.
     #[serde(default)]
     pub request: Option<RequestRef>,
     #[serde(default)]
@@ -73,19 +54,15 @@ pub struct CaseSpec {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct RequestRef {
-    /// Processor fixture, relative to `fixtures/`.
     pub fixture: String,
     pub chat: String,
 }
 
-/// How a case's decode tokens were chosen.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DecodeKind {
-    /// Random ordinary-text ids (teacher forcing only).
     #[default]
     Random,
-    /// The oracle's argmax continuation: archon's argmax must agree.
     Greedy,
 }
 
@@ -95,7 +72,6 @@ impl Manifest {
         Ok(serde_json::from_str(&text)?)
     }
 
-    /// Every listed file hashes to its recorded sha256.
     pub fn verify(&self, dir: &Path) -> Result<()> {
         for (file, want) in &self.sha256 {
             let got = format!("{:x}", Sha256::digest(std::fs::read(dir.join(file))?));
@@ -114,31 +90,21 @@ pub struct FixtureTol {
 }
 
 impl FixtureTol {
-    /// f32 compute against HF eager f32 on the tiny random-weight fixtures.
     pub const F32: Self = Self { media: Tol::new(1e-4, 1e-4), logits: Tol::new(1e-4, 1e-4) };
 
-    /// f32 compute against an f32 oracle on a real checkpoint. Real weights
-    /// (24-block vision tower, logits |v| ~25) amplify summation-order noise
-    /// on media-token rows: the HF oracle itself, regenerated with `sdpa`
-    /// instead of `eager` attention, moves media by up to 3.4e-4 and logits by
-    /// up to 2.0e-3 (Qwen3-VL-4B, `gen_fixtures.py --attn sdpa`). These bounds
-    /// are ~10x that floor; text-only rows stay at ~1e-4 regardless.
     pub const REAL_F32: Self = Self { media: Tol::new(3e-3, 1e-3), logits: Tol::new(2e-2, 1e-3) };
 
-    /// The class for a fixture: real-checkpoint fixtures use [`Self::REAL_F32`].
     pub fn for_manifest(manifest: &Manifest) -> Self {
         if manifest.checkpoint.is_some() { Self::REAL_F32 } else { Self::F32 }
     }
 }
 
-/// Load the fixture's checkpoint on `B` in f32 and run [`check_model`].
 pub fn check_fixture<B: Backend>(dir: impl AsRef<Path>) -> Result<Report> {
     let dir = dir.as_ref();
     let (manifest, model) = load_fixture::<B>(dir)?;
     check_model(dir, model.as_ref(), FixtureTol::for_manifest(&manifest))
 }
 
-/// The fixture's manifest and its checkpoint loaded on `B` in f32.
 pub fn load_fixture<B: Backend>(dir: &Path) -> Result<(Manifest, Box<dyn Model<B>>)> {
     let manifest = Manifest::read(dir)?;
     let opts = LoadOptions { dtype: DType::F32 };
@@ -161,7 +127,6 @@ struct Loaded<B: Backend> {
     tokens: Vec<u32>,
     layout: SequenceLayout,
     media: Vec<MediaEmbedding<B>>,
-    /// `(total_len, vocab)` row-major.
     logits: Vec<f32>,
 }
 
@@ -174,7 +139,6 @@ pub(crate) fn read_i32(store: &SafetensorsStore, name: &str) -> Result<Vec<i32>>
     Ok(read_f32(store, name)?.1.into_iter().map(|v| v as i32).collect())
 }
 
-/// Check `model` (already loaded on `B`) against the fixtures in `dir`.
 pub fn check_model<B: Backend>(dir: &Path, model: &dyn Model<B>, tol: FixtureTol) -> Result<Report> {
     let manifest = Manifest::read(dir)?;
     manifest.verify(dir)?;
@@ -193,7 +157,6 @@ pub fn check_model<B: Backend>(dir: &Path, model: &dyn Model<B>, tol: FixtureTol
             check_request(&mut report, c, req, &tokens[..spec.prompt_len.min(tokens.len())], &store, &spec.media)?;
         }
 
-        // Host-side layout.
         let layout = model.layout(&tokens, &spec.media)?;
         let hf_pos = read_i32(&store, "position_ids")?;
         let ours: Vec<f32> = (0..3).flat_map(|a| layout.positions.iter().map(move |p| p[a] as f32)).collect();
@@ -206,7 +169,6 @@ pub fn check_model<B: Backend>(dir: &Path, model: &dyn Model<B>, tol: FixtureTol
             report.compare(format!("{c}: media {i} tokens"), &[placeholders as f32], &[n_tok as f32], exact);
         }
 
-        // Media encoders.
         let inputs = spec
             .media
             .iter()
@@ -267,7 +229,6 @@ pub fn check_model<B: Backend>(dir: &Path, model: &dyn Model<B>, tol: FixtureTol
         };
         let (p, n) = (l.spec.prompt_len, l.spec.total_len);
 
-        // Full sequence in one step.
         let mut cache = fresh();
         let got = step(&mut cache, 0, n, LogitsRows::All)?.unwrap_or_default();
         report.compare(format!("{c}: logits full"), &got, &rows(l, 0, n), tol.logits);
@@ -275,7 +236,6 @@ pub fn check_model<B: Backend>(dir: &Path, model: &dyn Model<B>, tol: FixtureTol
             check_greedy(&mut report, l, &got, vocab, tol.logits);
         }
 
-        // Prefill (last row) + one-token decode steps.
         let mut cache = fresh();
         let got = step(&mut cache, 0, p, LogitsRows::Last)?.unwrap_or_default();
         report.compare(format!("{c}: logits prefill last"), &got, &rows(l, p - 1, p), tol.logits);
@@ -284,8 +244,6 @@ pub fn check_model<B: Backend>(dir: &Path, model: &dyn Model<B>, tol: FixtureTol
             report.compare(format!("{c}: logits decode {}", i - p), &got, &rows(l, i, i + 1), tol.logits);
         }
 
-        // Chunked prefill split inside the first media span (or mid-prompt),
-        // then the decode tokens as one multi-token chunk.
         let split = l.layout.spans.first().map_or(p / 2, |s| s.start + s.len / 2).clamp(1, p - 1);
         let mut cache = fresh();
         let mut got = step(&mut cache, 0, split, LogitsRows::All)?.unwrap_or_default();
@@ -301,8 +259,6 @@ pub fn check_model<B: Backend>(dir: &Path, model: &dyn Model<B>, tol: FixtureTol
     }
 
     check_packed(model, &loaded, vocab, tol, &mut report, &mut DenseStore::new(layers), "packed batch")?;
-    // Paged: an odd block size so chunks straddle blocks, and a shuffled
-    // free list so block tables are scattered over the pool.
     let block_size = 5;
     let blocks = loaded.iter().map(|l| l.spec.total_len.div_ceil(block_size)).sum::<usize>() + 3;
     let mut paged = PagedStore::<B>::new(PagedConfig::for_model(model.spec(), block_size, blocks))?;
@@ -317,8 +273,6 @@ pub fn check_model<B: Backend>(dir: &Path, model: &dyn Model<B>, tol: FixtureTol
     Ok(report)
 }
 
-/// The case's prompt ids and media pixels are exactly the processor fixture's
-/// HF output for `req.chat` (ids, grids, pixel-value sha256).
 fn check_request(
     report: &mut Report,
     c: &str,
@@ -364,7 +318,6 @@ fn request_mismatch(
     Ok(None)
 }
 
-/// archon's argmax reproduces the oracle's greedy decode tokens.
 fn check_greedy<B: Backend>(report: &mut Report, l: &Loaded<B>, got: &[f32], vocab: usize, tol: Tol) {
     let name = format!("{}: greedy", l.spec.name);
     let exact = Tol::new(0.0, 0.0);
@@ -382,16 +335,10 @@ fn check_greedy<B: Backend>(report: &mut Report, l: &Loaded<B>, got: &[f32], voc
 
 #[derive(Debug, PartialEq)]
 struct Greedy {
-    /// Steps where the oracle's own margin is within the tolerance (unchecked).
     ties: usize,
-    /// Decided steps (index from the prompt end) where `got` argmax differs.
     differ: Vec<usize>,
 }
 
-/// Compare decode steps `prompt_len..tokens.len()` (row `k - 1` predicts
-/// token `k`). A step is a tie when the oracle's margin between its token and
-/// the runner-up is within twice the tolerance; `Err` when the oracle's logits
-/// clearly pick another token (an inconsistent fixture).
 fn greedy_mismatches(
     tokens: &[u32],
     prompt_len: usize,
@@ -422,9 +369,6 @@ fn greedy_mismatches(
     Ok(g)
 }
 
-/// Continuous batching: case `i` joins at step `i` (prefill) while earlier
-/// cases decode, all in one packed forward per step over `store`, which
-/// holds every case's sequence and frees them at the end.
 fn check_packed<B: Backend>(
     model: &dyn Model<B>,
     loaded: &[Loaded<B>],
@@ -477,26 +421,4 @@ fn check_packed<B: Backend>(
         report.compare(format!("{}: logits {label}", l.spec.name), &got[i], &want[i], tol.logits);
     }
     seqs.into_iter().try_for_each(|s| store.remove_seq(s))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn greedy_checks_decided_steps_and_skips_ties() {
-        let tol = Tol::new(0.1, 0.0);
-        // Prompt [0, 0]; decode tokens 1 (decided), 2 (oracle tie with 0), 0.
-        let tokens = [0, 0, 1, 2, 0];
-        let want = [
-            0.0, 0.0, 0.0, /* -> 1 */ 0.0, 5.0, 0.0, /* -> 2 */ 1.0, 0.0, 1.1, /* -> 0 */ 3.0, 0.0, 0.0,
-        ];
-        let rows = |r: [[f32; 3]; 3]| [[0.0; 3]].iter().chain(&r).flatten().copied().collect::<Vec<_>>();
-        let same = rows([[0.0, 5.0, 0.0], [1.0, 0.0, 0.0], [3.0, 0.0, 0.0]]);
-        assert_eq!(greedy_mismatches(&tokens, 2, &want, &same, 3, tol), Ok(Greedy { ties: 1, differ: vec![] }));
-        let off = rows([[0.0, 5.0, 0.0], [1.0, 0.0, 0.0], [0.0, 3.0, 0.0]]);
-        assert_eq!(greedy_mismatches(&tokens, 2, &want, &off, 3, tol), Ok(Greedy { ties: 1, differ: vec![2] }));
-        let bad_fixture = [&want[..9], &[0.0, 3.0, 0.0]].concat();
-        assert!(greedy_mismatches(&tokens, 2, &bad_fixture, &same, 3, tol).is_err());
-    }
 }

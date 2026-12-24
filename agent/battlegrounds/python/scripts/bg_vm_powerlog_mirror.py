@@ -1,27 +1,4 @@
 #!/usr/bin/env python3
-"""Host-side SSH daemon mirroring UTM VM Hearthstone Power.log in real time.
-
-Continuously watches the newest `Hearthstone_<timestamp>/Power.log` inside a
-macOS UTM VM (e.g. `x@192.168.64.2:/Applications/Hearthstone/Logs`) and streams
-it into `<local-logs-dir>/<Hearthstone_timestamp>/Power.log`, preserving the
-exact subdirectory layout expected by `discover_default_power_log()` and
-`PowerLogTailer`.
-
-Features:
-  - Automatic detection of newer `Hearthstone_<timestamp>/Power.log` directories
-    when Hearthstone restarts inside the VM, switching seamlessly.
-  - Byte-exact resume (`tail -c +<local_size+1> -f`) after transient SSH drops
-    so no Power.log lines are duplicated or lost.
-  - Immediate flush on every received chunk for low-latency Battlegrounds RL.
-  - Exponential-backoff SSH reconnect and clean SIGINT/SIGTERM shutdown.
-
-Example:
-  ./scripts/bg_vm_powerlog_mirror.py \
-      --ssh-target x@192.168.64.2 \
-      --remote-logs-dir /Applications/Hearthstone/Logs \
-      --local-logs-dir /Volumes/workspace/bg-rl-live/vm-logs
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -54,8 +31,6 @@ _SAFE_SUBDIR_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 @dataclass(frozen=True)
 class RemotePowerLogEntry:
-    """Metadata for a discovered `Power.log` inside the remote VM."""
-
     remote_path: str
     subdir_name: str | None
     mtime: float
@@ -63,7 +38,6 @@ class RemotePowerLogEntry:
 
 
 def parse_hearthstone_dir_timestamp(name: str) -> tuple[int, ...]:
-    """Parse numeric timestamp components from `Hearthstone_YYYY_MM_DD_HH_MM_SS`."""
     match = _HS_DIR_RE.match(name.strip())
     if not match:
         return ()
@@ -72,7 +46,6 @@ def parse_hearthstone_dir_timestamp(name: str) -> tuple[int, ...]:
 
 
 def select_newest_hearthstone_dir(dir_names: Sequence[str]) -> str | None:
-    """Return the newest valid `Hearthstone_*` directory name from a list."""
     valid: list[str] = []
     for raw in dir_names:
         name = raw.strip().rstrip("/")
@@ -93,12 +66,6 @@ def select_newest_hearthstone_dir(dir_names: Sequence[str]) -> str | None:
 
 
 def build_remote_probe_command(remote_logs_dir: str) -> str:
-    """Build a zsh/sh-safe remote command listing candidate Power.log files.
-
-    Uses `find` (no shell glob expansion) so missing directories or zero matches
-    always return empty stdout with exit code 0 on zsh, bash, and POSIX sh.
-    Outputs one line per discovered file: `<mtime_epoch> <size_bytes> <full_path>`.
-    """
     quoted_dir = shlex.quote(remote_logs_dir.rstrip("/") or "/")
     return (
         f"REMOTE_DIR={quoted_dir}; "
@@ -113,7 +80,6 @@ def build_remote_probe_command(remote_logs_dir: str) -> str:
 
 
 def build_remote_tail_command(remote_path: str, start_byte: int = 1) -> str:
-    """Build a remote `tail -c +<start_byte> -f` command for streaming bytes."""
     offset = max(1, int(start_byte))
     return f"tail -c +{offset} -f {shlex.quote(remote_path)}"
 
@@ -122,7 +88,6 @@ def parse_remote_probe_output(
     stdout: str,
     remote_logs_dir: str,
 ) -> list[RemotePowerLogEntry]:
-    """Parse `<mtime> <size> <path>` probe output into validated entries."""
     norm_base = posixpath.normpath(remote_logs_dir.strip() or "/")
     entries: list[RemotePowerLogEntry] = []
     seen: set[str] = set()
@@ -180,7 +145,6 @@ def parse_remote_probe_output(
 def select_newest_remote_power_log(
     entries: Sequence[RemotePowerLogEntry],
 ) -> RemotePowerLogEntry | None:
-    """Select the newest remote Power.log entry by mtime, timestamp dir, then name."""
     if not entries:
         return None
     ranked = sorted(
@@ -200,7 +164,6 @@ def local_mirror_path_for(
     local_logs_dir: Path | str,
     entry: RemotePowerLogEntry,
 ) -> Path:
-    """Resolve the local mirror path preserving `<Hearthstone_timestamp>/Power.log`."""
     base = Path(local_logs_dir).expanduser().resolve()
     if entry.subdir_name is None:
         target = (base / "Power.log").resolve()
@@ -222,13 +185,6 @@ def local_mirror_path_for(
 
 
 def compute_resume_offset(local_path: Path, remote_size: int) -> tuple[int, bool]:
-    """Compute 1-indexed byte offset for `tail -c +N` and whether to truncate local.
-
-    Returns `(start_byte, should_truncate)`:
-      - New local file -> `(1, False)`
-      - Existing local file <= remote_size -> `(local_size + 1, False)` (resume)
-      - Existing local file > remote_size -> `(1, True)` (remote file recreated)
-    """
     if not local_path.is_file():
         return 1, False
     local_size = local_path.stat().st_size
@@ -257,7 +213,6 @@ def build_ssh_base_cmd(
     control_path: str | None = None,
     extra_ssh_opts: Sequence[str] = (),
 ) -> list[str]:
-    """Build resilient non-interactive SSH base command."""
     cmd: list[str] = [
         ssh_bin,
         "-o",
@@ -291,8 +246,6 @@ def build_ssh_base_cmd(
 
 
 class PowerLogMirrorDaemon:
-    """Real-time SSH Power.log mirror daemon with automatic rotation & reconnect."""
-
     def __init__(
         self,
         *,
@@ -341,7 +294,6 @@ class PowerLogMirrorDaemon:
         ]
 
     def probe_newest(self) -> RemotePowerLogEntry | None:
-        """Query the VM over SSH and return the newest remote Power.log entry."""
         cmd = self._ssh_cmd(build_remote_probe_command(self.remote_logs_dir))
         res = subprocess.run(
             cmd,
@@ -364,11 +316,6 @@ class PowerLogMirrorDaemon:
         *,
         stop_event: threading.Event,
     ) -> tuple[str, float]:
-        """Stream one remote Power.log until rotation, SSH drop, or stop_event.
-
-        Returns `(reason, lived_seconds)` where reason is one of:
-        `"stopped"`, `"rotated"`, `"eof"`.
-        """
         local_path = local_mirror_path_for(self.local_logs_dir, entry)
         local_path.parent.mkdir(parents=True, exist_ok=True)
         start_byte, should_truncate = compute_resume_offset(
@@ -471,7 +418,6 @@ class PowerLogMirrorDaemon:
         return reason, time.monotonic() - started_at
 
     def run_forever(self, stop_event: threading.Event | None = None) -> int:
-        """Main supervisor loop with rotation detection and exponential backoff."""
         stop = stop_event or threading.Event()
         self.local_logs_dir.mkdir(parents=True, exist_ok=True)
         attempt = 0
@@ -517,7 +463,6 @@ class PowerLogMirrorDaemon:
                 attempt = 0
                 continue
 
-            # Transient SSH drop or remote tail exit
             attempt = 1 if lived_s >= self.healthy_reset_s else attempt + 1
             wait_s = compute_backoff(
                 attempt, base_s=self.backoff_base_s, max_s=self.backoff_max_s

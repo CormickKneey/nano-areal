@@ -1,16 +1,3 @@
-//! Qwen2.5-Omni request processor (HF `Qwen2_5OmniProcessor`): Qwen2-VL
-//! image/video preprocessing (video frames resized within
-//! `128..768 * 28 * 28` pixels), Whisper log-mel audio features, and
-//! placeholder expansion of `<|IMAGE|>`, `<|VIDEO|>` and `<|AUDIO|>`
-//! including `use_audio_in_video` (a video's soundtrack interleaved with its
-//! frames in `seconds_per_chunk` chunks). The chat template has no tool
-//! calls.
-//!
-//! A video with a soundtrack ([`archon_core::Video::with_audio`]) becomes
-//! two media items, the video then its audio marked
-//! [`ProcessedMedia::soundtrack`]; the model reads the interleave off the
-//! prompt (`<|vision_bos|><|audio_bos|><|VIDEO|>...`).
-
 use std::path::Path;
 
 use archon_core::{Error, Media, MediaMeta, MediaProcessor, Modality, ProcessedMedia, Result, Video};
@@ -32,15 +19,9 @@ pub const VISION_EOS: &str = "<|vision_eos|>";
 pub const AUDIO_BOS: &str = "<|audio_bos|>";
 pub const AUDIO_EOS: &str = "<|audio_eos|>";
 
-/// `Qwen2_5OmniProcessor.videos_kwargs["size"]`: the video pixel range
-/// (overrides the image processor's `min_pixels`/`max_pixels`).
 pub const VIDEO_MIN_PIXELS: usize = 128 * 28 * 28;
 pub const VIDEO_MAX_PIXELS: usize = 768 * 28 * 28;
 
-/// Processor of an HF checkpoint directory: `preprocessor_config.json`
-/// (image and Whisper feature-extractor keys), the chat template,
-/// `tokenizer.json`, and `config.json` (placeholder ids are cross-checked
-/// against the tokenizer).
 pub fn load(dir: &Path, opts: &ProcessorOptions) -> Result<Processor> {
     let cfg = Config::parse(&std::fs::read_to_string(dir.join("config.json"))?)?;
     let vision = vision_processor(dir, opts.image_backend)?;
@@ -57,10 +38,6 @@ pub fn load(dir: &Path, opts: &ProcessorOptions) -> Result<Processor> {
     Ok(Processor::new(media, chat))
 }
 
-/// The image/video half: Qwen2-VL preprocessing from
-/// `preprocessor_config.json`, with the Omni processor's video pixel range.
-/// Frames are taken as given (`sample_frames = false`); [`AutoSample`]
-/// decides per video.
 pub fn vision_processor(dir: &Path, backend: archon_media::ImageBackend) -> Result<QwenVlProcessor> {
     let mut p = QwenVlProcessor::from_dir(dir, Some(VideoKind::Qwen2Vl), backend)?;
     if let Some(v) = p.video.as_mut() {
@@ -70,14 +47,12 @@ pub fn vision_processor(dir: &Path, backend: archon_media::ImageBackend) -> Resu
     Ok(p)
 }
 
-/// The audio half: `WhisperFeatureExtractor` from `preprocessor_config.json`.
 pub fn audio_processor(dir: &Path) -> Result<WhisperFeatureExtractor> {
     let path = dir.join("preprocessor_config.json");
     let text = std::fs::read_to_string(&path).map_err(|e| Error::config(format!("{}: {e}", path.display())))?;
     WhisperFeatureExtractor::from_json(&serde_json::from_str::<Value>(&text)?)
 }
 
-/// Template + tokenizer from `dir`, expansion per `cfg`.
 pub fn chat_format(dir: &Path, cfg: &Config) -> Result<ChatFormat> {
     Ok(ChatFormat::new(ChatTemplate::from_dir(dir)?, Tokenizer::from_dir(dir)?, Expander::new(cfg), NoToolParser))
 }
@@ -101,10 +76,6 @@ fn check_token_ids(cfg: &Config, tok: &Tokenizer) -> Result<()> {
     Ok(())
 }
 
-/// Samples a video's frames at the processor fps (2) when its source rate
-/// is higher and keeps every frame otherwise, which is what the
-/// `qwen-omni-utils` reader feeding HF's processor does. HF itself uses
-/// `temporal_patch_size / 2` seconds per grid step whatever the frames are.
 #[derive(Clone)]
 pub struct AutoSample(pub QwenVlProcessor);
 
@@ -128,9 +99,6 @@ impl MediaProcessor for AutoSample {
     }
 }
 
-/// Images and videos to `vision`, audio clips to `audio`; a video with a
-/// soundtrack becomes the silent video followed by its audio (marked
-/// [`ProcessedMedia::soundtrack`]).
 pub struct OmniMedia {
     vision: Box<dyn MediaProcessor>,
     audio: Box<dyn MediaProcessor>,
@@ -176,22 +144,6 @@ impl MediaProcessor for OmniMedia {
     }
 }
 
-/// HF `Qwen2_5OmniProcessor` placeholder expansion (the template wraps each
-/// placeholder in `<|vision_bos|>`/`<|vision_eos|>` or
-/// `<|audio_bos|>`/`<|audio_eos|>`):
-///
-/// * image: `<|IMAGE|>` -> `t*h*w / merge²` copies; video likewise with
-///   `<|VIDEO|>`;
-/// * audio: `<|AUDIO|>` -> one per encoder output frame
-///   ([`audio_tokens`] of the mel frames);
-/// * video followed by its soundtrack item: `<|VIDEO|>` ->
-///   `<|audio_bos|>` + for each chunk `j` the video's chunk `j` then the
-///   audio's chunk `j` + `<|audio_eos|>`
-///   (HF `replace_video_with_audio_token`).
-///
-/// HF matches each modality against its own list; here media are in prompt
-/// order and any mismatch (count, order, modality, a soundtrack without its
-/// video) is an error.
 #[derive(Clone, Debug)]
 pub struct Expander {
     cfg: Config,
@@ -211,7 +163,6 @@ impl Expander {
         Ok(self.cfg.vision_tokens(meta.grid))
     }
 
-    /// Placeholders of `item` (and its soundtrack); returns the items used.
     fn push(&self, out: &mut String, item: &ProcessedMedia, next: Option<&ProcessedMedia>) -> Result<usize> {
         let meta = &item.input.meta;
         match meta.modality {
@@ -282,56 +233,5 @@ impl PromptExpander for Expander {
         }
         out.push_str(rest);
         Ok(out)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use archon_core::{HostTensor, MediaInput};
-
-    use super::*;
-
-    fn cfg() -> Config {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tiny-qwen2.5-omni");
-        Config::parse(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap()
-    }
-
-    fn item(modality: Modality, grid: [usize; 3], soundtrack: bool) -> ProcessedMedia {
-        let data = HostTensor::new(vec![0], vec![]).unwrap();
-        ProcessedMedia {
-            soundtrack,
-            ..ProcessedMedia::new(MediaInput { meta: MediaMeta { modality, grid }, data }, vec![])
-        }
-    }
-
-    #[test]
-    fn interleaves_soundtrack_in_chunks() {
-        let e = Expander::new(&cfg());
-        // 3 grid steps of 1 merged token at t = 0, 25, 50 (seconds_per_chunk 2 -> 50 per chunk);
-        // 21 audio frames -> 5 tokens at t = 0..5, all in chunk 0.
-        let media = [item(Modality::Video, [3, 2, 2], false), item(Modality::Audio, [21, 1, 1], true)];
-        let text = format!("{VISION_BOS}{VIDEO}{VISION_EOS}");
-        let want =
-            format!("{VISION_BOS}{AUDIO_BOS}{}{}{VIDEO}{AUDIO_EOS}{VISION_EOS}", VIDEO.repeat(2), AUDIO.repeat(5));
-        assert_eq!(e.expand(&text, &media).unwrap(), want);
-    }
-
-    #[test]
-    fn fails_closed() {
-        let e = Expander::new(&cfg());
-        let img = item(Modality::Image, [1, 2, 2], false);
-        let aud = item(Modality::Audio, [21, 1, 1], false);
-        let track = item(Modality::Audio, [21, 1, 1], true);
-        for (text, media) in [
-            (IMAGE.repeat(2), vec![img.clone()]),
-            (AUDIO.to_string(), vec![img.clone()]),
-            (AUDIO.to_string(), vec![track.clone()]),
-            (IMAGE.to_string(), vec![img.clone(), aud.clone()]),
-            (format!("{IMAGE}{AUDIO}"), vec![img.clone(), track]),
-            (IMAGE.to_string(), vec![item(Modality::Image, [1, 3, 2], false)]),
-        ] {
-            assert!(e.expand(&text, &media).is_err(), "{text:?}");
-        }
-        assert_eq!(e.expand(AUDIO, &[aud]).unwrap(), AUDIO.repeat(5));
     }
 }

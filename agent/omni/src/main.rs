@@ -1,13 +1,3 @@
-//! `omni-rl`: generate, evaluate and train on the AV-QA tasks.
-//!
-//! * `gen` — write tasks for inspection: `<id>.wav`, each `sync` segment's
-//!   first frame as PNG, and `tasks.jsonl` (with `--model`, also prompt
-//!   tokens and media grids from that checkpoint's processor).
-//! * `eval` — greedy accuracy per family on the test seeds (`--adapter` for
-//!   a trained adapter).
-//! * `train` — GRPO on the train seeds: rollouts and LoRA updates in one
-//!   process, the adapter hot-swapped into the engine, per-family eval.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,11 +25,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Write tasks for inspection (WAV, PNG, tasks.jsonl).
+    #[command(about = "Write tasks for inspection (WAV, PNG, tasks.jsonl)")]
     Gen(GenArgs),
-    /// Accuracy per family on the test seeds.
+    #[command(about = "Accuracy per family on the test seeds")]
     Eval(EvalArgs),
-    /// GRPO on the train seeds.
+    #[command(about = "GRPO on the train seeds")]
     Train(TrainArgs),
 }
 
@@ -51,23 +41,23 @@ enum BackendArg {
 
 #[derive(Args, Clone, Debug)]
 struct ModelArgs {
-    /// Checkpoint directory, or an HF repo id in the hub cache.
     #[arg(long, default_value = "Qwen/Qwen2.5-Omni-3B")]
+    #[arg(help = "Checkpoint directory, or an HF repo id in the hub cache")]
     model: String,
     #[arg(long, value_enum, default_value_t = BackendArg::Mlx)]
     backend: BackendArg,
     #[arg(long, default_value_t = 192)]
     max_tokens: usize,
-    /// System message (default: the chat template's).
     #[arg(long)]
+    #[arg(help = "System message (default: the chat template's)")]
     system: Option<String>,
-    /// Appended after the options.
     #[arg(long, default_value = DEFAULT_INSTRUCTION)]
+    #[arg(help = "Appended after the options")]
     instruction: String,
     #[arg(long, value_delimiter = ',', default_value = "count,pitch,sync")]
     kinds: Vec<Kind>,
-    /// Test tasks per family (seeds from 1000000).
     #[arg(long, default_value_t = 32)]
+    #[arg(help = "Test tasks per family (seeds from 1000000)")]
     eval_per_kind: usize,
     #[arg(long, default_value_t = 16)]
     max_num_seqs: usize,
@@ -91,14 +81,14 @@ struct GenArgs {
     out: PathBuf,
     #[arg(long, value_delimiter = ',', default_value = "count,pitch,sync")]
     kinds: Vec<Kind>,
-    /// Tasks per family.
     #[arg(long, default_value_t = 4)]
+    #[arg(help = "Tasks per family")]
     n: usize,
-    /// First seed (default: the first test tasks).
     #[arg(long, default_value_t = TEST_SEED)]
+    #[arg(help = "First seed (default: the first test tasks)")]
     seed: u64,
-    /// Render the prompts with this checkpoint's processor.
     #[arg(long)]
+    #[arg(help = "Render the prompts with this checkpoint's processor")]
     model: Option<String>,
 }
 
@@ -106,13 +96,13 @@ struct GenArgs {
 struct EvalArgs {
     #[command(flatten)]
     m: ModelArgs,
-    /// A saved adapter (PEFT layout) to evaluate.
     #[arg(long)]
+    #[arg(help = "A saved adapter (PEFT layout) to evaluate")]
     adapter: Option<PathBuf>,
     #[arg(long, default_value_t = 0.0)]
     temperature: f32,
-    /// Write the evaluation (with every example) as JSON.
     #[arg(long)]
+    #[arg(help = "Write the evaluation (with every example) as JSON")]
     out: Option<PathBuf>,
 }
 
@@ -120,8 +110,8 @@ struct EvalArgs {
 struct TrainArgs {
     #[command(flatten)]
     m: ModelArgs,
-    /// Train tasks (seeds 0..), visited in a seeded shuffle per epoch.
     #[arg(long, default_value_t = 4096)]
+    #[arg(help = "Train tasks (seeds 0..), visited in a seeded shuffle per epoch")]
     train_tasks: usize,
     #[arg(long, default_value_t = 30)]
     steps: u64,
@@ -129,20 +119,20 @@ struct TrainArgs {
     group_size: usize,
     #[arg(long, default_value_t = 16)]
     groups_per_step: usize,
-    /// Every sample of a group sees the same option order (default: sample
-    /// `j` sees the options rotated by `j mod 4`, so a group of 4 has the
-    /// right answer under every letter once).
     #[arg(long)]
+    #[arg(
+        help = "Every sample of a group sees the same option order (default: sample `j` sees the options rotated by `j mod 4`, so a group of 4 has the right answer under every letter once)"
+    )]
     fixed_options: bool,
     #[arg(long, default_value_t = 0.7)]
     temperature: f32,
-    /// Max policy versions between sampling and training (0: synchronous).
     #[arg(long, default_value_t = 1)]
+    #[arg(help = "Max policy versions between sampling and training (0: synchronous)")]
     max_offpolicyness: u64,
     #[arg(long, default_value_t = 2e-5)]
     lr: f64,
-    /// KL to the base model (the adapter-free forward).
     #[arg(long, default_value_t = 0.02)]
+    #[arg(help = "KL to the base model (the adapter-free forward)")]
     kl_coef: f64,
     #[arg(long, default_value_t = 16)]
     rank: usize,
@@ -150,13 +140,13 @@ struct TrainArgs {
     micro_batch_tokens: usize,
     #[arg(long, default_value_t = 5)]
     eval_every: u64,
-    /// Save the adapter every N updates (and at the end).
     #[arg(long, default_value_t = 10)]
+    #[arg(help = "Save the adapter every N updates (and at the end)")]
     save_every: u64,
     #[arg(long, default_value_t = 0)]
     seed: u64,
-    /// Run directory: run.json, metrics.jsonl, evals.jsonl, trajectories, adapter.
     #[arg(long)]
+    #[arg(help = "Run directory: run.json, metrics.jsonl, evals.jsonl, trajectories, adapter")]
     out: PathBuf,
 }
 
@@ -256,7 +246,6 @@ fn decoder(processor: &Arc<Processor>) -> Arc<dyn Detokenize> {
     Arc::new(move |ids: &[u32]| p.chat().tokenizer().decode(ids, true).unwrap_or_default())
 }
 
-/// Greedy-by-default evaluation of every family on its test seeds.
 fn evaluator(m: &ModelArgs, processor: &Arc<Processor>, sampling: SamplingParams) -> PerKindEval {
     let (reward, decode): (Arc<dyn Reward>, _) = (Arc::new(ChoiceWithPicks), decoder(processor));
     let concurrency = m.max_num_seqs.div_ceil(m.kinds.len().max(1));

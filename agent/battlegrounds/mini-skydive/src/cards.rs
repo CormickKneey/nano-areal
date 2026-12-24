@@ -1,23 +1,15 @@
-//! Offline card metadata (port of `cards.py`'s `CardInfo` + `BUILTIN_CARDS`).
-//!
-//! Dropped: the HearthstoneJSON cache loader (`BG_CARDS_JSON`, `~/.cache`) —
-//! unknown cards resolve to the log's entity name or the card id.
-
 use serde::{Deserialize, Serialize};
 
-/// Compact metadata for one Battlegrounds card.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardInfo {
     pub card_id: String,
     pub name: String,
-    /// `MINION`, `SPELL`, `HERO`, `HERO_POWER`, `GAME_MODE_BUTTON`, ...
     pub card_type: String,
     pub minion_type: String,
     pub tech_level: i32,
     pub text: String,
 }
 
-/// `(card_id, name, card_type, minion_type, tech_level, text)`.
 type Row = (&'static str, &'static str, &'static str, &'static str, i32, &'static str);
 
 const BUILTIN: &[Row] = &[
@@ -89,8 +81,6 @@ const BUILTIN: &[Row] = &[
     ("FP1_031", "Titus Rivendare", "MINION", "", 5, ""),
 ];
 
-/// Resolves `card_id` from the built-in table; unknown ids fall back to
-/// `fallback_name` (unless it is an `UNKNOWN ENTITY` placeholder), then the id.
 pub fn resolve_card(card_id: &str, fallback_name: &str) -> CardInfo {
     if !card_id.is_empty()
         && let Some(&(id, name, card_type, minion_type, tech_level, text)) = BUILTIN.iter().find(|row| row.0 == card_id)

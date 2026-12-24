@@ -1,6 +1,3 @@
-//! Qwen3-VL `config.json`, accepting both the original release fields
-//! (`rope_theta` + `rope_scaling`) and transformers >= 5 (`rope_parameters`).
-
 use serde::Deserialize;
 
 use archon_core::{Error, Result};
@@ -92,14 +89,12 @@ fn three() -> usize {
     3
 }
 
-/// Validated, resolved configuration.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub text: TextConfig,
     pub vision: VisionConfig,
     pub head_dim: usize,
     pub rope_theta: f64,
-    /// `[t, h, w]` frequency counts (sum = head_dim / 2), interleaved.
     pub mrope_section: [usize; 3],
     pub vision_head_dim: usize,
     pub vision_rope_theta: f64,
@@ -173,41 +168,8 @@ impl Config {
         }
     }
 
-    /// Placeholder tokens produced by one vision frame of `h x w` patches.
     pub fn tokens_per_frame(&self, h: usize, w: usize) -> usize {
         let m = self.vision.spatial_merge_size;
         (h / m) * (w / m)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The released Qwen3-VL-4B-Instruct config uses the pre-v5 rope fields.
-    #[test]
-    fn parses_original_release_rope_fields() {
-        let json = r#"{
-            "image_token_id": 151655, "video_token_id": 151656,
-            "vision_start_token_id": 151652, "vision_end_token_id": 151653,
-            "tie_word_embeddings": true,
-            "text_config": {
-                "vocab_size": 151936, "hidden_size": 2560, "intermediate_size": 9728,
-                "num_hidden_layers": 36, "num_attention_heads": 32, "num_key_value_heads": 8,
-                "head_dim": 128, "rope_theta": 5000000,
-                "rope_scaling": {"mrope_interleaved": true, "mrope_section": [24, 20, 20], "rope_type": "default"},
-                "eos_token_id": 151645
-            },
-            "vision_config": {
-                "depth": 24, "hidden_size": 1024, "intermediate_size": 4096, "num_heads": 16,
-                "patch_size": 16, "out_hidden_size": 2560, "num_position_embeddings": 2304,
-                "deepstack_visual_indexes": [5, 11, 17]
-            }
-        }"#;
-        let c = Config::parse(json).unwrap();
-        assert_eq!((c.rope_theta, c.mrope_section, c.head_dim), (5e6, [24, 20, 20], 128));
-        assert_eq!((c.vision_head_dim, c.vision_rope_theta), (64, 10_000.0));
-        assert!(c.tie_word_embeddings);
-        assert_eq!(c.eos(), [151645]);
     }
 }

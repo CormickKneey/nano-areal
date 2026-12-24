@@ -1,0 +1,166 @@
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String, ◌++◌ as ◌++ˢ◌
+from native.Int use ℤ, of_nat, neg_of_nat
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌, map
+from std.Option use Option, some, none
+from archon.Json use num, int, ints, nums, str, arr, obj, boolean, opt, case
+from archon.Rl use Incomplete, batch, zeros, Scope, in_batch, by_group_ids, by_group, Adv, Advantages,
+    mismatch, computed, group_advantages, offpolicy, is_stale, Val, finite, nan, inf, ninf, Episode, Api, Reply,
+    accepted, unavailable, invalid, Step, submit_step, close_step, opened, step, name
+
+pub incomplete_json : Incomplete → String
+incomplete_json batch = str "batch"
+incomplete_json zeros = str "zeros"
+
+pub scope_json : Scope → String
+scope_json in_batch = str "batch"
+scope_json by_group_ids = str "group_ids"
+scope_json by_group = str "group"
+
+pub id_json : ℕ → String
+id_json i = str ("g" ++ˢ num i)
+
+pub ids_json : List ℕ → String
+ids_json l = arr (map id_json l)
+
+pub nums_of : List Adv → List ℤ
+nums_of [] = []
+nums_of (a ∷ l) = a.0 ∷ nums_of l
+
+pub dens_of : List Adv → List ℕ
+dens_of [] = []
+dens_of (a ∷ l) = a.1 ∷ dens_of l
+
+pub advantages_json : Advantages → String
+advantages_json mismatch = obj (("error", str "group_ids must match the reward batch") ∷ [])
+advantages_json (computed advs st) = obj (
+    ("numerators", ints (nums_of advs)) ∷
+    ("denominators", nums (dens_of advs)) ∷
+    ("incomplete_groups", num st.incomplete_groups) ∷
+    ("skipped_groups", num st.skipped_groups) ∷
+    ("scope", scope_json st.scope) ∷ [])
+
+pub gcase : List ℤ → Option ℕ → Bool → Incomplete → Option (List ℕ) → String
+gcase rewards gs scale inc ids = case
+    (obj (("fn", str "group_advantages") ∷ ("rewards", ints rewards) ∷ ("group_size", opt num gs)
+        ∷ ("scale", boolean scale) ∷ ("on_incomplete", incomplete_json inc) ∷ ("group_ids", opt ids_json ids) ∷ []))
+    (advantages_json (group_advantages rewards gs scale inc ids))
+
+pub ocase : ℤ → ℤ → String
+ocase gap eta = case (obj (("fn", str "is_offpolicy") ∷ ("version_gap", int gap) ∷ ("max", int eta) ∷ []))
+    (boolean (offpolicy gap eta))
+
+pub scase : ℕ → ℕ → List (Option ℕ) → String
+scase version eta heads = case
+    (obj (("fn", str "is_stale") ∷ ("version", num version) ∷ ("max", num eta) ∷ ("heads", arr (map (opt num) heads)) ∷ []))
+    (boolean (is_stale version eta heads))
+
+pub val_json : Val → String
+val_json (finite z) = int z
+val_json nan = str "nan"
+val_json inf = str "inf"
+val_json ninf = str "-inf"
+
+pub episode_json : Episode → String
+episode_json e = obj (("id", str (name e.id)) ∷ ("reward", val_json e.reward) ∷ ("advantage", opt val_json e.advantage) ∷ [])
+
+pub step_json : Step → String
+step_json (submit_step es) = obj (("submit", arr (map episode_json es)) ∷ [])
+step_json close_step = str "close"
+
+pub reply_json : Reply → String
+reply_json accepted = obj (("status", num 200) ∷ [])
+reply_json unavailable = obj (("status", num 503) ∷ ("message", str "training is over") ∷ [])
+reply_json (invalid m) = obj (("status", num 400) ∷ ("message", str m) ∷ [])
+
+pub replies : Api → List Step → List String
+replies st [] = []
+replies st (s ∷ ss) = reply_json (step st s).0 ∷ replies (step st s).1 ss
+
+pub ucase : List Step → String
+ucase ss = case (obj (("fn", str "submit") ∷ ("steps", arr (map step_json ss)) ∷ [])) (arr (replies opened ss))
+
+pub z : ℕ → ℤ
+z n = of_nat n
+
+pub m : ℕ → ℤ
+m n = neg_of_nat n
+
+pub ep : ℕ → Val → Option Val → Episode
+ep i r a = record { id = i; reward = r; advantage = a }
+
+pub plain : ℕ → Episode
+plain i = ep i (finite (z i)) none
+
+pub with : ℕ → ℤ → Episode
+with i a = ep i (finite (z 1)) (some (finite a))
+
+pub rl : String
+rl = arr (
+    gcase [] none false batch none ∷
+    gcase [] (some 2) true zeros (some []) ∷
+    gcase (z 5 ∷ []) none true batch none ∷
+    gcase (z 1 ∷ z 2 ∷ z 3 ∷ z 4 ∷ []) none false batch none ∷
+    gcase (z 1 ∷ z 2 ∷ z 3 ∷ z 4 ∷ []) none true batch none ∷
+    gcase (z 7 ∷ z 7 ∷ z 7 ∷ []) none true batch none ∷
+    gcase (z 1 ∷ z 2 ∷ z 3 ∷ z 4 ∷ []) (some 0) false batch none ∷
+    gcase (z 1 ∷ z 2 ∷ z 3 ∷ z 4 ∷ []) (some 1) true zeros none ∷
+    gcase (z 1 ∷ z 2 ∷ z 3 ∷ z 4 ∷ []) (some 2) false batch none ∷
+    gcase (z 1 ∷ z 2 ∷ z 3 ∷ z 4 ∷ []) (some 2) true batch none ∷
+    gcase (z 1 ∷ z 2 ∷ z 3 ∷ z 4 ∷ []) (some 4) false zeros none ∷
+    gcase (z 5 ∷ z 5 ∷ z 1 ∷ z 3 ∷ []) (some 2) true batch none ∷
+    gcase (z 5 ∷ z 5 ∷ z 1 ∷ z 3 ∷ []) (some 2) false batch none ∷
+    gcase (m 3 ∷ z 0 ∷ z 4 ∷ z 2 ∷ m 1 ∷ z 6 ∷ []) (some 3) true zeros none ∷
+    gcase (z 1 ∷ z 2 ∷ z 3 ∷ z 4 ∷ z 5 ∷ []) (some 2) false batch none ∷
+    gcase (z 1 ∷ z 2 ∷ z 3 ∷ z 4 ∷ z 5 ∷ []) (some 2) false zeros none ∷
+    gcase (z 2 ∷ z 2 ∷ z 3 ∷ z 4 ∷ z 9 ∷ []) (some 2) true zeros none ∷
+    gcase (z 1 ∷ z 2 ∷ []) (some 3) false batch none ∷
+    gcase (z 1 ∷ z 2 ∷ []) (some 3) true zeros none ∷
+    gcase (z 1 ∷ z 2 ∷ z 3 ∷ z 4 ∷ []) none false batch (some (0 ∷ 1 ∷ 0 ∷ 1 ∷ [])) ∷
+    gcase (z 1 ∷ z 2 ∷ z 3 ∷ z 4 ∷ []) none true batch (some (0 ∷ 1 ∷ 0 ∷ 1 ∷ [])) ∷
+    gcase (z 1 ∷ z 2 ∷ z 3 ∷ []) none false batch (some (0 ∷ 0 ∷ 1 ∷ [])) ∷
+    gcase (z 2 ∷ z 2 ∷ z 2 ∷ []) none true batch (some (4 ∷ 4 ∷ 4 ∷ [])) ∷
+    gcase (z 1 ∷ z 3 ∷ z 5 ∷ z 7 ∷ []) (some 2) true zeros (some (0 ∷ 0 ∷ 0 ∷ 1 ∷ [])) ∷
+    gcase (m 2 ∷ z 4 ∷ m 6 ∷ z 1 ∷ z 0 ∷ []) none false batch (some (3 ∷ 1 ∷ 3 ∷ 2 ∷ 1 ∷ [])) ∷
+    gcase (z 1 ∷ z 2 ∷ []) none false batch (some (0 ∷ [])) ∷
+    gcase (z 1 ∷ []) (some 2) false batch (some (0 ∷ 1 ∷ [])) ∷
+    ocase (z 0) (z 0) ∷
+    ocase (z 1) (z 0) ∷
+    ocase (z 5) (z 5) ∷
+    ocase (z 6) (z 5) ∷
+    ocase (z 2) (z 4) ∷
+    ocase (m 1) (z 5) ∷
+    ocase (z 0) (m 1) ∷
+    ocase (z 3) (m 2) ∷
+    scase 5 2 [] ∷
+    scase 5 2 (none ∷ []) ∷
+    scase 5 2 (some 3 ∷ []) ∷
+    scase 6 2 (some 3 ∷ []) ∷
+    scase 5 2 (some 7 ∷ []) ∷
+    scase 4 0 (some 4 ∷ []) ∷
+    scase 5 2 (some 4 ∷ none ∷ some 2 ∷ []) ∷
+    scase 5 2 (some 4 ∷ some 3 ∷ none ∷ []) ∷
+    scase 0 0 (some 0 ∷ some 0 ∷ []) ∷
+    ucase [] ∷
+    ucase (submit_step [] ∷ []) ∷
+    ucase (submit_step (plain 1 ∷ plain 2 ∷ []) ∷ submit_step (with 3 (z 1) ∷ []) ∷ submit_step [] ∷
+        submit_step (plain 4 ∷ []) ∷ []) ∷
+    ucase (submit_step [] ∷ submit_step (with 1 (z 2) ∷ with 2 (m 1) ∷ []) ∷ submit_step (plain 3 ∷ []) ∷
+        submit_step (with 4 (z 0) ∷ []) ∷ []) ∷
+    ucase (submit_step (plain 1 ∷ plain 1 ∷ []) ∷ []) ∷
+    ucase (submit_step (ep 1 nan none ∷ []) ∷ []) ∷
+    ucase (submit_step (plain 1 ∷ ep 1 nan none ∷ []) ∷ []) ∷
+    ucase (submit_step (ep 1 nan none ∷ plain 1 ∷ []) ∷ []) ∷
+    ucase (submit_step (ep 2 inf none ∷ []) ∷ submit_step (ep 3 ninf none ∷ []) ∷
+        submit_step (ep 4 (finite (z 1)) (some nan) ∷ []) ∷ submit_step (ep 5 (finite (z 1)) (some ninf) ∷ []) ∷ []) ∷
+    ucase (submit_step (with 1 (z 1) ∷ plain 2 ∷ []) ∷ submit_step (plain 2 ∷ with 1 (z 1) ∷ []) ∷ []) ∷
+    ucase (submit_step (ep 1 (finite (z 1)) (some inf) ∷ plain 2 ∷ []) ∷ []) ∷
+    ucase (submit_step (with 1 (z 1) ∷ plain 2 ∷ []) ∷ submit_step (plain 3 ∷ []) ∷
+        submit_step (with 4 (z 1) ∷ []) ∷ []) ∷
+    ucase (submit_step (with 1 (z 1) ∷ []) ∷ submit_step (plain 2 ∷ plain 2 ∷ []) ∷
+        submit_step (plain 3 ∷ with 4 (z 1) ∷ []) ∷ submit_step (plain 5 ∷ []) ∷ []) ∷
+    ucase (submit_step (plain 1 ∷ []) ∷ close_step ∷ submit_step (plain 2 ∷ []) ∷ submit_step [] ∷
+        close_step ∷ []) ∷
+    ucase (close_step ∷ submit_step (plain 1 ∷ plain 1 ∷ []) ∷ []) ∷
+    [])

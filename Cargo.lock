@@ -177,6 +177,7 @@ dependencies = [
 name = "archon-core"
 version = "0.3.0-dev"
 dependencies = [
+ "archon-reference",
  "half",
  "memmap2",
  "serde",
@@ -193,6 +194,7 @@ dependencies = [
  "archon-nn",
  "archon-reference",
  "rayon",
+ "serde_json",
  "sha2",
  "tokio",
 ]
@@ -246,6 +248,7 @@ version = "0.3.0-dev"
 dependencies = [
  "archon-core",
  "archon-reference",
+ "serde_json",
 ]
 
 [[package]]

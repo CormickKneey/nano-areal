@@ -1,0 +1,369 @@
+from Prim.Native.Nat use ℕ, zero, suc, min, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌≤◌
+from native.Nat use mul-suc, mul-zero
+from native.Bool use eqb, ltb, eqb-eq-true_iff
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
+from std.Logic use ◌↔◌
+
+pub data Weights : Type 0 where
+  policy : Weights
+  base : Weights
+
+pub record Root : Type 0 where
+  pub salt : Option ℕ
+  pub weights : Weights
+
+pub record Span : Type 0 where
+  pub start : ℕ
+  pub len : ℕ
+  pub media : ℕ
+  pub offset : ℕ
+
+abbrev pub Segment : Type 0 → Type 0
+Segment M = Option M × ℕ × ℕ × ℕ
+
+abbrev pub Block : Type 0 → Type 0
+Block M = List ℕ × List (Segment M)
+
+unfoldable pub entry : {A : Type 0} → List A → ℕ → Option A
+entry [] i = none
+entry (x ∷ xs) zero = some x
+entry (x ∷ xs) (suc i) = entry xs i
+
+unfoldable pub take : {A : Type 0} → ℕ → List A → List A
+take zero l = []
+take (suc k) [] = []
+take (suc k) (x ∷ l) = x ∷ take k l
+
+unfoldable pub drop : {A : Type 0} → ℕ → List A → List A
+drop zero l = l
+drop (suc k) [] = []
+drop (suc k) (x ∷ l) = drop k l
+
+unfoldable pub length : {A : Type 0} → List A → ℕ
+length [] = 0
+length (x ∷ l) = suc (length l)
+
+unfoldable pub segment : {M : Type 0} → List M → ℕ → ℕ → Span → List (Segment M)
+segment media a b s =
+    let first = cond (ltb s.start a) a s.start in
+    cond (ltb s.start b && ltb a (s.start + s.len))
+        ((entry media s.media, first - a, s.offset + first - s.start, min (s.start + s.len) b - first) ∷ []) []
+
+unfoldable pub segments : {M : Type 0} → List M → ℕ → ℕ → List Span → List (Segment M)
+segments media a b [] = []
+segments media a b (s ∷ ss) = segment media a b s ++ segments media a b ss
+
+unfoldable pub blocks_from : {M : Type 0} → ℕ → Bool → List Span → List M → ℕ → ℕ → List ℕ → List (Block M)
+blocks_from bs wm spans media a zero rest = []
+blocks_from bs wm spans media a (suc k) rest =
+    (take bs rest, cond wm (segments media a (a + bs) spans) []) ∷ blocks_from bs wm spans media (a + bs) k (drop bs rest)
+
+pub blocks : {M : Type 0} → ℕ → Bool → List Span → List M → List ℕ → List (Block M)
+blocks bs wm spans media tokens = blocks_from bs wm spans media 0 (length tokens / bs) tokens
+
+unfoldable pub chain_from : {M H : Type 0} → (H → Block M → H) → H → List (Block M) → List H
+chain_from node h [] = []
+chain_from node h (c ∷ cs) = node h c ∷ chain_from node (node h c) cs
+
+pub chain : {M H : Type 0} → (Root → H) → (H → Block M → H) → Root → ℕ → Bool → List Span → List M → List ℕ → List H
+chain seed node r bs wm spans media tokens = chain_from node (seed r) (blocks bs wm spans media tokens)
+
+unfoldable pub tokens_of : {M : Type 0} → List (Block M) → List ℕ
+tokens_of [] = []
+tokens_of (c ∷ cs) = c.0 ++ tokens_of cs
+
+pub Injective : {M H : Type 0} → (H → Block M → H) → Type 0
+Injective {M} {H} node = (h h' : H) (c c' : Block M) → node h c ≡ node h' c' → (h ≡ h') × (c ≡ c')
+
+pub chain-inj : {M H : Type 0} (node : H → Block M → H) → Injective node → (h h' : H) (cs cs' : List (Block M)) (i : ℕ)
+    (x : H) → entry (chain_from node h cs) i ≡ some x → entry (chain_from node h' cs') i ≡ some x
+    → (h ≡ h') × (take (suc i) cs ≡ take (suc i) cs')
+unfolding entry chain_from Injective take
+chain-inj node inj h h' [] cs' i x e e' = absurd (grind_qf e)
+chain-inj node inj h h' (c ∷ cs) [] i x e e' = absurd (grind_qf e')
+chain-inj node inj h h' (c ∷ cs) (c' ∷ cs') zero x e e' =
+    let p : node h c ≡ node h' c' = grind_qf (e, e') in
+    let q = inj h h' c c' p in
+    (q.0, ap (λ y. y ∷ []) q.1)
+chain-inj node inj h h' (c ∷ cs) (c' ∷ cs') (suc i) x e e' =
+    let r = chain-inj node inj (node h c) (node h' c') cs cs' i x e e' in
+    let q = inj h h' c c' r.0 in
+    (q.0, grind_qf (q.1, r.1))
+
+pub by-zero : (n : ℕ) → take {A = ℕ} n [] ≡ []
+unfolding take
+by-zero zero = refl
+by-zero (suc n) = refl
+
+pub entry-length : {A : Type 0} (l : List A) (i : ℕ) (x : A) → entry l i ≡ some x → suc i ≤ length l
+unfolding entry length
+entry-length [] i x e = absurd (grind_qf e)
+entry-length (y ∷ l) zero x e = omega
+entry-length (y ∷ l) (suc i) x e = omega (entry-length l i x e)
+
+pub chain-length : {M H : Type 0} (node : H → Block M → H) (h : H) (cs : List (Block M)) → length (chain_from node h cs) ≡ length cs
+unfolding chain_from length
+chain-length node h [] = refl
+chain-length node h (c ∷ cs) = ap suc (chain-length node (node h c) cs)
+
+pub blocks-length : {M : Type 0} (bs : ℕ) (wm : Bool) (spans : List Span) (media : List M) (a k : ℕ) (rest : List ℕ)
+    → length (blocks_from bs wm spans media a k rest) ≡ k
+unfolding length blocks_from
+blocks-length bs wm spans media a zero rest = refl
+blocks-length bs wm spans media a (suc k) rest = ap suc (blocks-length bs wm spans media (a + bs) k (drop bs rest))
+
+pub take-add : (m n : ℕ) (l : List ℕ) → take (m + n) l ≡ take m l ++ take n (drop m l)
+unfolding take drop
+take-add zero n l = let e : 0 + n ≡ n = omega in rw e refl
+take-add (suc m) n [] =
+    let e : suc m + n ≡ suc (m + n) = omega in
+    let f : take {A = ℕ} n [] ≡ [] = by-zero n in
+    rw (e, f) refl
+take-add (suc m) n (x ∷ l) =
+    let e : suc m + n ≡ suc (m + n) = omega in
+    rw (e, take-add m n l) refl
+
+pub tokens-prefix : {M : Type 0} (bs : ℕ) (wm : Bool) (spans : List Span) (media : List M) (j k a : ℕ) (rest : List ℕ)
+    → j ≤ k → tokens_of (take j (blocks_from bs wm spans media a k rest)) ≡ take (bs * j) rest
+unfolding take tokens_of blocks_from drop
+tokens-prefix bs wm spans media zero k a rest le = let e : bs * 0 ≡ 0 = mul-zero bs in rw e refl
+tokens-prefix bs wm spans media (suc j) zero a rest le = absurd (omega le)
+tokens-prefix bs wm spans media (suc j) (suc k) a rest le =
+    let ih = tokens-prefix bs wm spans media j k (a + bs) (drop bs rest) (omega le) in
+    let e : bs * suc j ≡ bs + bs * j = omega (mul-suc bs j) in
+    rw (e, take-add bs (bs * j) rest, ih) refl
+
+pub cache_reuse_is_sound : {M H : Type 0} (seed : Root → H) (node : H → Block M → H)
+    → ((r r' : Root) → seed r ≡ seed r' → r ≡ r') → Injective node
+    → (bs : ℕ) (wm : Bool) (r r' : Root) (spans spans' : List Span) (media media' : List M) (t t' : List ℕ) (i : ℕ) (x : H)
+    → entry (chain seed node r bs wm spans media t) i ≡ some x → entry (chain seed node r' bs wm spans' media' t') i ≡ some x
+    → (r ≡ r')
+        × (take (suc i) (blocks bs wm spans media t) ≡ take (suc i) (blocks bs wm spans' media' t'))
+        × (take (bs * suc i) t ≡ take (bs * suc i) t')
+unfolding chain blocks
+cache_reuse_is_sound seed node seed_inj inj bs wm r r' spans spans' media media' t t' i x e e' =
+    let c = chain-inj node inj (seed r) (seed r') (blocks bs wm spans media t) (blocks bs wm spans' media' t') i x e e' in
+    let ka : suc i ≤ length t / bs = omega (entry-length (chain_from node (seed r) (blocks bs wm spans media t)) i x e,
+        chain-length node (seed r) (blocks bs wm spans media t), blocks-length bs wm spans media 0 (length t / bs) t) in
+    let kb : suc i ≤ length t' / bs = omega (entry-length (chain_from node (seed r') (blocks bs wm spans' media' t')) i x e',
+        chain-length node (seed r') (blocks bs wm spans' media' t'), blocks-length bs wm spans' media' 0 (length t' / bs) t') in
+    let pa = tokens-prefix bs wm spans media (suc i) (length t / bs) 0 t ka in
+    let pb = tokens-prefix bs wm spans' media' (suc i) (length t' / bs) 0 t' kb in
+    (seed_inj r r' c.0, c.1, sym pa ∙ (λ k. tokens_of (c.1 k)) ∙ pb)
+
+pub entry-chain-take : {M H : Type 0} (node : H → Block M → H) (h : H) (cs : List (Block M)) (i : ℕ)
+    → entry (chain_from node h cs) i ≡ entry (chain_from node h (take (suc i) cs)) i
+unfolding take chain_from entry
+entry-chain-take node h [] i = refl
+entry-chain-take node h (c ∷ cs) zero = refl
+entry-chain-take node h (c ∷ cs) (suc i) = entry-chain-take node (node h c) cs i
+
+pub same_prefix_same_hash : {M H : Type 0} (seed : Root → H) (node : H → Block M → H)
+    (bs : ℕ) (wm : Bool) (r r' : Root) (spans spans' : List Span) (media media' : List M) (t t' : List ℕ) (i : ℕ)
+    → r ≡ r' → take (suc i) (blocks bs wm spans media t) ≡ take (suc i) (blocks bs wm spans' media' t')
+    → entry (chain seed node r bs wm spans media t) i ≡ entry (chain seed node r' bs wm spans' media' t') i
+unfolding chain chain_from
+same_prefix_same_hash seed node bs wm r r' spans spans' media media' t t' i p q =
+    entry-chain-take node (seed r) (blocks bs wm spans media t) i
+        ∙ (λ k. entry (chain_from node (seed (p k)) (q k)) i)
+        ∙ sym (entry-chain-take node (seed r') (blocks bs wm spans' media' t') i)
+
+unfoldable pub eq_list : List ℕ → List ℕ → Bool
+eq_list [] [] = true
+eq_list [] (y ∷ ys) = false
+eq_list (x ∷ xs) [] = false
+eq_list (x ∷ xs) (y ∷ ys) = eqb x y && eq_list xs ys
+
+unfoldable pub eq_opt : Option ℕ → Option ℕ → Bool
+eq_opt none none = true
+eq_opt none (some y) = false
+eq_opt (some x) none = false
+eq_opt (some x) (some y) = eqb x y
+
+pub eq_segment : Segment ℕ → Segment ℕ → Bool
+eq_segment s s' = eq_opt s.0 s'.0 && (eqb s.1 s'.1 && (eqb s.2 s'.2 && eqb s.3 s'.3))
+
+unfoldable pub eq_segments : List (Segment ℕ) → List (Segment ℕ) → Bool
+eq_segments [] [] = true
+eq_segments [] (y ∷ ys) = false
+eq_segments (x ∷ xs) [] = false
+eq_segments (x ∷ xs) (y ∷ ys) = eq_segment x y && eq_segments xs ys
+
+pub eq_block : Block ℕ → Block ℕ → Bool
+eq_block c c' = eq_list c.0 c'.0 && eq_segments c.1 c'.1
+
+unfoldable pub eq_weights : Weights → Weights → Bool
+eq_weights policy policy = true
+eq_weights policy base = false
+eq_weights base policy = false
+eq_weights base base = true
+
+pub eq_root : Root → Root → Bool
+eq_root r r' = eq_opt r.salt r'.salt && eq_weights r.weights r'.weights
+
+unfoldable pub shared_from : Bool → List (Block ℕ) → List (Block ℕ) → List Bool
+shared_from ok [] cs' = []
+shared_from ok (c ∷ cs) [] = []
+shared_from ok (c ∷ cs) (c' ∷ cs') = (ok && eq_block c c') ∷ shared_from (ok && eq_block c c') cs cs'
+
+pub shared : Root → List (Block ℕ) → Root → List (Block ℕ) → List Bool
+shared r cs r' cs' = shared_from (eq_root r r') cs cs'
+
+pub and-l : (a b : Bool) → a && b ≡ true → a ≡ true
+and-l true b e = refl
+and-l false b e = absurd (grind_qf e)
+
+pub and-r : (a b : Bool) → a && b ≡ true → b ≡ true
+and-r true b e = e
+and-r false b e = absurd (grind_qf e)
+
+pub nat-sound : (x y : ℕ) → eqb x y ≡ true → x ≡ y
+nat-sound x y e = (eqb-eq-true_iff x y).0 e
+
+pub nat-refl : (x : ℕ) → eqb x x ≡ true
+nat-refl x = (eqb-eq-true_iff x x).1 refl
+
+pub eq_list-sound : (xs ys : List ℕ) → eq_list xs ys ≡ true → xs ≡ ys
+unfolding eq_list
+eq_list-sound [] [] e = refl
+eq_list-sound [] (y ∷ ys) e = absurd (grind_qf e)
+eq_list-sound (x ∷ xs) [] e = absurd (grind_qf e)
+eq_list-sound (x ∷ xs) (y ∷ ys) e =
+    let p = nat-sound x y (and-l (eqb x y) (eq_list xs ys) e) in
+    let q = eq_list-sound xs ys (and-r (eqb x y) (eq_list xs ys) e) in
+    λ k. p k ∷ q k
+
+pub eq_list-refl : (xs : List ℕ) → eq_list xs xs ≡ true
+unfolding eq_list
+eq_list-refl [] = refl
+eq_list-refl (x ∷ xs) = rw (nat-refl x, eq_list-refl xs) refl
+
+pub eq_opt-sound : (x y : Option ℕ) → eq_opt x y ≡ true → x ≡ y
+unfolding eq_opt
+eq_opt-sound none none e = refl
+eq_opt-sound none (some y) e = absurd (grind_qf e)
+eq_opt-sound (some x) none e = absurd (grind_qf e)
+eq_opt-sound (some x) (some y) e = ap some (nat-sound x y e)
+
+pub eq_opt-refl : (x : Option ℕ) → eq_opt x x ≡ true
+unfolding eq_opt
+eq_opt-refl none = refl
+eq_opt-refl (some x) = nat-refl x
+
+pub eq_segment-sound : (s s' : Segment ℕ) → eq_segment s s' ≡ true → s ≡ s'
+unfolding eq_opt eq_segment
+eq_segment-sound s s' e =
+    let e1 = and-r (eq_opt s.0 s'.0) (eqb s.1 s'.1 && (eqb s.2 s'.2 && eqb s.3 s'.3)) e in
+    let e2 = and-r (eqb s.1 s'.1) (eqb s.2 s'.2 && eqb s.3 s'.3) e1 in
+    let p0 = eq_opt-sound s.0 s'.0 (and-l (eq_opt s.0 s'.0) (eqb s.1 s'.1 && (eqb s.2 s'.2 && eqb s.3 s'.3)) e) in
+    let p1 = nat-sound s.1 s'.1 (and-l (eqb s.1 s'.1) (eqb s.2 s'.2 && eqb s.3 s'.3) e1) in
+    let p2 = nat-sound s.2 s'.2 (and-l (eqb s.2 s'.2) (eqb s.3 s'.3) e2) in
+    let p3 = nat-sound s.3 s'.3 (and-r (eqb s.2 s'.2) (eqb s.3 s'.3) e2) in
+    λ k. (p0 k, p1 k, p2 k, p3 k)
+
+pub eq_segment-refl : (s : Segment ℕ) → eq_segment s s ≡ true
+unfolding eq_segment
+eq_segment-refl s = rw (eq_opt-refl s.0, nat-refl s.1, nat-refl s.2, nat-refl s.3) refl
+
+pub eq_segments-sound : (xs ys : List (Segment ℕ)) → eq_segments xs ys ≡ true → xs ≡ ys
+unfolding eq_segments
+eq_segments-sound [] [] e = refl
+eq_segments-sound [] (y ∷ ys) e = absurd (grind_qf e)
+eq_segments-sound (x ∷ xs) [] e = absurd (grind_qf e)
+eq_segments-sound (x ∷ xs) (y ∷ ys) e =
+    let p = eq_segment-sound x y (and-l (eq_segment x y) (eq_segments xs ys) e) in
+    let q = eq_segments-sound xs ys (and-r (eq_segment x y) (eq_segments xs ys) e) in
+    λ k. p k ∷ q k
+
+pub eq_segments-refl : (xs : List (Segment ℕ)) → eq_segments xs xs ≡ true
+unfolding eq_segments
+eq_segments-refl [] = refl
+eq_segments-refl (x ∷ xs) = rw (eq_segment-refl x, eq_segments-refl xs) refl
+
+pub eq_block-sound : (c c' : Block ℕ) → eq_block c c' ≡ true → c ≡ c'
+unfolding eq_list eq_block
+eq_block-sound c c' e =
+    let p = eq_list-sound c.0 c'.0 (and-l (eq_list c.0 c'.0) (eq_segments c.1 c'.1) e) in
+    let q = eq_segments-sound c.1 c'.1 (and-r (eq_list c.0 c'.0) (eq_segments c.1 c'.1) e) in
+    λ k. (p k, q k)
+
+pub eq_block-refl : (c : Block ℕ) → eq_block c c ≡ true
+unfolding eq_block
+eq_block-refl c = rw (eq_list-refl c.0, eq_segments-refl c.1) refl
+
+pub eq_weights-sound : (w w' : Weights) → eq_weights w w' ≡ true → w ≡ w'
+unfolding eq_weights
+eq_weights-sound policy policy e = refl
+eq_weights-sound policy base e = absurd (grind_qf e)
+eq_weights-sound base policy e = absurd (grind_qf e)
+eq_weights-sound base base e = refl
+
+pub eq_weights-refl : (w : Weights) → eq_weights w w ≡ true
+unfolding eq_weights
+eq_weights-refl policy = refl
+eq_weights-refl base = refl
+
+pub eq_root-sound : (r r' : Root) → eq_root r r' ≡ true → r ≡ r'
+unfolding eq_opt eq_root
+eq_root-sound r r' e =
+    let p = eq_opt-sound r.salt r'.salt (and-l (eq_opt r.salt r'.salt) (eq_weights r.weights r'.weights) e) in
+    let q = eq_weights-sound r.weights r'.weights (and-r (eq_opt r.salt r'.salt) (eq_weights r.weights r'.weights) e) in
+    λ k. record { salt = p k; weights = q k }
+
+pub eq_root-refl : (r : Root) → eq_root r r ≡ true
+unfolding eq_root
+eq_root-refl r = rw (eq_opt-refl r.salt, eq_weights-refl r.weights) refl
+
+pub shared-sound : (ok : Bool) (cs cs' : List (Block ℕ)) (i : ℕ) → entry (shared_from ok cs cs') i ≡ some true
+    → (ok ≡ true) × (take (suc i) cs ≡ take (suc i) cs')
+unfolding entry shared_from take
+shared-sound ok [] cs' i e = absurd (grind_qf e)
+shared-sound ok (c ∷ cs) [] i e = absurd (grind_qf e)
+shared-sound ok (c ∷ cs) (c' ∷ cs') zero e =
+    let b : ok && eq_block c c' ≡ true = grind_qf e in
+    (and-l ok (eq_block c c') b, ap (λ y. y ∷ []) (eq_block-sound c c' (and-r ok (eq_block c c') b)))
+shared-sound ok (c ∷ cs) (c' ∷ cs') (suc i) e =
+    let r = shared-sound (ok && eq_block c c') cs cs' i e in
+    let p = eq_block-sound c c' (and-r ok (eq_block c c') r.0) in
+    (and-l ok (eq_block c c') r.0, λ k. p k ∷ r.1 k)
+
+pub shared-complete : (ok : Bool) (cs cs' : List (Block ℕ)) (i : ℕ) → ok ≡ true → suc i ≤ length cs
+    → take (suc i) cs ≡ take (suc i) cs' → entry (shared_from ok cs cs') i ≡ some true
+unfolding length take entry shared_from
+shared-complete ok [] cs' i o l t = absurd (omega l)
+shared-complete ok (c ∷ cs) [] i o l t = absurd (grind_qf t)
+shared-complete ok (c ∷ cs) (c' ∷ cs') zero o l t =
+    let p : c ≡ c' = grind_qf t in
+    rw (o, p, eq_block-refl c') refl
+shared-complete ok (c ∷ cs) (c' ∷ cs') (suc i) o l t =
+    let p : c ≡ c' = grind_qf t in
+    let q : take (suc i) cs ≡ take (suc i) cs' = grind_qf t in
+    let o' : ok && eq_block c c' ≡ true = rw (o, p, eq_block-refl c') refl in
+    shared-complete (ok && eq_block c c') cs cs' i o' (omega l) q
+
+pub hash_hit_iff_shared_prefix : {H : Type 0} (seed : Root → H) (node : H → Block ℕ → H)
+    → ((r r' : Root) → seed r ≡ seed r' → r ≡ r') → Injective node
+    → (bs : ℕ) (wm : Bool) (r r' : Root) (spans spans' : List Span) (media media' : List ℕ) (t t' : List ℕ) (i : ℕ) (x : H)
+    → entry (chain seed node r bs wm spans media t) i ≡ some x
+    → (entry (chain seed node r' bs wm spans' media' t') i ≡ some x)
+        ↔ (entry (shared r (blocks bs wm spans media t) r' (blocks bs wm spans' media' t')) i ≡ some true)
+unfolding chain_from chain shared shared_from
+hash_hit_iff_shared_prefix seed node seed_inj inj bs wm r r' spans spans' media media' t t' i x e =
+    let cs = blocks bs wm spans media t in
+    let cs' = blocks bs wm spans' media' t' in
+    let hit : entry (chain seed node r' bs wm spans' media' t') i ≡ some x
+            → entry (shared r cs r' cs') i ≡ some true =
+        λ e'.
+            let s = cache_reuse_is_sound seed node seed_inj inj bs wm r r' spans spans' media media' t t' i x e e' in
+            let o : eq_root r r' ≡ true = rw s.0 (eq_root-refl r') in
+            let l : suc i ≤ length cs = omega (entry-length (chain_from node (seed r) cs) i x e, chain-length node (seed r) cs) in
+            shared-complete (eq_root r r') cs cs' i o l s.1 in
+    let back : entry (shared r cs r' cs') i ≡ some true
+            → entry (chain seed node r' bs wm spans' media' t') i ≡ some x =
+        λ h.
+            let s = shared-sound (eq_root r r') cs cs' i h in
+            sym (same_prefix_same_hash seed node bs wm r r' spans spans' media media' t t' i (eq_root-sound r r' s.0) s.1) ∙ e in
+    (hit, back)

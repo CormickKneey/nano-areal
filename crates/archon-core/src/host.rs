@@ -1,20 +1,13 @@
-//! Host-side tensor data used at the backend boundary.
-
 use half::{bf16, f16};
 
 use crate::{DType, Error, Result};
 
-/// Borrowed host data handed to [`crate::Backend::from_host`].
 #[derive(Clone, Copy, Debug)]
 pub enum HostData<'a> {
     F32(&'a [f32]),
     I32(&'a [i32]),
     U32(&'a [u32]),
-    /// Little-endian raw bytes of `dtype` (e.g. straight from safetensors).
-    Raw {
-        dtype: DType,
-        bytes: &'a [u8],
-    },
+    Raw { dtype: DType, bytes: &'a [u8] },
 }
 
 impl HostData<'_> {
@@ -40,7 +33,6 @@ impl HostData<'_> {
         self.len() == 0
     }
 
-    /// Decode to f32 values (exact for every supported dtype except large ints).
     pub fn to_f32(&self) -> Result<Vec<f32>> {
         Ok(match self {
             HostData::F32(d) => d.to_vec(),
@@ -51,7 +43,6 @@ impl HostData<'_> {
     }
 }
 
-/// Decode little-endian raw bytes into f32.
 pub fn raw_to_f32(dtype: DType, bytes: &[u8]) -> Result<Vec<f32>> {
     if !bytes.len().is_multiple_of(dtype.size()) {
         return Err(Error::DType(format!("{} bytes is not a multiple of {dtype}", bytes.len())));
@@ -68,8 +59,6 @@ pub fn raw_to_f32(dtype: DType, bytes: &[u8]) -> Result<Vec<f32>> {
     })
 }
 
-/// Encode exact values as little-endian `dtype` bytes, rounding each value
-/// once (to nearest even). requires: a float dtype.
 pub fn f64_to_raw(dtype: DType, values: &[f64]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(values.len() * dtype.size());
     match dtype {
@@ -81,7 +70,6 @@ pub fn f64_to_raw(dtype: DType, values: &[f64]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decode little-endian raw integer bytes into i64.
 pub fn raw_to_i64(dtype: DType, bytes: &[u8]) -> Result<Vec<i64>> {
     let chunks = bytes.chunks_exact(dtype.size());
     Ok(match dtype {
@@ -93,7 +81,6 @@ pub fn raw_to_i64(dtype: DType, bytes: &[u8]) -> Result<Vec<i64>> {
     })
 }
 
-/// Owned f32 host tensor (pre-processed media, fixtures, readback).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostTensor {
     pub shape: Vec<usize>,

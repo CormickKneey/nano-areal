@@ -1,0 +1,363 @@
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌≤◌
+from native.Bool use eqb, leb, eqb-eq-true_iff, leb-eq-true_iff
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
+
+unfoldable pub length : {A : Type 0} → List A → ℕ
+length [] = 0
+length (x ∷ l) = suc (length l)
+
+unfoldable pub take : {A : Type 0} → ℕ → List A → List A
+take zero l = []
+take (suc k) [] = []
+take (suc k) (x ∷ l) = x ∷ take k l
+
+unfoldable pub drop : {A : Type 0} → ℕ → List A → List A
+drop zero l = l
+drop (suc k) [] = []
+drop (suc k) (x ∷ l) = drop k l
+
+unfoldable pub entry : {A : Type 0} → List A → ℕ → Option A
+entry [] i = none
+entry (x ∷ xs) zero = some x
+entry (x ∷ xs) (suc i) = entry xs i
+
+pub by-bool : {P : Type 0} (b : Bool) → (b ≡ true → P) → (b ≡ false → P) → P
+by-bool {P} true f g = f refl
+by-bool {P} false f g = g refl
+
+pub and-l : (a b : Bool) → a && b ≡ true → a ≡ true
+and-l true b e = refl
+and-l false b e = absurd (grind_qf e)
+
+pub and-r : (a b : Bool) → a && b ≡ true → b ≡ true
+and-r true b e = e
+and-r false b e = absurd (grind_qf e)
+
+pub app-assoc : {A : Type 0} (a b c : List A) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+app-assoc [] b c = refl
+app-assoc (x ∷ a) b c = ap (λ l. x ∷ l) (app-assoc a b c)
+
+pub length-app : {A : Type 0} (a b : List A) → length (a ++ b) ≡ length a + length b
+unfolding length
+length-app [] b = omega
+length-app (x ∷ a) b = omega (length-app a b)
+
+pub take-app : {A : Type 0} (a b : List A) → take (length a) (a ++ b) ≡ a
+unfolding take length
+take-app [] b = refl
+take-app (x ∷ a) b = ap (λ l. x ∷ l) (take-app a b)
+
+pub take-nil : {A : Type 0} (n : ℕ) → take {A = A} n [] ≡ []
+unfolding take
+take-nil zero = refl
+take-nil (suc n) = refl
+
+pub take-add : {A : Type 0} (m n : ℕ) (l : List A) → take (m + n) l ≡ take m l ++ take n (drop m l)
+unfolding take drop
+take-add zero n l = let e : 0 + n ≡ n = omega in rw e refl
+take-add (suc m) n [] =
+    let e : suc m + n ≡ suc (m + n) = omega in
+    rw (e, take-nil n) refl
+take-add (suc m) n (x ∷ l) =
+    let e : suc m + n ≡ suc (m + n) = omega in
+    rw (e, take-add m n l) refl
+
+pub length-take-le : {A : Type 0} (n : ℕ) (l : List A) → length (take n l) ≤ length l
+unfolding length take
+length-take-le zero l = omega
+length-take-le (suc n) [] = omega
+length-take-le (suc n) (x ∷ l) = omega (length-take-le n l)
+
+pub take-all : {A : Type 0} (l : List A) → take (length l) l ≡ l
+unfolding take length
+take-all [] = refl
+take-all (x ∷ l) = ap (λ k. x ∷ k) (take-all l)
+
+pub take-length-take : {A : Type 0} (n : ℕ) (l : List A) → take (length (take n l)) l ≡ take n l
+unfolding length take
+take-length-take zero l = refl
+take-length-take (suc n) [] = refl
+take-length-take (suc n) (x ∷ l) = ap (λ k. x ∷ k) (take-length-take n l)
+
+pub record Req (T K : Type 0) : Type 0 where
+  pub prompt : List T
+  pub seed : ℕ
+  pub cache : List K
+  pub out : List T
+
+pub record RowIn (T K : Type 0) : Type 0 where
+  pub seed : ℕ
+  pub generated : ℕ
+  pub cache : List K
+  pub chunk : List T
+  pub last : Bool
+
+abbrev pub RowOut : Type 0 → Type 0 → Type 0
+RowOut T K = List K × Option T
+
+pub data Action : Type 0 where
+  batch : List (ℕ × ℕ) → Action
+  preempt : ℕ → Action
+  publish : ℕ → Action
+  reuse : ℕ → ℕ → Action
+
+pub context : {T K : Type 0} → Req T K → List T
+context r = r.prompt ++ r.out
+
+pub input : {T K : Type 0} → Req T K → ℕ → RowIn T K
+input r c = record {
+    seed = r.seed;
+    generated = length r.out;
+    cache = r.cache;
+    chunk = take c (drop (length r.cache) (context r));
+    last = eqb (length r.cache + length (take c (drop (length r.cache) (context r)))) (length (context r)) }
+
+unfoldable pub settle : {T K : Type 0} → Req T K → List K → Option T → Req T K
+settle r ks none = record r { cache = ks }
+settle r ks (some t) = record r { cache = ks; out = r.out ++ (t ∷ []) }
+
+pub update : {T K : Type 0} → Req T K → RowOut T K → Req T K
+update r o = settle r o.0 o.1
+
+pub settle-fixed : {T K : Type 0} (r : Req T K) (ks : List K) (o : Option T)
+    → ((settle r ks o).prompt ≡ r.prompt) × ((settle r ks o).seed ≡ r.seed)
+unfolding settle
+settle-fixed r ks none = (refl, refl)
+settle-fixed r ks (some t) = (refl, refl)
+
+pub set : {A : Type 0} → (ℕ → A) → ℕ → A → ℕ → A
+set st i r j = cond (eqb j i) r (st j)
+
+unfoldable pub inputs : {T K : Type 0} → (ℕ → Req T K) → List (ℕ × ℕ) → List (RowIn T K)
+inputs st [] = []
+inputs st (x ∷ rows) = input (st x.0) x.1 ∷ inputs st rows
+
+unfoldable pub commit : {T K : Type 0} → (ℕ → Req T K) → (ℕ → Req T K) → List (ℕ × ℕ) → List (RowOut T K)
+    → ℕ → Req T K
+commit st0 st [] os = st
+commit st0 st (x ∷ rows) [] = st
+commit st0 st (x ∷ rows) (o ∷ os) = commit st0 (set st x.0 (update (st0 x.0) o)) rows os
+
+unfoldable pub reuse_entry : {T K H : Type 0} → (List T → H) → (H → H → Bool) → (ℕ → Req T K) → ℕ
+    → Option (H × List K) → ℕ → Req T K
+reuse_entry hash eqh st i none = st
+reuse_entry hash eqh st i (some e) =
+    cond (eqh e.0 (hash (take (length e.1) (context (st i)))) && leb (length e.1) (length (context (st i))))
+        (set st i (record (st i) { cache = e.1 })) st
+
+unfoldable pub step : {T K H : Type 0} → (List (RowIn T K) → List (RowOut T K)) → (List T → H) → (H → H → Bool)
+    → (ℕ → Req T K) × List (H × List K) → Action → (ℕ → Req T K) × List (H × List K)
+step fwd hash eqh s (batch rows) = (commit s.0 s.0 rows (fwd (inputs s.0 rows)), s.1)
+step fwd hash eqh s (preempt i) = (set s.0 i (record (s.0 i) { cache = [] }), s.1)
+step fwd hash eqh s (publish i) = (s.0, (hash (take (length (s.0 i).cache) (context (s.0 i))), (s.0 i).cache) ∷ s.1)
+step fwd hash eqh s (reuse i j) = (reuse_entry hash eqh s.0 i (entry s.1 j), s.1)
+
+unfoldable pub run : {T K H : Type 0} → (List (RowIn T K) → List (RowOut T K)) → (List T → H) → (H → H → Bool)
+    → (ℕ → Req T K) × List (H × List K) → List Action → (ℕ → Req T K) × List (H × List K)
+run fwd hash eqh s [] = s
+run fwd hash eqh s (a ∷ sched) = run fwd hash eqh (step fwd hash eqh s a) sched
+
+pub init : {T K : Type 0} → (ℕ → List T) → (ℕ → ℕ) → ℕ → Req T K
+init prompts seeds i = record { prompt = prompts i; seed = seeds i; cache = []; out = [] }
+
+mod _ {T K : Type 0} (kv : List K → T → K) (emit : ℕ → ℕ → List K → T) where
+  unfoldable pub kvs_from : List K → List T → List K
+  kvs_from ks [] = ks
+  kvs_from ks (t ∷ ts) = kvs_from (ks ++ (kv ks t ∷ [])) ts
+
+  unfoldable pub kvs : List T → List K
+  kvs ts = kvs_from [] ts
+
+  unfoldable pub solo : ℕ → List T → ℕ → List T
+  solo seed prompt zero = []
+  solo seed prompt (suc n) = solo seed prompt n ++ (emit seed n (kvs (prompt ++ solo seed prompt n)) ∷ [])
+
+  pub row : RowIn T K → RowOut T K
+  row x = (kvs_from x.cache x.chunk, cond x.last (some (emit x.seed x.generated (kvs_from x.cache x.chunk))) none)
+
+  pub RowIndependent : (List (RowIn T K) → List (RowOut T K)) → Type 0
+  RowIndependent fwd = (rows : List (RowIn T K)) → fwd rows ≡ map row rows
+
+  pub Valid : Req T K → Type 0
+  Valid r = (r.cache ≡ kvs (take (length r.cache) (context r))) × (length r.cache ≤ length (context r))
+      × (r.out ≡ solo r.seed r.prompt (length r.out))
+
+  pub kvs_from-app : (ks : List K) (a b : List T) → kvs_from (kvs_from ks a) b ≡ kvs_from ks (a ++ b)
+  unfolding kvs_from
+  kvs_from-app ks [] b = refl
+  kvs_from-app ks (t ∷ a) b = kvs_from-app (ks ++ (kv ks t ∷ [])) a b
+
+  pub length-kvs_from : (ks : List K) (a : List T) → length (kvs_from ks a) ≡ length ks + length a
+  unfolding length kvs_from
+  length-kvs_from ks [] = omega
+  length-kvs_from ks (t ∷ a) = omega (length-kvs_from (ks ++ (kv ks t ∷ [])) a, length-app ks (kv ks t ∷ []))
+
+  pub kvs-length : (l : List T) → length (kvs l) ≡ length l
+  unfolding length kvs
+  kvs-length l = omega (length-kvs_from [] l)
+
+  pub advance-cache : (r : Req T K) (c : ℕ) → Valid r
+      → kvs_from r.cache (take c (drop (length r.cache) (context r)))
+          ≡ kvs (take (length r.cache + length (take c (drop (length r.cache) (context r)))) (context r))
+  unfolding Valid kvs_from kvs
+  advance-cache r c v =
+      let n = length r.cache in
+      let ctx = context r in
+      let ch = take c (drop n ctx) in
+      let split : take (n + length ch) ctx ≡ take n ctx ++ ch =
+          take-add n (length ch) ctx ∙ ap (λ z. take n ctx ++ z) (take-length-take c (drop n ctx)) in
+      ap (λ z. kvs_from z ch) v.0 ∙ kvs_from-app [] (take n ctx) ch ∙ ap (λ z. kvs z) (sym split)
+
+  pub row-valid : (r : Req T K) (c : ℕ) → Valid r → Valid (update r (row (input r c)))
+  unfolding context Valid solo length update kvs settle kvs_from row take input
+  row-valid r c v =
+      let n = length r.cache in
+      let ctx = context r in
+      let ch = take c (drop n ctx) in
+      let ks = kvs_from r.cache ch in
+      let p1 : ks ≡ kvs (take (n + length ch) ctx) = advance-cache r c v in
+      let p2 : length ks ≡ n + length ch = length-kvs_from r.cache ch in
+      let p3 : ks ≡ kvs (take (length ks) ctx) = p1 ∙ ap (λ m. kvs (take m ctx)) (sym p2) in
+      let p4 : length ks ≤ length ctx =
+          omega (p2, kvs-length (take (n + length ch) ctx), length-take-le (n + length ch) ctx, ap (λ z. length z) p1) in
+      by-bool (eqb (n + length ch) (length ctx))
+          (λ e.
+              let q : n + length ch ≡ length ctx = (eqb-eq-true_iff (n + length ch) (length ctx)).0 e in
+              let m = length r.out in
+              let t = emit r.seed m ks in
+              let lk : length ks ≡ length ctx = p2 ∙ q in
+              let full : ks ≡ kvs ctx = p3 ∙ ap (λ z. kvs (take z ctx)) lk ∙ ap (λ z. kvs z) (take-all ctx) in
+              let grow : r.prompt ++ (r.out ++ (t ∷ [])) ≡ ctx ++ (t ∷ []) = sym (app-assoc r.prompt r.out (t ∷ [])) in
+              let c1 : ks ≡ kvs (take (length ks) (r.prompt ++ (r.out ++ (t ∷ [])))) =
+                  full ∙ ap (λ z. kvs z) (sym (take-app ctx (t ∷ [])))
+                      ∙ ap (λ z. kvs (take z (ctx ++ (t ∷ [])))) (sym lk)
+                      ∙ ap (λ z. kvs (take (length ks) z)) (sym grow) in
+              let c2 : length ks ≤ length (r.prompt ++ (r.out ++ (t ∷ []))) =
+                  omega (lk, length-app ctx (t ∷ []), ap (λ z. length z) grow) in
+              let kseq : ks ≡ kvs (r.prompt ++ solo r.seed r.prompt m) = full ∙ ap (λ o. kvs (r.prompt ++ o)) v.2 in
+              let q1 : r.out ++ (t ∷ []) ≡ solo r.seed r.prompt (suc m) = λ k. v.2 k ++ (emit r.seed m (kseq k) ∷ []) in
+              let lm : length (r.out ++ (t ∷ [])) ≡ suc m = omega (length-app r.out (t ∷ [])) in
+              let c3 : r.out ++ (t ∷ []) ≡ solo r.seed r.prompt (length (r.out ++ (t ∷ []))) =
+                  q1 ∙ ap (λ z. solo r.seed r.prompt z) (sym lm) in
+              rw e (c1, c2, c3))
+          (λ e. rw e (p3, p4, v.2))
+
+  pub Inv : (ℕ → List T) → (ℕ → ℕ) → (ℕ → Req T K) → Type 0
+  Inv prompts seeds st = (i : ℕ) → Valid (st i) × ((st i).prompt ≡ prompts i) × ((st i).seed ≡ seeds i)
+
+  pub Stored : {H : Type 0} → (List T → H) → H × List K → Type 0
+  Stored hash e = (p : List T) × (e.0 ≡ hash p) × (e.1 ≡ kvs p)
+
+  pub StoreValid : {H : Type 0} → (List T → H) → List (H × List K) → Type 0
+  StoreValid hash store = (j : ℕ) (e : _) → entry store j ≡ some e → Stored hash e
+
+  pub set-inv : (prompts : ℕ → List T) (seeds : ℕ → ℕ) (st : ℕ → Req T K) (i : ℕ) (r : Req T K)
+      → Inv prompts seeds st → Valid r × (r.prompt ≡ prompts i) × (r.seed ≡ seeds i) → Inv prompts seeds (set st i r)
+  unfolding Inv Valid set
+  set-inv prompts seeds st i r inv h j =
+      by-bool (eqb j i)
+          (λ e. let p : j ≡ i = (eqb-eq-true_iff j i).0 e in rw (e, p) h)
+          (λ e. rw e (inv j))
+
+  pub commit-inv : (prompts : ℕ → List T) (seeds : ℕ → ℕ) (st0 st : ℕ → Req T K) (rows : List (ℕ × ℕ))
+      → Inv prompts seeds st0 → Inv prompts seeds st → Inv prompts seeds (commit st0 st rows (map row (inputs st0 rows)))
+  unfolding commit Inv update settle inputs
+  commit-inv prompts seeds st0 st [] i0 i1 = i1
+  commit-inv prompts seeds st0 st (x ∷ rows) i0 i1 =
+      let r = st0 x.0 in
+      let o = row (input r x.1) in
+      let f = settle-fixed r o.0 o.1 in
+      let h : Valid (update r o) × ((update r o).prompt ≡ prompts x.0) × ((update r o).seed ≡ seeds x.0) =
+          (row-valid r x.1 (i0 x.0).0, f.0 ∙ (i0 x.0).1, f.1 ∙ (i0 x.0).2) in
+      commit-inv prompts seeds st0 (set st x.0 (update r o)) rows i0 (set-inv prompts seeds st x.0 (update r o) i1 h)
+
+  pub reuse-inv : {H : Type 0} (hash : List T → H) (eqh : H → H → Bool)
+      → ((a b : List T) → hash a ≡ hash b → a ≡ b) → ((x y : H) → eqh x y ≡ true → x ≡ y)
+      → (prompts : ℕ → List T) (seeds : ℕ → ℕ) (st : ℕ → Req T K) (i : ℕ) (o : Option (H × List K))
+      → Inv prompts seeds st → ((e : H × List K) → o ≡ some e → Stored hash e) → Inv prompts seeds (reuse_entry hash eqh st i o)
+  unfolding reuse_entry Stored Valid context Inv
+  reuse-inv hash eqh inj sound prompts seeds st i none inv so = inv
+  reuse-inv hash eqh inj sound prompts seeds st i (some e) inv so =
+      let ctx = context (st i) in
+      let m = length e.1 in
+      by-bool (eqh e.0 (hash (take m ctx)) && leb m (length ctx))
+          (λ ok.
+              let s = so e refl in
+              let hq : e.0 ≡ hash (take m ctx) = sound e.0 (hash (take m ctx)) (and-l (eqh e.0 (hash (take m ctx))) (leb m (length ctx)) ok) in
+              let le : m ≤ length ctx = (leb-eq-true_iff m (length ctx)).0 (and-r (eqh e.0 (hash (take m ctx))) (leb m (length ctx)) ok) in
+              let pq : s.0 ≡ take m ctx = inj s.0 (take m ctx) (sym s.1 ∙ hq) in
+              let kq : e.1 ≡ kvs (take m ctx) = s.2 ∙ ap (λ z. kvs z) pq in
+              let r = record (st i) { cache = e.1 } in
+              let h : Valid r × (r.prompt ≡ prompts i) × (r.seed ≡ seeds i) = ((kq, le, (inv i).0.2), (inv i).1, (inv i).2) in
+              rw ok (set-inv prompts seeds st i r inv h))
+          (λ bad. rw bad inv)
+
+  pub push-valid : {H : Type 0} (hash : List T → H) (store : List (H × List K)) (e0 : H × List K)
+      → Stored hash e0 → StoreValid hash store → StoreValid hash (e0 ∷ store)
+  unfolding StoreValid entry
+  push-valid hash store e0 s0 sv zero e h = let q : e0 ≡ e = grind_qf h in rw (sym q) s0
+  push-valid hash store e0 s0 sv (suc j) e h = sv j e h
+
+  pub step-inv : {H : Type 0} (fwd : List (RowIn T K) → List (RowOut T K)) (hash : List T → H) (eqh : H → H → Bool)
+      → RowIndependent fwd → ((a b : List T) → hash a ≡ hash b → a ≡ b) → ((x y : H) → eqh x y ≡ true → x ≡ y)
+      → (prompts : ℕ → List T) (seeds : ℕ → ℕ) (s : (ℕ → Req T K) × List (H × List K)) (a : Action)
+      → Inv prompts seeds s.0 → StoreValid hash s.1
+      → Inv prompts seeds (step fwd hash eqh s a).0 × StoreValid hash (step fwd hash eqh s a).1
+  unfolding RowIndependent Inv Valid step kvs kvs_from take length Stored StoreValid
+  step-inv fwd hash eqh ind inj sound prompts seeds s (batch rows) inv sv =
+      (rw (ind (inputs s.0 rows)) (commit-inv prompts seeds s.0 s.0 rows inv inv), sv)
+  step-inv fwd hash eqh ind inj sound prompts seeds s (preempt i) inv sv =
+      let r = record (s.0 i) { cache = [] } in
+      let h : Valid r × (r.prompt ≡ prompts i) × (r.seed ≡ seeds i) = ((refl, omega, (inv i).0.2), (inv i).1, (inv i).2) in
+      (set-inv prompts seeds s.0 i r inv h, sv)
+  step-inv fwd hash eqh ind inj sound prompts seeds s (publish i) inv sv =
+      let r = s.0 i in
+      let p = take (length r.cache) (context r) in
+      (inv, push-valid hash s.1 (hash p, r.cache) (p, refl, (inv i).0.0) sv)
+  step-inv fwd hash eqh ind inj sound prompts seeds s (reuse i j) inv sv =
+      (reuse-inv hash eqh inj sound prompts seeds s.0 i (entry s.1 j) inv (sv j), sv)
+
+  pub run-inv : {H : Type 0} (fwd : List (RowIn T K) → List (RowOut T K)) (hash : List T → H) (eqh : H → H → Bool)
+      → RowIndependent fwd → ((a b : List T) → hash a ≡ hash b → a ≡ b) → ((x y : H) → eqh x y ≡ true → x ≡ y)
+      → (prompts : ℕ → List T) (seeds : ℕ → ℕ) (s : (ℕ → Req T K) × List (H × List K)) (sched : List Action)
+      → Inv prompts seeds s.0 → StoreValid hash s.1 → Inv prompts seeds (run fwd hash eqh s sched).0
+  unfolding run
+  run-inv fwd hash eqh ind inj sound prompts seeds s [] inv sv = inv
+  run-inv fwd hash eqh ind inj sound prompts seeds s (a ∷ sched) inv sv =
+      let n = step-inv fwd hash eqh ind inj sound prompts seeds s a inv sv in
+      run-inv fwd hash eqh ind inj sound prompts seeds (step fwd hash eqh s a) sched n.0 n.1
+
+  pub init-inv : (prompts : ℕ → List T) (seeds : ℕ → ℕ) → Inv prompts seeds (init prompts seeds)
+  unfolding Inv Valid kvs init kvs_from take length solo
+  init-inv prompts seeds i = ((refl, omega, refl), refl, refl)
+
+  pub empty-valid : {H : Type 0} (hash : List T → H) → StoreValid hash []
+  unfolding StoreValid entry
+  empty-valid hash j e h = absurd (grind_qf h)
+
+  pub engine_matches_solo : {H : Type 0} (fwd : List (RowIn T K) → List (RowOut T K)) (hash : List T → H)
+      (eqh : H → H → Bool)
+      → RowIndependent fwd → ((a b : List T) → hash a ≡ hash b → a ≡ b) → ((x y : H) → eqh x y ≡ true → x ≡ y)
+      → (prompts : ℕ → List T) (seeds : ℕ → ℕ) (sched : List Action) (i : ℕ)
+      → ((run fwd hash eqh (init prompts seeds, []) sched).0 i).out
+          ≡ solo (seeds i) (prompts i) (length ((run fwd hash eqh (init prompts seeds, []) sched).0 i).out)
+  unfolding Inv Valid
+  engine_matches_solo fwd hash eqh ind inj sound prompts seeds sched i =
+      let v = run-inv fwd hash eqh ind inj sound prompts seeds (init prompts seeds, []) sched
+          (init-inv prompts seeds) (empty-valid hash) i in
+      v.0.2 ∙ (λ k. solo (v.2 k) (v.1 k) (length ((run fwd hash eqh (init prompts seeds, []) sched).0 i).out))
+
+  pub schedules_agree : {H : Type 0} (fwd : List (RowIn T K) → List (RowOut T K)) (hash : List T → H)
+      (eqh : H → H → Bool)
+      → RowIndependent fwd → ((a b : List T) → hash a ≡ hash b → a ≡ b) → ((x y : H) → eqh x y ≡ true → x ≡ y)
+      → (prompts : ℕ → List T) (seeds : ℕ → ℕ) (sched sched' : List Action) (i : ℕ)
+      → length ((run fwd hash eqh (init prompts seeds, []) sched).0 i).out
+          ≡ length ((run fwd hash eqh (init prompts seeds, []) sched').0 i).out
+      → ((run fwd hash eqh (init prompts seeds, []) sched).0 i).out ≡ ((run fwd hash eqh (init prompts seeds, []) sched').0 i).out
+  schedules_agree fwd hash eqh ind inj sound prompts seeds sched sched' i l =
+      engine_matches_solo fwd hash eqh ind inj sound prompts seeds sched i
+          ∙ ap (λ z. solo (seeds i) (prompts i) z) l
+          ∙ sym (engine_matches_solo fwd hash eqh ind inj sound prompts seeds sched' i)

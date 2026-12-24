@@ -1,0 +1,1926 @@
+[
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 2,
+      "blocks_b": 2,
+      "shared": [
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          9,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 2,
+      "blocks_b": 2,
+      "shared": [
+        true,
+        false
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 2,
+      "blocks_b": 2,
+      "shared": [
+        false,
+        false
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          11,
+          12,
+          13,
+          14,
+          15
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 2,
+      "blocks_b": 3,
+      "shared": [
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 2,
+      "blocks_b": 2,
+      "shared": [
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3
+        ],
+        "spans": [],
+        "media": []
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 0,
+      "blocks_b": 0,
+      "shared": []
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [],
+        "spans": [],
+        "media": []
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 0,
+      "blocks_b": 2,
+      "shared": []
+    }
+  },
+  {
+    "input": {
+      "block_size": 1,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          5,
+          6,
+          7
+        ],
+        "spans": [],
+        "media": []
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          5,
+          6,
+          8
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        true,
+        true,
+        false
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 16,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 0,
+      "blocks_b": 0,
+      "shared": []
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      },
+      "b": {
+        "salt": "",
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 2,
+      "blocks_b": 2,
+      "shared": [
+        false,
+        false
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": "",
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      },
+      "b": {
+        "salt": "",
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 2,
+      "blocks_b": 2,
+      "shared": [
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": "s1",
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      },
+      "b": {
+        "salt": "s1",
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 2,
+      "blocks_b": 2,
+      "shared": [
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": "s1",
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      },
+      "b": {
+        "salt": "s2",
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 2,
+      "blocks_b": 2,
+      "shared": [
+        false,
+        false
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      },
+      "b": {
+        "salt": null,
+        "weights": "base",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 2,
+      "blocks_b": 2,
+      "shared": [
+        false,
+        false
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "base",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      },
+      "b": {
+        "salt": null,
+        "weights": "base",
+        "tokens": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 2,
+      "blocks_b": 2,
+      "shared": [
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 4,
+            "len": 4,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 4,
+            "len": 4,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1
+        ]
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        true,
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 4,
+            "len": 4,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 4,
+            "len": 4,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          2
+        ]
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        true,
+        false,
+        false
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": false,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 4,
+            "len": 4,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 4,
+            "len": 4,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          2
+        ]
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        true,
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": false,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 4,
+            "len": 4,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        true,
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 4,
+            "len": 4,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        true,
+        false,
+        false
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 4,
+            "len": 4,
+            "media": 1,
+            "offset": 0
+          }
+        ],
+        "media": [
+          7,
+          8
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 4,
+            "len": 4,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          8
+        ]
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        true,
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 4,
+            "len": 4,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 5,
+            "len": 3,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1
+        ]
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        true,
+        false,
+        false
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 4,
+            "len": 4,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 4,
+            "len": 4,
+            "media": 0,
+            "offset": 2
+          }
+        ],
+        "media": [
+          1
+        ]
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        true,
+        false,
+        false
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 4,
+            "len": 4,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 4,
+            "len": 3,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1
+        ]
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        true,
+        false,
+        false
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 2,
+            "len": 5,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 2,
+            "len": 5,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          2
+        ]
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        false,
+        false,
+        false
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 8,
+            "len": 6,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 8,
+            "len": 6,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          2
+        ]
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        true,
+        true,
+        false
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 10,
+            "len": 2,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 2,
+      "shared": [
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 0,
+            "len": 2,
+            "media": 0,
+            "offset": 0
+          },
+          {
+            "start": 2,
+            "len": 2,
+            "media": 1,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1,
+          2
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 0,
+            "len": 2,
+            "media": 1,
+            "offset": 0
+          },
+          {
+            "start": 2,
+            "len": 2,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          2,
+          1
+        ]
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        true,
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 0,
+            "len": 2,
+            "media": 0,
+            "offset": 0
+          },
+          {
+            "start": 2,
+            "len": 2,
+            "media": 1,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1,
+          2
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 0,
+            "len": 2,
+            "media": 0,
+            "offset": 0
+          },
+          {
+            "start": 2,
+            "len": 2,
+            "media": 1,
+            "offset": 0
+          }
+        ],
+        "media": [
+          2,
+          1
+        ]
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        false,
+        false,
+        false
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 2,
+            "len": 0,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        false,
+        false,
+        false
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 4,
+            "len": 0,
+            "media": 0,
+            "offset": 0
+          }
+        ],
+        "media": [
+          1
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [],
+        "media": []
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        true,
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "input": {
+      "block_size": 4,
+      "with_media": true,
+      "a": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 0,
+            "len": 12,
+            "media": 0,
+            "offset": 3
+          }
+        ],
+        "media": [
+          1
+        ]
+      },
+      "b": {
+        "salt": null,
+        "weights": "policy",
+        "tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "spans": [
+          {
+            "start": 0,
+            "len": 12,
+            "media": 0,
+            "offset": 3
+          }
+        ],
+        "media": [
+          1
+        ]
+      }
+    },
+    "output": {
+      "blocks_a": 3,
+      "blocks_b": 3,
+      "shared": [
+        true,
+        true,
+        true
+      ]
+    }
+  }
+]

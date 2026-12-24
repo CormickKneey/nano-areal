@@ -1,0 +1,132 @@
+from Prim.Native.Nat use ℕ, zero, suc
+from Prim.Native.String use String
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, map
+from std.Option use Option, some, none
+from archon.Json use num, str, arr, obj, nums, boolean, null, case
+from archon.Kv use
+    Alloc, new, alloc, retain, release, register, unregister, reset_cache, lookup, num_free, num_evictable, num_cached,
+    range
+from archon.KvStore use Op, Add, Remove, Fork, Step, Paged, apply, new_paged
+
+pub data AOp : Type 0 where
+  AAlloc : AOp
+  ARetain : ℕ → AOp
+  ARelease : ℕ → AOp
+  ARegister : ℕ → ℕ → AOp
+  AUnregister : ℕ → AOp
+  AReset : AOp
+  ALookup : ℕ → AOp
+
+pub aop_json : AOp → String
+aop_json AAlloc = obj (("op", str "alloc") ∷ [])
+aop_json (ARetain b) = obj (("op", str "retain") ∷ ("block", num b) ∷ [])
+aop_json (ARelease b) = obj (("op", str "release") ∷ ("block", num b) ∷ [])
+aop_json (ARegister b k) = obj (("op", str "register") ∷ ("block", num b) ∷ ("key", num k) ∷ [])
+aop_json (AUnregister b) = obj (("op", str "unregister") ∷ ("block", num b) ∷ [])
+aop_json AReset = obj (("op", str "reset_cache") ∷ [])
+aop_json (ALookup k) = obj (("op", str "lookup") ∷ ("key", num k) ∷ [])
+
+pub status : Option Alloc → Alloc → String × Alloc
+status none s = (str "error", s)
+status (some t) s = (str "ok", t)
+
+pub aexec : AOp → Alloc → String × Alloc
+aexec AAlloc s = elim (alloc s) [ none ↦ (null, s) | some r ↦ (num r.0, r.1) ]
+aexec (ARetain b) s = status (retain b s) s
+aexec (ARelease b) s = status (release b s) s
+aexec (ARegister b k) s = elim (register b k s) [ none ↦ (str "error", s) | some r ↦ (boolean r.0, r.1) ]
+aexec (AUnregister b) s = status (unregister b s) s
+aexec AReset s = (str "ok", reset_cache s)
+aexec (ALookup k) s = elim (lookup s k) [ none ↦ (null, s) | some b ↦ (num b, s) ]
+
+pub observe : String → Alloc → String
+observe r s = obj (("result", r) ∷ ("free", num (num_free s)) ∷ ("evictable", num (num_evictable s))
+    ∷ ("cached", num (num_cached s)) ∷ ("refs", nums (map s.refs (range 0 s.size))) ∷ [])
+
+pub arun : List AOp → Alloc → List String
+arun [] s = []
+arun (o ∷ os) s = let (r, t) = aexec o s in observe r t ∷ arun os t
+
+pub acase : ℕ → List AOp → String
+acase n os = case (obj (("blocks", num n) ∷ ("ops", arr (map aop_json os)) ∷ [])) (arr (arun os (new n)))
+
+pub allocator : String
+allocator = arr (
+    acase 0 (AAlloc ∷ ARetain 0 ∷ ARelease 0 ∷ ARegister 0 1 ∷ AUnregister 0 ∷ ALookup 1 ∷ AReset ∷ []) ∷
+    acase 3 (AAlloc ∷ AAlloc ∷ AAlloc ∷ AAlloc ∷ []) ∷
+    acase 3 (AAlloc ∷ AAlloc ∷ ARelease 0 ∷ AAlloc ∷ AAlloc ∷ ARelease 2 ∷ ARelease 1 ∷ AAlloc ∷ []) ∷
+    acase 2 (AAlloc ∷ ARetain 0 ∷ ARetain 0 ∷ ARelease 0 ∷ ARelease 0 ∷ ARelease 0 ∷ ARelease 0 ∷ []) ∷
+    acase 2 (ARetain 0 ∷ ARetain 5 ∷ ARelease 1 ∷ ARelease 9 ∷ AAlloc ∷ ARetain 1 ∷ ARelease 1 ∷ []) ∷
+    acase 3 (AAlloc ∷ ARegister 0 7 ∷ ALookup 7 ∷ ARegister 1 8 ∷ AAlloc ∷ ARegister 1 7 ∷ ARegister 0 8
+        ∷ ARelease 0 ∷ ALookup 7 ∷ ARetain 0 ∷ ARelease 0 ∷ AAlloc ∷ AAlloc ∷ ALookup 7 ∷ AAlloc ∷ []) ∷
+    acase 3 (AAlloc ∷ AAlloc ∷ AAlloc ∷ ARegister 0 10 ∷ ARegister 1 11 ∷ ARegister 2 12 ∷ ARelease 1 ∷ ARelease 0
+        ∷ ARelease 2 ∷ ALookup 11 ∷ AAlloc ∷ ALookup 11 ∷ AAlloc ∷ ALookup 12 ∷ []) ∷
+    acase 2 (AAlloc ∷ ARegister 0 5 ∷ AUnregister 0 ∷ ALookup 5 ∷ ARelease 0 ∷ AUnregister 0 ∷ AUnregister 1
+        ∷ ARegister 0 5 ∷ AAlloc ∷ []) ∷
+    acase 4 (AAlloc ∷ AAlloc ∷ AAlloc ∷ ARegister 0 1 ∷ ARegister 1 2 ∷ ARelease 1 ∷ ARelease 0 ∷ AReset ∷ ALookup 1
+        ∷ AAlloc ∷ AAlloc ∷ AAlloc ∷ AAlloc ∷ []) ∷
+    acase 2 (AAlloc ∷ ARegister 0 3 ∷ ARelease 0 ∷ ARetain 0 ∷ ARegister 0 4 ∷ ALookup 3 ∷ ARelease 0 ∷ AAlloc
+        ∷ ALookup 3 ∷ AAlloc ∷ AAlloc ∷ []) ∷ [])
+
+pub obatch : List (ℕ × ℕ) → String
+obatch b = arr (map (λ e. nums (e.0 ∷ e.1 ∷ [])) b)
+
+pub op_json : Op ℕ → String
+op_json Add = obj (("op", str "add") ∷ [])
+op_json (Remove s) = obj (("op", str "remove") ∷ ("seq", num s) ∷ [])
+op_json (Fork src m) = obj (("op", str "fork") ∷ ("src", num src) ∷ ("len", num m) ∷ [])
+op_json (Step b rows c) = obj (("op", str "step") ∷ ("batch", obatch b) ∷ ("commit", boolean c) ∷ [])
+
+pub seq_json : Paged ℕ → ℕ → List String
+seq_json p t = cond (p.live t)
+    (obj (("seq", num t) ∷ ("len", num (p.seq t).len) ∷ ("blocks", nums (p.seq t).blocks) ∷ []) ∷ []) []
+
+pub seqs_below : Paged ℕ → ℕ → List String
+seqs_below p zero = []
+seqs_below p (suc n) = seqs_append (seqs_below p n) (seq_json p n)
+  where
+    seqs_append : List String → List String → List String
+    seqs_append [] l = l
+    seqs_append (x ∷ xs) l = x ∷ seqs_append xs l
+
+pub sobserve : String → Paged ℕ → String
+sobserve r p = obj (("result", r) ∷ ("seqs", arr (seqs_below p p.next)) ∷ ("available", num (num_free p.al))
+    ∷ ("refs", nums (map p.al.refs (range 0 p.al.size))) ∷ [])
+
+pub ids : List ℕ → String
+ids [] = str "ok"
+ids (i ∷ l) = num i
+
+pub srun : List (Op ℕ) → Paged ℕ → List String
+srun [] p = []
+srun (o ∷ os) p = elim (apply o p) [
+    none ↦ sobserve (str "error") p ∷ srun os p
+  | some r ↦ sobserve (ids r.0) r.1 ∷ srun os r.1 ]
+
+pub scase : ℕ → ℕ → List (Op ℕ) → String
+scase bs n os = case (obj (("block_size", num bs) ∷ ("blocks", num n) ∷ ("ops", arr (map op_json os)) ∷ []))
+    (arr (srun os (new_paged bs n 0)))
+
+pub zr : ℕ → ℕ → ℕ
+zr t q = 0
+
+pub st : List (ℕ × ℕ) → Bool → Op ℕ
+st b c = Step b zr c
+
+pub store : String
+store = arr (
+    scase 2 4 (Add ∷ st ((0, 3) ∷ []) true ∷ st ((0, 1) ∷ []) true ∷ st ((0, 1) ∷ []) true ∷ Remove 0 ∷ Add
+        ∷ st ((1, 1) ∷ []) true ∷ []) ∷
+    scase 2 4 (Add ∷ st ((0, 3) ∷ []) true ∷ st ((0, 2) ∷ []) false ∷ st ((0, 2) ∷ []) true ∷ st ((0, 4) ∷ []) false
+        ∷ []) ∷
+    scase 2 2 (Add ∷ st ((0, 5) ∷ []) true ∷ st ((0, 4) ∷ []) true ∷ st ((0, 1) ∷ []) true ∷ Add
+        ∷ st ((1, 1) ∷ []) true ∷ []) ∷
+    scase 2 4 (Add ∷ st [] true ∷ st ((3, 1) ∷ []) true ∷ st ((0, 0) ∷ []) true ∷ st ((0, 1) ∷ (0, 1) ∷ []) true
+        ∷ Remove 0 ∷ st ((0, 1) ∷ []) true ∷ Remove 0 ∷ Remove 7 ∷ []) ∷
+    scase 2 6 (Add ∷ st ((0, 4) ∷ []) true ∷ Fork 0 2 ∷ st ((1, 1) ∷ []) true ∷ Fork 0 4 ∷ st ((2, 3) ∷ []) true
+        ∷ Remove 0 ∷ Remove 2 ∷ Remove 1 ∷ []) ∷
+    scase 2 5 (Add ∷ Add ∷ st ((0, 3) ∷ (1, 1) ∷ []) true ∷ st ((0, 2) ∷ (1, 2) ∷ []) false ∷ Add
+        ∷ st ((2, 1) ∷ (0, 1) ∷ []) true ∷ Fork 9 0 ∷ Fork 1 0 ∷ st ((3, 2) ∷ []) true ∷ []) ∷
+    scase 3 4 (Add ∷ st ((0, 7) ∷ []) true ∷ Fork 0 6 ∷ Remove 0 ∷ st ((1, 1) ∷ []) true ∷ Fork 1 3 ∷ Fork 1 6
+        ∷ st ((2, 1) ∷ (3, 1) ∷ []) true ∷ st ((2, 1) ∷ (3, 1) ∷ []) false ∷ []) ∷ [])

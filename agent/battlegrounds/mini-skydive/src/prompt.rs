@@ -1,14 +1,7 @@
-//! Legal action menu, compact state text, budgeted chat prompt and strict
-//! `<think>/<action>` decision parser (full port of `state_prompt.py`).
-//!
-//! Token counting: [`estimate_tokens`] is Python's char heuristic; pass any
-//! tokenizer-backed counter to [`build_prompt_with`] instead of a HF tokenizer.
-
 use serde::{Deserialize, Serialize};
 
 use crate::state::{GameState, Phase};
 
-/// System prompt sent before every decision (verbatim from v0.2).
 pub const SYSTEM_PROMPT: &str = "You are an expert Hearthstone Battlegrounds AI agent. \
 Pick the single best legal action ID for the current state. \
 Strategy: upgrade Tavern regularly (typically T2 on Turn 2, scaling to T3-T5 in \
@@ -23,7 +16,6 @@ Example:\n\
 and a strong 2/2 body.</think>\n\
 <action>0</action>";
 
-/// Kind of a [`LegalAction`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ActionType {
@@ -41,7 +33,6 @@ pub enum ActionType {
 }
 
 impl ActionType {
-    /// Python literal (`"BUY"`, `"END_TURN"`, ...).
     pub fn as_str(self) -> &'static str {
         match self {
             ActionType::Buy => "BUY",
@@ -59,7 +50,6 @@ impl ActionType {
     }
 }
 
-/// Action parameters (Python's `params` dict; absent keys are `None`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ActionParams {
@@ -83,7 +73,6 @@ pub struct ActionParams {
     pub hand_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hand_count: Option<usize>,
-    /// 1-based insert position for minion plays.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub board_pos: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,7 +95,6 @@ pub struct ActionParams {
     pub currently_frozen: Option<bool>,
 }
 
-/// One legal action with a deterministic integer id (`0..K`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LegalAction {
     #[serde(rename = "id")]
@@ -117,7 +105,6 @@ pub struct LegalAction {
     pub params: ActionParams,
 }
 
-/// Strict parse result of a model completion.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedDecision {
     pub think_text: String,
@@ -128,8 +115,6 @@ pub struct ParsedDecision {
 }
 
 impl ParsedDecision {
-    /// The chosen action, or the agent's fallback (END_TURN, else the first
-    /// action) for invalid output. Returns `(action, invalid)`.
     pub fn resolve(&self, actions: &[LegalAction]) -> Option<(LegalAction, bool)> {
         if let Some(action) = self.action.clone().filter(|_| self.valid) {
             return Some((action, false));
@@ -139,7 +124,6 @@ impl ParsedDecision {
     }
 }
 
-/// One chat message (`{"role", "content"}`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
@@ -164,9 +148,6 @@ fn meta_suffix(tribe: &str, keywords: &[String]) -> String {
     if meta.is_empty() { String::new() } else { format!("({})", meta.join(";")) }
 }
 
-/// Deterministic legal action menu: Timewarped offers, else discover choices,
-/// else (recruiting only) BUY, PLAY, SELL, REORDER, UPGRADE, REFRESH, FREEZE,
-/// HERO_POWER and END_TURN.
 pub fn generate_legal_actions(state: &GameState) -> Vec<LegalAction> {
     let mut raw: Vec<(ActionType, String, ActionParams)> = Vec::new();
 
@@ -331,7 +312,6 @@ pub fn generate_legal_actions(state: &GameState) -> Vec<LegalAction> {
     number_actions(raw)
 }
 
-/// Assigns sequential ids `0..K` (Python `_number_actions`).
 pub fn number_actions(raw: Vec<(ActionType, String, ActionParams)>) -> Vec<LegalAction> {
     raw.into_iter()
         .enumerate()
@@ -339,12 +319,10 @@ pub fn number_actions(raw: Vec<(ActionType, String, ActionParams)>) -> Vec<Legal
         .collect()
 }
 
-/// Conservative token estimate: `max(1, ceil(chars / 3))`.
 pub fn estimate_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(3).max(1)
 }
 
-/// Compact deterministic text rendering of a state.
 pub fn format_state_text(state: &GameState) -> String {
     let hero_line = match &state.hero {
         Some(h) => {
@@ -415,7 +393,6 @@ pub fn format_state_text(state: &GameState) -> String {
     lines.join("\n")
 }
 
-/// [`build_prompt_with`] using [`estimate_tokens`].
 pub fn build_prompt(
     state: &GameState,
     actions: &[LegalAction],
@@ -425,9 +402,6 @@ pub fn build_prompt(
     build_prompt_with(state, actions, playbook_rules, max_prompt_tokens, &estimate_tokens)
 }
 
-/// Builds `[system, user]` messages within `max_prompt_tokens` (as counted
-/// by `count_tokens`): adds playbook rules while they fit, then compacts
-/// action labels to 48 chars, then hard-truncates the user message.
 pub fn build_prompt_with(
     state: &GameState,
     actions: &[LegalAction],
@@ -474,7 +448,6 @@ pub fn build_prompt_with(
     ]
 }
 
-/// All `<action> -?\d+ </action>` ids (case-insensitive), in order.
 fn action_tags(text: &str) -> Vec<&str> {
     let lower = text.to_ascii_lowercase();
     let mut out = Vec::new();
@@ -528,8 +501,6 @@ fn extract_think(text: &str, fallback_label: &str) -> String {
     format!("Selected action: {fallback_label} (direct model output without <think> tag)")
 }
 
-/// Strictly parses `<think>...</think>` + the last `<action>ID</action>`
-/// against the legal action list.
 pub fn parse_decision(response_text: &str, actions: &[LegalAction]) -> ParsedDecision {
     let Some(raw_id) = action_tags(response_text).pop() else {
         return ParsedDecision {

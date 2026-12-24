@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""Build a standalone permission-isolated macOS `BGExecutor.app` bundle.
-
-macOS TCC (Accessibility & Screen Recording) attributes permissions to the
-launching app bundle's Mach-O executable and `CFBundleIdentifier`. Packaging
-`scripts/bg_vm_executor.py` inside `BGExecutor.app` isolates Accessibility and
-Screen Recording grants to `tech.cormick.bg-executor` instead of Orca or shells.
-
-Usage:
-    python3 scripts/build_bg_executor_app.py \\
-        --out /Volumes/workspace/bg-rl-live/BGExecutor.app
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -49,13 +37,6 @@ def _render_objc_cocoa_host(
     default_port: int,
     log_path: str = DEFAULT_LOG_PATH,
 ) -> str:
-    """Render native Objective-C Cocoa menu-bar host app source.
-
-    Runs a real `NSApplication` run loop with an `NSStatusBar` menu bar item and
-    spawns `scripts/bg_vm_executor.py` as a child `NSTask` so macOS LaunchServices
-    never marks `BGExecutor.app` as "Not Responding" and `BGExecutor.app` stays
-    the TCC Responsible Process for Accessibility and Screen Recording grants.
-    """
     return f'''#import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -782,7 +763,6 @@ def build_info_plist(
     bundle_id: str = DEFAULT_BUNDLE_ID,
     version: str = "1.0.0",
 ) -> dict[str, Any]:
-    """Build the Info.plist dictionary for `BGExecutor.app`."""
     return {
         "CFBundleDevelopmentRegion": "en",
         "CFBundleExecutable": app_name,
@@ -813,10 +793,10 @@ def _is_macho_binary(path: Path) -> bool:
     except OSError:
         return False
     return magic in {
-        b"\xcf\xfa\xed\xfe",  # MH_MAGIC_64 (little-endian)
-        b"\xfe\xed\xfa\xcf",  # MH_CIGAM_64
-        b"\xce\xfa\xed\xfe",  # MH_MAGIC
-        b"\xca\xfe\xba\xbe",  # FAT_MAGIC
+        b"\xcf\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xce\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
     }
 
 
@@ -834,7 +814,6 @@ def build_bg_executor_app(
     use_shell_stub: bool = False,
     codesign: bool = True,
 ) -> dict[str, Any]:
-    """Generate a standalone macOS `.app` bundle for `bg_vm_executor.py`."""
     resolved_root = (
         Path(repo_root).resolve()
         if repo_root is not None
@@ -946,7 +925,6 @@ def build_bg_executor_app(
         )
         executable_path.write_text(shell_stub, encoding="utf-8")
 
-    # Ensure executable bit is set
     mode = executable_path.stat().st_mode
     executable_path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 

@@ -1,5 +1,3 @@
-"""Compact prompt builder, legal action menu generator, and strict output parser."""
-
 from __future__ import annotations
 
 import re
@@ -46,8 +44,6 @@ _ACTION_RE = re.compile(r"<action>\s*(-?\d+)\s*</action>", re.IGNORECASE)
 
 @dataclass(frozen=True)
 class LegalAction:
-    """One legal Battlegrounds action with deterministic integer ID."""
-
     action_id: int
     action_type: ActionType
     label: str
@@ -64,8 +60,6 @@ class LegalAction:
 
 @dataclass(frozen=True)
 class ParsedDecision:
-    """Strict parse result from a model completion."""
-
     think_text: str
     action_id: int | None
     action: LegalAction | None
@@ -74,11 +68,8 @@ class ParsedDecision:
 
 
 def generate_legal_actions(state: BattlegroundsState) -> list[LegalAction]:
-    """Generate a deterministic, compact list of legal actions `[0..K]`."""
     raw_actions: list[tuple[ActionType, str, dict[str, Any]]] = []
 
-    # 0. Special / Timewarped Tavern locks normal board actions only while
-    #    active offers exist (never mask recruiting when timewarped_cards is empty).
     if state.is_timewarped_shop and state.timewarped_cards:
         for idx, offer in enumerate(state.timewarped_cards):
             if state.chronum_left >= offer.cost:
@@ -114,7 +105,6 @@ def generate_legal_actions(state: BattlegroundsState) -> list[LegalAction]:
             )
         return _number_actions(raw_actions)
 
-    # 1. Discover / hero selection choices mask all other actions
     if state.discover_options:
         for opt in state.discover_options:
             stats = f" ({opt.atk}/{opt.health})" if opt.card_type == "MINION" else ""
@@ -132,11 +122,9 @@ def generate_legal_actions(state: BattlegroundsState) -> list[LegalAction]:
             )
         return _number_actions(raw_actions)
 
-    # Only recruiting phase exposes full shop/board/hand actions
     if state.phase != "recruiting":
         return []
 
-    # 2. BUY from shop
     hand_full = len(state.hand) >= 10
     for idx, offer in enumerate(state.shop):
         if state.gold >= offer.cost and not hand_full:
@@ -160,7 +148,6 @@ def generate_legal_actions(state: BattlegroundsState) -> list[LegalAction]:
                 )
             )
 
-    # 3. PLAY from hand
     board_count = len(state.board)
     for idx, card in enumerate(state.hand):
         if card.cost > state.gold:
@@ -222,7 +209,6 @@ def generate_legal_actions(state: BattlegroundsState) -> list[LegalAction]:
                     )
                 )
 
-    # 4. SELL from board
     for idx, minion in enumerate(state.board):
         raw_actions.append(
             (
@@ -236,7 +222,6 @@ def generate_legal_actions(state: BattlegroundsState) -> list[LegalAction]:
             )
         )
 
-    # 5. REORDER adjacent minions on board (bounded: at most 6 actions)
     if board_count >= 2:
         for idx in range(board_count - 1):
             left = state.board[idx]
@@ -254,7 +239,6 @@ def generate_legal_actions(state: BattlegroundsState) -> list[LegalAction]:
                 )
             )
 
-    # 6. Tavern controls: UPGRADE, REFRESH, FREEZE, HERO_POWER
     if state.tavern_tier < 6 and state.gold >= state.upgrade_cost:
         raw_actions.append(
             (
@@ -302,7 +286,6 @@ def generate_legal_actions(state: BattlegroundsState) -> list[LegalAction]:
             )
         )
 
-    # 7. END_TURN is always available during recruiting
     raw_actions.append(("END_TURN", "END_TURN (finish recruiting)", {}))
     return _number_actions(raw_actions)
 
@@ -322,19 +305,16 @@ def _number_actions(
 
 
 def estimate_tokens(text: str, tokenizer: Any | None = None) -> int:
-    """Count tokens using a HF tokenizer if available, else conservative heuristic."""
     if tokenizer is not None:
         try:
             ids = tokenizer(text, add_special_tokens=False).input_ids
             return len(ids)
         except Exception:
             pass
-    # Conservative ~3.2 chars/token estimate plus small safety buffer
     return max(1, (len(text) + 2) // 3)
 
 
 def format_state_text(state: BattlegroundsState) -> str:
-    """Render BattlegroundsState into a compact, deterministic text block."""
     hero = state.hero
     if hero is not None:
         hp_part = f"{hero.health}/{hero.max_health}" + (
@@ -431,7 +411,6 @@ def build_prompt(
     max_prompt_tokens: int = 1200,
     tokenizer: Any | None = None,
 ) -> list[dict[str, str]]:
-    """Build compact `[system, user]` chat messages within `max_prompt_tokens`."""
     state_block = format_state_text(state)
     actions_lines = ["Actions:"] + [f"[{a.action_id}] {a.label}" for a in legal_actions]
     actions_block = "\n".join(actions_lines)
@@ -440,7 +419,6 @@ def build_prompt(
     base_user = f"{state_block}\n\n{actions_block}"
     budget = max(128, max_prompt_tokens - sys_tokens - 16)
 
-    # Fit as many active playbook rules as budget allows
     rules = [r.strip() for r in (playbook_rules or []) if r and r.strip()]
     included_rules: list[str] = []
     if rules:
@@ -462,7 +440,6 @@ def build_prompt(
     else:
         user_content = base_user
 
-    # Hard safeguard if actions + state alone exceed budget: compact action labels
     if estimate_tokens(user_content, tokenizer) > budget:
         compact_actions = ["Actions:"] + [
             f"[{a.action_id}] {a.label[:48]}" for a in legal_actions
@@ -479,7 +456,6 @@ def build_prompt(
 
 
 def _extract_decision_think(text: str, *, fallback_label: str) -> str:
-    """Extract `<think>...</think>` with guaranteed non-empty CoT fallback."""
     think_match = _THINK_RE.search(text)
     if think_match:
         think_body = think_match.group(1).strip()
@@ -502,7 +478,6 @@ def parse_decision(
     response_text: str,
     legal_actions: list[LegalAction],
 ) -> ParsedDecision:
-    """Strictly parse `<think>...</think>` and `<action>id</action>` vs legal mask."""
     text = response_text or ""
 
     action_matches = _ACTION_RE.findall(text)
@@ -518,7 +493,6 @@ def parse_decision(
             error="Missing <action>ID</action> tag",
         )
 
-    # Use the final <action> tag if the model repeated it after revising its thought
     raw_id = action_matches[-1]
     try:
         action_id = int(raw_id)

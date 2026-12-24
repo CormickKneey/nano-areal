@@ -1,7 +1,3 @@
-//! Qwen2.5-Omni language tower (HF `Qwen2_5OmniThinkerTextModel`, Qwen2):
-//! GQA decoder with biased q/k/v (no q/k norm) and contiguous-section M-RoPE,
-//! run as one packed step over many sequences.
-
 use archon_core::{
     Adapter, AdapterSite, AttentionStore, Backend, DType, Embedded, Error, LogitsRows, Result, SeqChunk, Tensor,
     check_adapter,
@@ -14,18 +10,14 @@ use super::positions::{inv_freq, mrope_angles};
 struct Layer<B: Backend> {
     input_norm: RmsNorm<B>,
     post_norm: RmsNorm<B>,
-    /// q, k, v projections.
     qkv: FusedLinear<B>,
     o: Linear<B>,
-    /// gate, up projections.
     gate_up: FusedLinear<B>,
     down: Linear<B>,
 }
 
-/// Layers per [`Tensor::async_eval`] chunk of the forward graph.
 const ASYNC_EVAL_LAYERS: usize = 6;
 
-/// Adaptable linears of a layer, in site order.
 pub const SITE_MODULES: [&str; 7] = [
     "self_attn.q_proj",
     "self_attn.k_proj",
@@ -53,8 +45,6 @@ pub struct TextTower<B: Backend> {
 }
 
 impl<B: Backend> TextTower<B> {
-    /// `vb` points at the language model (`model`), `root` at the thinker
-    /// root (holding `lm_head`); adapter sites are named `{site_prefix}layers.{i}.*`.
     pub fn load(vb: &Weights<'_, B>, root: &Weights<'_, B>, c: &Config, site_prefix: &str) -> Result<Self> {
         let t = &c.text;
         let (hs, d) = (t.hidden_size, c.head_dim);
@@ -114,7 +104,6 @@ impl<B: Backend> TextTower<B> {
         })
     }
 
-    /// Token embeddings with placeholder rows replaced by media rows.
     fn embed_chunk(&self, chunk: &SeqChunk<'_, B>) -> Result<Tensor<B>> {
         let n = chunk.tokens.len();
         let mut pieces = Vec::new();
@@ -142,8 +131,6 @@ impl<B: Backend> TextTower<B> {
         Tensor::concat(&pieces.iter().collect::<Vec<_>>(), 0)
     }
 
-    /// Adaptable linears, [`SITES_PER_LAYER`] per layer in
-    /// [`SITE_MODULES`] order.
     pub fn sites(&self) -> &[AdapterSite] {
         &self.sites
     }
@@ -152,7 +139,6 @@ impl<B: Backend> TextTower<B> {
         self.layers.len()
     }
 
-    /// Embeddings of a packed batch: carry `[x]`, consts `[cos, sin]`.
     pub fn embed(&self, chunks: &[SeqChunk<'_, B>]) -> Result<Embedded<B>> {
         let (mut xs, mut positions) = (Vec::new(), Vec::new());
         for c in chunks {
@@ -172,9 +158,6 @@ impl<B: Backend> TextTower<B> {
         Ok(Embedded { carry: vec![x], consts })
     }
 
-    /// Decoder layer `li`. Residual adds are fused into the following norm:
-    /// the carry is `[x]` before layer 0 and `[x, delta]` after, `delta`
-    /// being the pending update of `x`.
     pub fn layer(
         &self,
         li: usize,
@@ -201,7 +184,6 @@ impl<B: Backend> TextTower<B> {
         Ok(vec![x, mlp])
     }
 
-    /// Residual stream after the last layer.
     fn resolve(carry: &[Tensor<B>]) -> Result<Tensor<B>> {
         match carry {
             [x] => Ok(x.clone()),
@@ -210,12 +192,10 @@ impl<B: Backend> TextTower<B> {
         }
     }
 
-    /// Final norm + LM head of residual rows: `(n, vocab)` f32.
     fn head_rows(&self, x: &Tensor<B>) -> Result<Tensor<B>> {
         self.lm_head.forward(&self.norm.forward(x)?)?.cast(DType::F32)
     }
 
-    /// Logits of packed `rows` of the last layer's carry.
     pub fn head(&self, carry: &[Tensor<B>], rows: &[usize]) -> Result<Tensor<B>> {
         let ids: Vec<i32> = rows.iter().map(|&r| r as i32).collect();
         let ids = Tensor::from_i32(&ids, &[ids.len()])?;
@@ -237,8 +217,6 @@ impl<B: Backend> TextTower<B> {
         let Embedded { mut carry, consts } = self.embed(chunks)?;
         for li in 0..self.layers.len() {
             carry = self.layer(li, &carry, &consts, attn, adapter)?;
-            // Let the device start on the layers built so far (the pending
-            // update depends on everything else of the layer).
             if li % ASYNC_EVAL_LAYERS == ASYNC_EVAL_LAYERS - 1
                 && let Some(d) = carry.last()
             {

@@ -1,14 +1,7 @@
-//! [`PackedCausal`]: the training [`AttentionStore`] — whole sequences
-//! packed into one batch, causal attention within each, no KV cache.
-
 use archon_core::attention::check_attend;
 use archon_core::tensor::sdpa;
 use archon_core::{AttentionStore, AttnMask, Backend, Result, Tensor};
 
-/// Each sequence attends causally to itself only. Equivalent to a fresh
-/// prefill of every sequence, so the logits equal the serving engine's
-/// (the paged store is checked against the dense one by the conformance
-/// suite).
 #[derive(Clone, Debug)]
 pub struct PackedCausal {
     lens: Vec<usize>,
@@ -20,7 +13,6 @@ impl PackedCausal {
     }
 }
 
-/// `(n, H, D)` rows -> `(1, H, n, D)`.
 fn heads_first<B: Backend>(t: &Tensor<B>, start: usize, n: usize, heads: usize, d: usize) -> Result<Tensor<B>> {
     t.slice(0, start, start + n)?.permute(&[1, 0, 2])?.reshape(&[1, heads, n, d])
 }

@@ -1,6 +1,3 @@
-//! `EngineHandle` plumbing on the reference backend: streams carry what the
-//! synchronous engine produces, dropped streams abort, shutdown aborts.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,7 +23,6 @@ fn request(i: u32, max_tokens: usize) -> Request {
     Request::new(prompt, Vec::new(), SamplingParams { ignore_eos: true, ..SamplingParams::greedy(max_tokens) })
 }
 
-/// The synchronous engine serving `requests` together.
 fn direct(requests: &[Request]) -> Vec<Vec<TokenOutput>> {
     let mut engine = Engine::new(load().unwrap(), config()).unwrap();
     for (i, r) in requests.iter().enumerate() {
@@ -131,8 +127,6 @@ fn load_errors_reach_the_caller() {
     assert!(err.is_err());
 }
 
-/// Jobs run on the engine thread between steps; an adapter swap stamps the
-/// new policy version on later tokens.
 #[test]
 fn jobs_and_adapter_swaps() {
     let handle = EngineHandle::spawn(config(), load).unwrap();
@@ -149,7 +143,6 @@ fn jobs_and_adapter_swaps() {
 #[test]
 fn idle_jobs_wait_for_requests() {
     let handle = EngineHandle::spawn(config(), load).unwrap();
-    // Park the engine in a job so the request and the idle job queue behind it.
     let gate = handle.job(|_: &mut Engine<Reference>| std::thread::sleep(Duration::from_millis(50)));
     let stream = handle.submit(request(0, 6));
     let idle = handle.idle_job(None, |e: &mut Engine<Reference>| (e.has_work(), e.stats().generated_tokens));
@@ -159,7 +152,6 @@ fn idle_jobs_wait_for_requests() {
     assert_eq!(generated, 6, "the idle job ran before the request finished");
     assert_eq!(stream.blocking_collect().unwrap().tokens.len(), 6);
 
-    // A due deadline runs it between two steps instead.
     let gate = handle.job(|_: &mut Engine<Reference>| std::thread::sleep(Duration::from_millis(20)));
     let stream = handle.submit(request(1, 40));
     let due = handle.idle_job(Some(Duration::ZERO), |e: &mut Engine<Reference>| e.has_work());

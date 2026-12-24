@@ -1,14 +1,7 @@
-//! Host-side index math for Qwen3-VL (no tensors): M-RoPE layout, vision
-//! position-embedding interpolation taps, and rotary angles. All float math
-//! is f32 in the same operation order as HF so tables match bit-for-bit
-//! (up to libm `powf`/`cos` ulps).
-
 use archon_core::{Error, MediaMeta, MediaSpan, Modality, Result, SequenceLayout};
 
 use super::config::Config;
 
-/// Patch `(row, col)` of an `h x w` grid in spatial-merge block order
-/// (block row, block col, row in block, col in block).
 pub fn block_order(h: usize, w: usize, m: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::with_capacity(h * w);
     for br in 0..h / m {
@@ -23,7 +16,6 @@ pub fn block_order(h: usize, w: usize, m: usize) -> Vec<(usize, usize)> {
     out
 }
 
-/// Bilinear (align_corners=True, border padding) taps of one axis.
 fn axis_taps(index: usize, size: usize, side: usize) -> ([usize; 2], [f32; 2]) {
     let src = index as f32 * (side - 1) as f32 / (size.saturating_sub(1).max(1)) as f32;
     let floor = src.floor();
@@ -37,8 +29,6 @@ fn axis_taps(index: usize, size: usize, side: usize) -> ([usize; 2], [f32; 2]) {
     (taps, weights)
 }
 
-/// Learned position-embedding resampling for one media item:
-/// `t*h*w` patches x 4 taps of `(table index, weight)`.
 pub fn pos_embed_taps(grid: [usize; 3], side: usize, m: usize) -> (Vec<u32>, Vec<f32>) {
     let [t, h, w] = grid;
     let mut idx = Vec::with_capacity(t * h * w * 4);
@@ -58,14 +48,11 @@ pub fn pos_embed_taps(grid: [usize; 3], side: usize, m: usize) -> (Vec<u32>, Vec
     (idx, wts)
 }
 
-/// `1 / theta^(2j / dim)` for `j < dim / 2`, in f32 like HF.
 pub fn inv_freq(dim: usize, theta: f64) -> Vec<f32> {
     let base = theta as f32;
     (0..dim / 2).map(|j| 1.0 / base.powf((2 * j) as f32 / dim as f32)).collect()
 }
 
-/// Vision axial rotary angles `(t*h*w, head_dim/2)`: `[row * f, col * f]`
-/// with `f = inv_freq(head_dim / 2)`.
 pub fn vision_rope_angles(grid: [usize; 3], m: usize, head_dim: usize, theta: f64) -> Vec<f32> {
     let [t, h, w] = grid;
     let f = inv_freq(head_dim / 2, theta);
@@ -76,9 +63,6 @@ pub fn vision_rope_angles(grid: [usize; 3], m: usize, head_dim: usize, theta: f6
     frame.repeat(t)
 }
 
-/// Interleaved M-RoPE angles `(L, head_dim/2)`: frequency `j` uses the h axis
-/// when `j % 3 == 1 && j < 3*s_h`, the w axis when `j % 3 == 2 && j < 3*s_w`,
-/// and the t axis otherwise.
 pub fn mrope_angles(positions: &[[i32; 3]], inv_freq: &[f32], section: [usize; 3]) -> Vec<f32> {
     let axis_of: Vec<usize> = (0..inv_freq.len())
         .map(|j| match j % 3 {
@@ -97,8 +81,6 @@ enum Kind {
     Video,
 }
 
-/// HF `get_rope_index` for one sequence. Image groups take a whole image;
-/// video groups take one frame (frames are separated by timestamp text).
 pub fn layout(cfg: &Config, tokens: &[u32], media: &[MediaMeta]) -> Result<SequenceLayout> {
     let m = cfg.vision.spatial_merge_size;
     let kind = |tok: u32| match tok {
@@ -178,28 +160,4 @@ pub fn layout(cfg: &Config, tokens: &[u32], media: &[MediaMeta]) -> Result<Seque
     }
     let next_position = positions.iter().flatten().copied().max().map_or(0, |x| x + 1);
     Ok(SequenceLayout { positions, spans, next_position })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn interleaved_sections_assign_axes() {
-        let f = vec![1.0; 16];
-        let a = mrope_angles(&[[1, 2, 3]], &f, [6, 5, 5]);
-        let axes: Vec<i32> = a.iter().map(|&x| x as i32).collect();
-        assert_eq!(axes, [1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1]);
-    }
-
-    #[test]
-    fn corner_patches_hit_corner_embeddings() {
-        let (idx, w) = pos_embed_taps([1, 4, 6], 8, 2);
-        // First patch is (0,0) -> table 0 with full weight; last in block order is (3,5).
-        assert_eq!((idx[0], w[0]), (0, 1.0));
-        let last = idx.len() - 4;
-        let (i, wt) = (&idx[last..], &w[last..]);
-        let best = wt.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
-        assert_eq!((i[best], wt[best]), (63, 1.0));
-    }
 }

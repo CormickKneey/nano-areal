@@ -1,25 +1,3 @@
-//! The train-serve loop on one engine.
-//!
-//! * Producers: rollouts run as tasks talking to the engine. A rollout
-//!   starts only while `consumed + pending < (steps + η + 1) · groups_per_step`
-//!   (AReaL's staleness capacity: no group can start more than η versions
-//!   before the step that will consume it), `inflight < max_inflight` and
-//!   fewer than `steps · groups_per_step` groups have started.
-//! * Consumer: takes `groups_per_step` fresh groups ([`Buffer::take`], which
-//!   discards off-policy ones), applies the truncation policy, and runs one
-//!   policy-gradient step on the engine thread: `begin` as a job, each
-//!   micro-batch as an **idle job** (inference first — rollouts and served
-//!   requests are never delayed by training, unless `train_max_wait`
-//!   elapses), then gradients + AdamW + the adapter swap as one job.
-//!   Requests in flight across the swap continue under the new version
-//!   (partial rollout; each token records its version).
-//! * Evaluation runs between steps, so the policy is pinned meanwhile.
-//!
-//! With η = 0 the loop is synchronous and on-policy: every trained token
-//! was sampled by the version being trained. [`run_with`] adds [`Hooks`]: a
-//! stop signal (ends the run after the current step, adapter saved) and a
-//! per-step callback, for open-ended runs fed by an external agent.
-
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -39,31 +17,18 @@ use crate::trajectory::{Trajectory, Truncation};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunConfig {
-    /// Policy updates to run (`u64::MAX`: until stopped, see [`Hooks`]).
     pub steps: u64,
-    /// Advantage groups per update.
     pub groups_per_step: usize,
-    /// η: how many versions a group's oldest token may lag the trainer
-    /// (0 = synchronous on-policy).
     pub max_offpolicyness: u64,
-    /// Rollouts in flight at once.
     pub max_inflight: usize,
-    /// Run a training micro-batch after it waited this long for an idle
-    /// engine (`None`: only when idle).
     pub train_max_wait_s: Option<f64>,
     pub truncation: Truncation,
-    /// Evaluate before every `eval_every`-th step and after the last (0: never).
     pub eval_every: u64,
-    /// Save the adapter every `save_every` steps and at the end (0: at the end only).
     pub save_every: u64,
     pub seed: u64,
-    /// Run directory: `config.json`, `metrics.jsonl`, `evals.jsonl`,
-    /// `trajectories.jsonl` (+ `media/`), `adapter/`.
     pub out: Option<PathBuf>,
     pub record_trajectories: bool,
-    /// Also store the trajectories' media (needed to replay them).
     pub record_media: bool,
-    /// A progress line per step on stderr.
     pub log: bool,
 }
 
@@ -90,30 +55,22 @@ impl Default for RunConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StepMetrics {
     pub step: u64,
-    /// Policy version after the update.
     pub version: u64,
     pub groups: usize,
     pub trajectories: usize,
     pub reward_mean: f64,
     pub reward_std: f64,
-    /// Means of the trajectories' info entries.
     pub info: BTreeMap<String, f64>,
     pub truncated: usize,
     pub completion_tokens_mean: f64,
-    /// Trainer version minus each trajectory's head version.
     pub head_gap_max: u64,
     pub head_gap_mean: f64,
-    /// Trajectories sampled by more than one version (partial rollouts).
     pub mixed_version: usize,
-    /// Groups discarded as off-policy while taking this step's batch.
     pub discarded_groups: usize,
-    /// Waiting for rollouts.
     pub wait_s: f64,
-    /// Training, including waits for an idle engine.
     pub train_s: f64,
     pub step_s: f64,
     pub elapsed_s: f64,
-    /// Tokens the engine generated during the step (rollouts and evals).
     pub generated_tokens: u64,
     pub train: StepReport,
 }
@@ -127,20 +84,14 @@ pub struct RunSummary {
     pub seconds: f64,
 }
 
-/// A per-step callback ([`Hooks::on_step`]).
 pub type OnStep = Box<dyn Fn(&StepMetrics) + Send + Sync>;
 
-/// Optional runner callbacks ([`run_with`]).
 #[derive(Default)]
 pub struct Hooks {
-    /// Resolving ends the run after the current step; the run still
-    /// evaluates (if configured), saves the adapter and returns its summary.
     pub stop: Option<BoxFuture<'static, ()>>,
-    /// Called after every step with its metrics.
     pub on_step: Option<OnStep>,
 }
 
-/// Producer state (see the module docs).
 #[derive(Default)]
 struct Prod {
     steps: u64,
@@ -155,7 +106,6 @@ struct Prod {
 
 struct Shared {
     prod: Mutex<Prod>,
-    /// Wakes the producer loop (one waiter: `notify_one` keeps a permit).
     wake: Notify,
     buffer: Buffer,
 }
@@ -202,7 +152,6 @@ async fn produce(shared: Arc<Shared>, env: Arc<dyn Environment>, engine: EngineH
             if p.stop {
                 break;
             }
-            // Never start a group no step will consume.
             while p.error.is_none()
                 && p.next < cfg.steps.saturating_mul(per_step)
                 && p.inflight < cfg.max_inflight
@@ -229,15 +178,12 @@ async fn produce(shared: Arc<Shared>, env: Arc<dyn Environment>, engine: EngineH
             }
         }
     }
-    // Dropping the rollouts drops their request streams: the engine aborts them.
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
 }
 
 type G<B> = Grad<B>;
 
-/// One policy-gradient step on the engine thread (see the module docs).
-/// The trainer comes back even when the step fails.
 async fn train_step<B: Backend>(
     engine: &EngineHandle,
     trainer: Trainer<B>,
@@ -311,9 +257,6 @@ fn mean_std(xs: impl Iterator<Item = f64> + Clone) -> (f64, f64) {
     (mean, var.sqrt())
 }
 
-/// Run `cfg.steps` updates: `init` builds the trainer on the engine thread
-/// from the engine's model (the engine must serve `Grad<B>`), then the
-/// runner swaps its adapter in and loops (see the module docs).
 pub async fn run<B, I>(
     engine: EngineHandle,
     init: I,
@@ -328,7 +271,6 @@ where
     run_with(engine, init, env, evaluator, cfg, Hooks::default()).await
 }
 
-/// [`run`] with [`Hooks`].
 pub async fn run_with<B, I>(
     engine: EngineHandle,
     init: I,

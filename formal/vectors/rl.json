@@ -1,0 +1,1565 @@
+[
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [],
+      "group_size": null,
+      "scale": false,
+      "on_incomplete": "batch",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [],
+      "denominators": [],
+      "incomplete_groups": 0,
+      "skipped_groups": 0,
+      "scope": "batch"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [],
+      "group_size": 2,
+      "scale": true,
+      "on_incomplete": "zeros",
+      "group_ids": []
+    },
+    "output": {
+      "numerators": [],
+      "denominators": [],
+      "incomplete_groups": 0,
+      "skipped_groups": 0,
+      "scope": "batch"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        5
+      ],
+      "group_size": null,
+      "scale": true,
+      "on_incomplete": "batch",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        0
+      ],
+      "denominators": [
+        1
+      ],
+      "incomplete_groups": 0,
+      "skipped_groups": 0,
+      "scope": "batch"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "group_size": null,
+      "scale": false,
+      "on_incomplete": "batch",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        -6,
+        -2,
+        2,
+        6
+      ],
+      "denominators": [
+        4,
+        4,
+        4,
+        4
+      ],
+      "incomplete_groups": 0,
+      "skipped_groups": 0,
+      "scope": "batch"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "group_size": null,
+      "scale": true,
+      "on_incomplete": "batch",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        -6,
+        -2,
+        2,
+        6
+      ],
+      "denominators": [
+        4,
+        4,
+        4,
+        4
+      ],
+      "incomplete_groups": 0,
+      "skipped_groups": 0,
+      "scope": "batch"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        7,
+        7,
+        7
+      ],
+      "group_size": null,
+      "scale": true,
+      "on_incomplete": "batch",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        0,
+        0,
+        0
+      ],
+      "denominators": [
+        3,
+        3,
+        3
+      ],
+      "incomplete_groups": 0,
+      "skipped_groups": 0,
+      "scope": "batch"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "group_size": 0,
+      "scale": false,
+      "on_incomplete": "batch",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        -6,
+        -2,
+        2,
+        6
+      ],
+      "denominators": [
+        4,
+        4,
+        4,
+        4
+      ],
+      "incomplete_groups": 0,
+      "skipped_groups": 0,
+      "scope": "batch"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "group_size": 1,
+      "scale": true,
+      "on_incomplete": "zeros",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        -6,
+        -2,
+        2,
+        6
+      ],
+      "denominators": [
+        4,
+        4,
+        4,
+        4
+      ],
+      "incomplete_groups": 0,
+      "skipped_groups": 0,
+      "scope": "batch"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "group_size": 2,
+      "scale": false,
+      "on_incomplete": "batch",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        -1,
+        1,
+        -1,
+        1
+      ],
+      "denominators": [
+        2,
+        2,
+        2,
+        2
+      ],
+      "incomplete_groups": 0,
+      "skipped_groups": 0,
+      "scope": "group"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "group_size": 2,
+      "scale": true,
+      "on_incomplete": "batch",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        -1,
+        1,
+        -1,
+        1
+      ],
+      "denominators": [
+        2,
+        2,
+        2,
+        2
+      ],
+      "incomplete_groups": 0,
+      "skipped_groups": 0,
+      "scope": "group"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "group_size": 4,
+      "scale": false,
+      "on_incomplete": "zeros",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        -6,
+        -2,
+        2,
+        6
+      ],
+      "denominators": [
+        4,
+        4,
+        4,
+        4
+      ],
+      "incomplete_groups": 0,
+      "skipped_groups": 0,
+      "scope": "group"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        5,
+        5,
+        1,
+        3
+      ],
+      "group_size": 2,
+      "scale": true,
+      "on_incomplete": "batch",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        0,
+        0,
+        -2,
+        2
+      ],
+      "denominators": [
+        2,
+        2,
+        2,
+        2
+      ],
+      "incomplete_groups": 0,
+      "skipped_groups": 1,
+      "scope": "group"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        5,
+        5,
+        1,
+        3
+      ],
+      "group_size": 2,
+      "scale": false,
+      "on_incomplete": "batch",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        0,
+        0,
+        -2,
+        2
+      ],
+      "denominators": [
+        2,
+        2,
+        2,
+        2
+      ],
+      "incomplete_groups": 0,
+      "skipped_groups": 0,
+      "scope": "group"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        -3,
+        0,
+        4,
+        2,
+        -1,
+        6
+      ],
+      "group_size": 3,
+      "scale": true,
+      "on_incomplete": "zeros",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        -10,
+        -1,
+        11,
+        -1,
+        -10,
+        11
+      ],
+      "denominators": [
+        3,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "incomplete_groups": 0,
+      "skipped_groups": 0,
+      "scope": "group"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "group_size": 2,
+      "scale": false,
+      "on_incomplete": "batch",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        -10,
+        -5,
+        0,
+        5,
+        10
+      ],
+      "denominators": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ],
+      "incomplete_groups": 1,
+      "skipped_groups": 0,
+      "scope": "batch"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "group_size": 2,
+      "scale": false,
+      "on_incomplete": "zeros",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        -1,
+        1,
+        -1,
+        1,
+        0
+      ],
+      "denominators": [
+        2,
+        2,
+        2,
+        2,
+        1
+      ],
+      "incomplete_groups": 1,
+      "skipped_groups": 0,
+      "scope": "group"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        2,
+        2,
+        3,
+        4,
+        9
+      ],
+      "group_size": 2,
+      "scale": true,
+      "on_incomplete": "zeros",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        0,
+        0,
+        -1,
+        1,
+        0
+      ],
+      "denominators": [
+        2,
+        2,
+        2,
+        2,
+        1
+      ],
+      "incomplete_groups": 1,
+      "skipped_groups": 1,
+      "scope": "group"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1,
+        2
+      ],
+      "group_size": 3,
+      "scale": false,
+      "on_incomplete": "batch",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        -1,
+        1
+      ],
+      "denominators": [
+        2,
+        2
+      ],
+      "incomplete_groups": 1,
+      "skipped_groups": 0,
+      "scope": "batch"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1,
+        2
+      ],
+      "group_size": 3,
+      "scale": true,
+      "on_incomplete": "zeros",
+      "group_ids": null
+    },
+    "output": {
+      "numerators": [
+        0,
+        0
+      ],
+      "denominators": [
+        1,
+        1
+      ],
+      "incomplete_groups": 1,
+      "skipped_groups": 0,
+      "scope": "group"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "group_size": null,
+      "scale": false,
+      "on_incomplete": "batch",
+      "group_ids": [
+        "g0",
+        "g1",
+        "g0",
+        "g1"
+      ]
+    },
+    "output": {
+      "numerators": [
+        -2,
+        -2,
+        2,
+        2
+      ],
+      "denominators": [
+        2,
+        2,
+        2,
+        2
+      ],
+      "incomplete_groups": 0,
+      "skipped_groups": 0,
+      "scope": "group_ids"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "group_size": null,
+      "scale": true,
+      "on_incomplete": "batch",
+      "group_ids": [
+        "g0",
+        "g1",
+        "g0",
+        "g1"
+      ]
+    },
+    "output": {
+      "numerators": [
+        -2,
+        -2,
+        2,
+        2
+      ],
+      "denominators": [
+        2,
+        2,
+        2,
+        2
+      ],
+      "incomplete_groups": 0,
+      "skipped_groups": 0,
+      "scope": "group_ids"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1,
+        2,
+        3
+      ],
+      "group_size": null,
+      "scale": false,
+      "on_incomplete": "batch",
+      "group_ids": [
+        "g0",
+        "g0",
+        "g1"
+      ]
+    },
+    "output": {
+      "numerators": [
+        -1,
+        1,
+        0
+      ],
+      "denominators": [
+        2,
+        2,
+        1
+      ],
+      "incomplete_groups": 1,
+      "skipped_groups": 0,
+      "scope": "group_ids"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        2,
+        2,
+        2
+      ],
+      "group_size": null,
+      "scale": true,
+      "on_incomplete": "batch",
+      "group_ids": [
+        "g4",
+        "g4",
+        "g4"
+      ]
+    },
+    "output": {
+      "numerators": [
+        0,
+        0,
+        0
+      ],
+      "denominators": [
+        3,
+        3,
+        3
+      ],
+      "incomplete_groups": 0,
+      "skipped_groups": 0,
+      "scope": "group_ids"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1,
+        3,
+        5,
+        7
+      ],
+      "group_size": 2,
+      "scale": true,
+      "on_incomplete": "zeros",
+      "group_ids": [
+        "g0",
+        "g0",
+        "g0",
+        "g1"
+      ]
+    },
+    "output": {
+      "numerators": [
+        -6,
+        0,
+        6,
+        0
+      ],
+      "denominators": [
+        3,
+        3,
+        3,
+        1
+      ],
+      "incomplete_groups": 1,
+      "skipped_groups": 0,
+      "scope": "group_ids"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        -2,
+        4,
+        -6,
+        1,
+        0
+      ],
+      "group_size": null,
+      "scale": false,
+      "on_incomplete": "batch",
+      "group_ids": [
+        "g3",
+        "g1",
+        "g3",
+        "g2",
+        "g1"
+      ]
+    },
+    "output": {
+      "numerators": [
+        4,
+        4,
+        -4,
+        0,
+        -4
+      ],
+      "denominators": [
+        2,
+        2,
+        2,
+        1,
+        2
+      ],
+      "incomplete_groups": 1,
+      "skipped_groups": 0,
+      "scope": "group_ids"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1,
+        2
+      ],
+      "group_size": null,
+      "scale": false,
+      "on_incomplete": "batch",
+      "group_ids": [
+        "g0"
+      ]
+    },
+    "output": {
+      "error": "group_ids must match the reward batch"
+    }
+  },
+  {
+    "input": {
+      "fn": "group_advantages",
+      "rewards": [
+        1
+      ],
+      "group_size": 2,
+      "scale": false,
+      "on_incomplete": "batch",
+      "group_ids": [
+        "g0",
+        "g1"
+      ]
+    },
+    "output": {
+      "error": "group_ids must match the reward batch"
+    }
+  },
+  {
+    "input": {
+      "fn": "is_offpolicy",
+      "version_gap": 0,
+      "max": 0
+    },
+    "output": false
+  },
+  {
+    "input": {
+      "fn": "is_offpolicy",
+      "version_gap": 1,
+      "max": 0
+    },
+    "output": true
+  },
+  {
+    "input": {
+      "fn": "is_offpolicy",
+      "version_gap": 5,
+      "max": 5
+    },
+    "output": false
+  },
+  {
+    "input": {
+      "fn": "is_offpolicy",
+      "version_gap": 6,
+      "max": 5
+    },
+    "output": true
+  },
+  {
+    "input": {
+      "fn": "is_offpolicy",
+      "version_gap": 2,
+      "max": 4
+    },
+    "output": false
+  },
+  {
+    "input": {
+      "fn": "is_offpolicy",
+      "version_gap": -1,
+      "max": 5
+    },
+    "output": true
+  },
+  {
+    "input": {
+      "fn": "is_offpolicy",
+      "version_gap": 0,
+      "max": -1
+    },
+    "output": true
+  },
+  {
+    "input": {
+      "fn": "is_offpolicy",
+      "version_gap": 3,
+      "max": -2
+    },
+    "output": true
+  },
+  {
+    "input": {
+      "fn": "is_stale",
+      "version": 5,
+      "max": 2,
+      "heads": []
+    },
+    "output": false
+  },
+  {
+    "input": {
+      "fn": "is_stale",
+      "version": 5,
+      "max": 2,
+      "heads": [
+        null
+      ]
+    },
+    "output": false
+  },
+  {
+    "input": {
+      "fn": "is_stale",
+      "version": 5,
+      "max": 2,
+      "heads": [
+        3
+      ]
+    },
+    "output": false
+  },
+  {
+    "input": {
+      "fn": "is_stale",
+      "version": 6,
+      "max": 2,
+      "heads": [
+        3
+      ]
+    },
+    "output": true
+  },
+  {
+    "input": {
+      "fn": "is_stale",
+      "version": 5,
+      "max": 2,
+      "heads": [
+        7
+      ]
+    },
+    "output": true
+  },
+  {
+    "input": {
+      "fn": "is_stale",
+      "version": 4,
+      "max": 0,
+      "heads": [
+        4
+      ]
+    },
+    "output": false
+  },
+  {
+    "input": {
+      "fn": "is_stale",
+      "version": 5,
+      "max": 2,
+      "heads": [
+        4,
+        null,
+        2
+      ]
+    },
+    "output": true
+  },
+  {
+    "input": {
+      "fn": "is_stale",
+      "version": 5,
+      "max": 2,
+      "heads": [
+        4,
+        3,
+        null
+      ]
+    },
+    "output": false
+  },
+  {
+    "input": {
+      "fn": "is_stale",
+      "version": 0,
+      "max": 0,
+      "heads": [
+        0,
+        0
+      ]
+    },
+    "output": false
+  },
+  {
+    "input": {
+      "fn": "submit",
+      "steps": []
+    },
+    "output": []
+  },
+  {
+    "input": {
+      "fn": "submit",
+      "steps": [
+        {
+          "submit": []
+        }
+      ]
+    },
+    "output": [
+      {
+        "status": 200
+      }
+    ]
+  },
+  {
+    "input": {
+      "fn": "submit",
+      "steps": [
+        {
+          "submit": [
+            {
+              "id": "ep-1",
+              "reward": 1,
+              "advantage": null
+            },
+            {
+              "id": "ep-2",
+              "reward": 2,
+              "advantage": null
+            }
+          ]
+        },
+        {
+          "submit": [
+            {
+              "id": "ep-3",
+              "reward": 1,
+              "advantage": 1
+            }
+          ]
+        },
+        {
+          "submit": []
+        },
+        {
+          "submit": [
+            {
+              "id": "ep-4",
+              "reward": 4,
+              "advantage": null
+            }
+          ]
+        }
+      ]
+    },
+    "output": [
+      {
+        "status": 200
+      },
+      {
+        "status": 400,
+        "message": "advantage: this run's episodes do not set it"
+      },
+      {
+        "status": 200
+      },
+      {
+        "status": 200
+      }
+    ]
+  },
+  {
+    "input": {
+      "fn": "submit",
+      "steps": [
+        {
+          "submit": []
+        },
+        {
+          "submit": [
+            {
+              "id": "ep-1",
+              "reward": 1,
+              "advantage": 2
+            },
+            {
+              "id": "ep-2",
+              "reward": 1,
+              "advantage": -1
+            }
+          ]
+        },
+        {
+          "submit": [
+            {
+              "id": "ep-3",
+              "reward": 3,
+              "advantage": null
+            }
+          ]
+        },
+        {
+          "submit": [
+            {
+              "id": "ep-4",
+              "reward": 1,
+              "advantage": 0
+            }
+          ]
+        }
+      ]
+    },
+    "output": [
+      {
+        "status": 200
+      },
+      {
+        "status": 200
+      },
+      {
+        "status": 400,
+        "message": "advantage: this run's episodes set it"
+      },
+      {
+        "status": 200
+      }
+    ]
+  },
+  {
+    "input": {
+      "fn": "submit",
+      "steps": [
+        {
+          "submit": [
+            {
+              "id": "ep-1",
+              "reward": 1,
+              "advantage": null
+            },
+            {
+              "id": "ep-1",
+              "reward": 1,
+              "advantage": null
+            }
+          ]
+        }
+      ]
+    },
+    "output": [
+      {
+        "status": 400,
+        "message": "episode ep-1 submitted twice"
+      }
+    ]
+  },
+  {
+    "input": {
+      "fn": "submit",
+      "steps": [
+        {
+          "submit": [
+            {
+              "id": "ep-1",
+              "reward": "nan",
+              "advantage": null
+            }
+          ]
+        }
+      ]
+    },
+    "output": [
+      {
+        "status": 400,
+        "message": "episode ep-1: reward and advantage must be finite"
+      }
+    ]
+  },
+  {
+    "input": {
+      "fn": "submit",
+      "steps": [
+        {
+          "submit": [
+            {
+              "id": "ep-1",
+              "reward": 1,
+              "advantage": null
+            },
+            {
+              "id": "ep-1",
+              "reward": "nan",
+              "advantage": null
+            }
+          ]
+        }
+      ]
+    },
+    "output": [
+      {
+        "status": 400,
+        "message": "episode ep-1 submitted twice"
+      }
+    ]
+  },
+  {
+    "input": {
+      "fn": "submit",
+      "steps": [
+        {
+          "submit": [
+            {
+              "id": "ep-1",
+              "reward": "nan",
+              "advantage": null
+            },
+            {
+              "id": "ep-1",
+              "reward": 1,
+              "advantage": null
+            }
+          ]
+        }
+      ]
+    },
+    "output": [
+      {
+        "status": 400,
+        "message": "episode ep-1: reward and advantage must be finite"
+      }
+    ]
+  },
+  {
+    "input": {
+      "fn": "submit",
+      "steps": [
+        {
+          "submit": [
+            {
+              "id": "ep-2",
+              "reward": "inf",
+              "advantage": null
+            }
+          ]
+        },
+        {
+          "submit": [
+            {
+              "id": "ep-3",
+              "reward": "-inf",
+              "advantage": null
+            }
+          ]
+        },
+        {
+          "submit": [
+            {
+              "id": "ep-4",
+              "reward": 1,
+              "advantage": "nan"
+            }
+          ]
+        },
+        {
+          "submit": [
+            {
+              "id": "ep-5",
+              "reward": 1,
+              "advantage": "-inf"
+            }
+          ]
+        }
+      ]
+    },
+    "output": [
+      {
+        "status": 400,
+        "message": "episode ep-2: reward and advantage must be finite"
+      },
+      {
+        "status": 400,
+        "message": "episode ep-3: reward and advantage must be finite"
+      },
+      {
+        "status": 400,
+        "message": "episode ep-4: reward and advantage must be finite"
+      },
+      {
+        "status": 400,
+        "message": "episode ep-5: reward and advantage must be finite"
+      }
+    ]
+  },
+  {
+    "input": {
+      "fn": "submit",
+      "steps": [
+        {
+          "submit": [
+            {
+              "id": "ep-1",
+              "reward": 1,
+              "advantage": 1
+            },
+            {
+              "id": "ep-2",
+              "reward": 2,
+              "advantage": null
+            }
+          ]
+        },
+        {
+          "submit": [
+            {
+              "id": "ep-2",
+              "reward": 2,
+              "advantage": null
+            },
+            {
+              "id": "ep-1",
+              "reward": 1,
+              "advantage": 1
+            }
+          ]
+        }
+      ]
+    },
+    "output": [
+      {
+        "status": 400,
+        "message": "advantage: set it on every episode or on none"
+      },
+      {
+        "status": 400,
+        "message": "advantage: set it on every episode or on none"
+      }
+    ]
+  },
+  {
+    "input": {
+      "fn": "submit",
+      "steps": [
+        {
+          "submit": [
+            {
+              "id": "ep-1",
+              "reward": 1,
+              "advantage": "inf"
+            },
+            {
+              "id": "ep-2",
+              "reward": 2,
+              "advantage": null
+            }
+          ]
+        }
+      ]
+    },
+    "output": [
+      {
+        "status": 400,
+        "message": "episode ep-1: reward and advantage must be finite"
+      }
+    ]
+  },
+  {
+    "input": {
+      "fn": "submit",
+      "steps": [
+        {
+          "submit": [
+            {
+              "id": "ep-1",
+              "reward": 1,
+              "advantage": 1
+            },
+            {
+              "id": "ep-2",
+              "reward": 2,
+              "advantage": null
+            }
+          ]
+        },
+        {
+          "submit": [
+            {
+              "id": "ep-3",
+              "reward": 3,
+              "advantage": null
+            }
+          ]
+        },
+        {
+          "submit": [
+            {
+              "id": "ep-4",
+              "reward": 1,
+              "advantage": 1
+            }
+          ]
+        }
+      ]
+    },
+    "output": [
+      {
+        "status": 400,
+        "message": "advantage: set it on every episode or on none"
+      },
+      {
+        "status": 200
+      },
+      {
+        "status": 400,
+        "message": "advantage: this run's episodes do not set it"
+      }
+    ]
+  },
+  {
+    "input": {
+      "fn": "submit",
+      "steps": [
+        {
+          "submit": [
+            {
+              "id": "ep-1",
+              "reward": 1,
+              "advantage": 1
+            }
+          ]
+        },
+        {
+          "submit": [
+            {
+              "id": "ep-2",
+              "reward": 2,
+              "advantage": null
+            },
+            {
+              "id": "ep-2",
+              "reward": 2,
+              "advantage": null
+            }
+          ]
+        },
+        {
+          "submit": [
+            {
+              "id": "ep-3",
+              "reward": 3,
+              "advantage": null
+            },
+            {
+              "id": "ep-4",
+              "reward": 1,
+              "advantage": 1
+            }
+          ]
+        },
+        {
+          "submit": [
+            {
+              "id": "ep-5",
+              "reward": 5,
+              "advantage": null
+            }
+          ]
+        }
+      ]
+    },
+    "output": [
+      {
+        "status": 200
+      },
+      {
+        "status": 400,
+        "message": "episode ep-2 submitted twice"
+      },
+      {
+        "status": 400,
+        "message": "advantage: set it on every episode or on none"
+      },
+      {
+        "status": 400,
+        "message": "advantage: this run's episodes set it"
+      }
+    ]
+  },
+  {
+    "input": {
+      "fn": "submit",
+      "steps": [
+        {
+          "submit": [
+            {
+              "id": "ep-1",
+              "reward": 1,
+              "advantage": null
+            }
+          ]
+        },
+        "close",
+        {
+          "submit": [
+            {
+              "id": "ep-2",
+              "reward": 2,
+              "advantage": null
+            }
+          ]
+        },
+        {
+          "submit": []
+        },
+        "close"
+      ]
+    },
+    "output": [
+      {
+        "status": 200
+      },
+      {
+        "status": 200
+      },
+      {
+        "status": 503,
+        "message": "training is over"
+      },
+      {
+        "status": 503,
+        "message": "training is over"
+      },
+      {
+        "status": 200
+      }
+    ]
+  },
+  {
+    "input": {
+      "fn": "submit",
+      "steps": [
+        "close",
+        {
+          "submit": [
+            {
+              "id": "ep-1",
+              "reward": 1,
+              "advantage": null
+            },
+            {
+              "id": "ep-1",
+              "reward": 1,
+              "advantage": null
+            }
+          ]
+        }
+      ]
+    },
+    "output": [
+      {
+        "status": 200
+      },
+      {
+        "status": 503,
+        "message": "training is over"
+      }
+    ]
+  }
+]

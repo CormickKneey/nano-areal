@@ -1,14 +1,3 @@
-//! Qwen2.5-Omni vision tower (HF `Qwen2_5OmniVisionEncoder`, the
-//! Qwen2.5-VL ViT): bias-free conv3d patch embed, axial 2D rotary, blocks of
-//! RMSNorm + q/k/v attention + SwiGLU MLP (all biased) that attend within
-//! `window_size` windows except the `fullatt_block_indexes` blocks (whole
-//! frame), and a 2x2 patch merger (RMSNorm + GELU MLP).
-//!
-//! HF permutes the patches into window order before the blocks
-//! (`get_vision_window_index`) and back after the merger; the permutation is
-//! applied here to the host pixels and rotary angles, so window and frame
-//! attention are both plain segment masks.
-
 use archon_core::tensor::sdpa;
 use archon_core::{AttnMask, Backend, DType, Error, MediaEmbedding, MediaInput, Result, Tensor};
 use archon_nn::{Activation, FusedLinear, Linear, RmsNorm, Weights, rope_tables};
@@ -37,7 +26,6 @@ pub struct VisionTower<B: Backend> {
     head_dim: usize,
     patch_dim: usize,
     merge: usize,
-    /// Merged tokens per window side (`window_size / merge / patch`).
     window: usize,
     rope_theta: f64,
     dtype: DType,
@@ -91,14 +79,12 @@ impl<B: Backend> VisionTower<B> {
         })
     }
 
-    /// Encode a batch of images/videos in one packed pass.
     pub fn forward(&self, inputs: &[&MediaInput]) -> Result<Vec<MediaEmbedding<B>>> {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
         let m2 = self.merge * self.merge;
         let half = self.head_dim / 2;
-        // Patch rows / rope rows / merged rows in window order.
         let (mut pixels, mut angles, mut order) = (Vec::new(), Vec::new(), Vec::new());
         let (mut cu_frame, mut cu_window) = (vec![0usize], vec![0usize]);
         for inp in inputs {
@@ -148,7 +134,6 @@ impl<B: Backend> VisionTower<B> {
         let merged = self.ln_q.forward(&x)?.reshape(&[rows, self.hidden() * m2])?;
         let merged = self.fc2.forward(&self.fc1.forward(&merged)?.gelu_erf()?)?;
 
-        // Back to raster (merge-block) order: `merged[argsort(order)]`.
         let mut inverse = vec![0i32; rows];
         for (i, &o) in order.iter().enumerate() {
             inverse[o] = i as i32;
@@ -181,7 +166,6 @@ impl<B: Backend> VisionTower<B> {
         let part = |i: usize, rope: bool| -> Result<Tensor<B>> {
             let mut t = qkv[i].reshape(&[np, hh, d])?;
             if rope {
-                // f32 tables: HF applies the vision rotary in f32.
                 t = t.rope(cos, sin)?;
             }
             t.permute(&[1, 0, 2])?.reshape(&[1, hh, np, d])

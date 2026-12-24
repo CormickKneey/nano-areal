@@ -9,26 +9,6 @@
 #   "numpy>=2",
 # ]
 # ///
-"""Generate processor golden fixtures (media preprocessing + chat templates).
-
-The oracle is the HF processor stack of a real checkpoint: the torchvision
-image/video processors (default when torchvision is installed), the PIL image
-processor (what mlx-vlm runs), the jinja chat template and the tokenizer. Run
-from the repo root:
-
-    uv run tools/fixtures/gen_processor_fixtures.py \
-        --checkpoint ~/.cache/huggingface/hub/models--Qwen--Qwen3-VL-4B-Instruct/snapshots/<rev> \
-        --out fixtures/processor/qwen3-vl
-
-Everything except the tokenizer is committed (inputs and expected frames are
-lossless PNG, pixel_values are recorded as sha256 of their f32 LE bytes); the
-tokenizer is resolved from the manifest's checkpoint at test time. Before
-writing, the generator re-derives every pixel_values tensor from the recorded
-resized frames with the documented normalize + patchify formulas and fails
-unless they match HF bit for bit, so the recorded frames are a sufficient
-specification of the resize step.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -60,8 +40,6 @@ PROCESSOR_FILES = [
     "tokenizer_config.json",
 ]
 
-# Direct kernel cases: (name, (in_h, in_w), (out_h, out_w)); inputs are uniform
-# noise, the worst case for fixed-point rounding.
 RESIZE_CASES = [
     ("down2", (37, 53), (16, 24)),
     ("down7", (256, 192), (37, 27)),
@@ -74,7 +52,6 @@ RESIZE_CASES = [
     ("identity", (7, 9), (7, 9)),
 ]
 
-# Image cases: synthetic content, written to `media/<name>.<ext>`.
 IMAGE_CASES = [
     dict(name="a", hw=(220, 300)),
     dict(name="b", hw=(200, 512)),
@@ -89,8 +66,6 @@ IMAGE_CASES = [
 ]
 PIL_BACKEND_CASES = ["a", "tiny", "maxpix"]
 
-# Video cases: `frames` source frames at `fps`; `sample` = HF fps-based sampling;
-# `source` reuses another case's frames.
 VIDEO_CASES = [
     dict(name="v6", frames=6, hw=(120, 160), fps=2.0),
     dict(name="v5", frames=5, hw=(64, 96), fps=1.0),
@@ -130,9 +105,6 @@ CLICK_TOOL = {
     },
 }
 
-# Chat cases. `media` lists the media items in prompt order as "image:<case>"
-# or "video:<case>" (cases above); the processor call samples video frames iff
-# the referenced video case does.
 CHAT_CASES = [
     dict(
         name="text_system",
@@ -262,8 +234,6 @@ CHAT_CASES = [
 
 
 def synth(h: int, w: int, seed: int) -> np.ndarray:
-    """Deterministic RGB content: smooth sinusoids (compressible), saturated
-    rectangles (bicubic overshoot -> clamping) and a noise patch (rounding)."""
     rng = np.random.default_rng([SEED, seed])
     y, x = np.mgrid[0:h, 0:w].astype(np.float64)
     ph, fx, fy = rng.uniform(0, 2 * np.pi, 3), rng.uniform(1, 4, 3), rng.uniform(1, 4, 3)
@@ -282,7 +252,6 @@ def synth(h: int, w: int, seed: int) -> np.ndarray:
 
 
 def tv_resize(frames: np.ndarray, hw: tuple[int, int]) -> np.ndarray:
-    """(N, H, W, 3) u8 -> (N, h, w, 3) u8 via the exact torchvision call HF uses."""
     t = torch.from_numpy(np.ascontiguousarray(frames)).permute(0, 3, 1, 2).contiguous()
     out = tvF.resize(t, list(hw), interpolation=InterpolationMode.BICUBIC, antialias=True)
     return out.permute(0, 2, 3, 1).contiguous().numpy()
@@ -293,7 +262,6 @@ def pil_resize(frame: np.ndarray, hw: tuple[int, int]) -> np.ndarray:
 
 
 def strip(frames: np.ndarray) -> np.ndarray:
-    """(N, h, w, 3) -> (N*h, w, 3) for single-PNG storage."""
     return frames.reshape(-1, *frames.shape[2:])
 
 
@@ -356,9 +324,6 @@ def gen_images(ckpt: Path, out: Path, processor) -> tuple[list[dict], dict]:
     cases, loaded = [], {}
     for i, case in enumerate(IMAGE_CASES):
         path = make_image_input(case, media_dir, 100 + i)
-        # What HF sees for a path/URL (load_image) is exif_transpose + convert;
-        # we hand the processor the transposed image in its original mode so
-        # its own convert_to_rgb (alpha composite onto white) is exercised.
         img = ImageOps.exif_transpose(Image.open(path))
         img.load()
         rgb = np.asarray(convert_to_rgb(img))
@@ -433,8 +398,6 @@ def gen_videos(out: Path, processor) -> tuple[list[dict], dict]:
         check_equal(f"video {case['name']}", ours, pv)
         assert our_grid == grid, (our_grid, grid)
         save_png(media_dir / f"{case['name']}.resized.png", strip(resized))
-        # `replace_video_token` groups by temporal_patch_size; `_calculate_timestamps`
-        # pads its argument in place: pass a copy.
         timestamps = [float(t) for t in processor._calculate_timestamps(list(indices), meta.fps, temporal)]
         loaded[case["name"]] = (frames, metadata, sample)
         cases.append(

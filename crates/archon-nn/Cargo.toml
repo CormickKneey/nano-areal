@@ -11,3 +11,4 @@ archon-core.workspace = true
 
 [dev-dependencies]
 archon-reference.workspace = true
+serde_json.workspace = true

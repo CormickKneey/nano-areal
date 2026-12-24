@@ -1,5 +1,3 @@
-"""BattlegroundsAgent(AgentBase): plays Battlegrounds against an archon endpoint."""
-
 from __future__ import annotations
 
 import asyncio
@@ -89,7 +87,6 @@ def _is_placeholder_hero(card_id: str | None, name: str | None) -> bool:
 
 
 def _recruiting_state_key(state: BattlegroundsState) -> tuple[Any, ...]:
-    """Compact fingerprint to detect when an active recruiting turn had zero change."""
     return (
         state.game_id,
         state.turn,
@@ -109,7 +106,6 @@ def _recruiting_state_key(state: BattlegroundsState) -> tuple[Any, ...]:
 
 
 def _action_signature(action: LegalAction) -> tuple[Any, ...]:
-    """Stable `(action_type, target_key)` signature for per-turn no-op detection."""
     p = action.params
     atype = action.action_type
     if atype in ("BUY", "BUY_TIMEWARPED"):
@@ -137,7 +133,6 @@ def _action_signature(action: LegalAction) -> tuple[Any, ...]:
 
 
 def _is_match_ready_to_register(state: BattlegroundsState) -> bool:
-    """Return True only once a match has actually started (turn>=1 or real hero)."""
     if state.phase == "game_over":
         return False
     if state.turn >= 1:
@@ -155,7 +150,6 @@ def _filter_suppressed_actions(
     legal_actions: list[LegalAction],
     suppressed_sigs: set[tuple[Any, ...]],
 ) -> list[LegalAction]:
-    """Exclude repeatedly failing no-op actions while keeping >=1 legal option."""
     if not suppressed_sigs or len(legal_actions) <= 1:
         return legal_actions
     kept = [
@@ -178,7 +172,6 @@ def _filter_suppressed_actions(
 
 
 def infer_archetype_tag(state: BattlegroundsState) -> str:
-    """Derive a concise board archetype tag from the final board tribes."""
     tribes = [
         m.minion_type for m in state.board if m.minion_type and m.minion_type != "All"
     ]
@@ -195,8 +188,6 @@ def infer_archetype_tag(state: BattlegroundsState) -> str:
 
 @dataclass
 class MatchSummary:
-    """Metadata captured from the most recent Battlegrounds episode."""
-
     match_id: str
     started_at: str
     ended_at: str
@@ -213,8 +204,6 @@ class MatchSummary:
 
 
 class DryRunMatchSimulator:
-    """Deterministic lightweight BG simulator for offline dry-run RL episodes."""
-
     _SHOP_POOL: tuple[tuple[str, str, int, int, str, int], ...] = (
         ("CFM_315", "Alleycat", 1, 1, "Beast", 1),
         ("BGS_115", "Sellemental", 2, 2, "Elemental", 1),
@@ -284,7 +273,6 @@ class DryRunMatchSimulator:
         self.state.shop_frozen = False
 
     def apply(self, action: LegalAction) -> int:
-        """Apply a LegalAction; return combat_hp_delta if END_TURN ran combat."""
         s = self.state
         p = action.params
 
@@ -408,7 +396,6 @@ class DryRunMatchSimulator:
         hero_dead = s.hero is not None and s.hero.health <= 0
         if hero_dead or s.turn >= self.max_turns:
             s.phase = "game_over"
-            # Score placement deterministically from board strength + remaining HP
             hp_score = s.hero.effective_hp if s.hero else 0
             strength = board_power + hp_score // 4
             if hero_dead:
@@ -441,8 +428,6 @@ class DryRunMatchSimulator:
 
 
 class BattlegroundsAgent(AgentBase):
-    """AgentBase driving one full Hearthstone Battlegrounds match."""
-
     def __init__(
         self,
         *,
@@ -571,8 +556,6 @@ class BattlegroundsAgent(AgentBase):
         self._pending_mmr_before: int | None = None
         self._finalized_match_ids: set[str] = set()
         self.last_match_summary: MatchSummary | None = None
-        # Recorded policy requests of the current run(); ids missing from
-        # `last_match_summary.response_ids` (failed steps) are never rewarded.
         self.policy_response_ids: list[str] = []
 
     async def _maybe_relaunch_hearthstone(
@@ -583,7 +566,6 @@ class BattlegroundsAgent(AgentBase):
         stop_event: asyncio.Event | None = None,
         throttle_s: float | None = None,
     ) -> bool:
-        """Throttled self-healing Hearthstone launch/restart (default 90s)."""
         now = time.monotonic()
         effective_throttle = (
             self.relaunch_throttle_s
@@ -712,7 +694,6 @@ class BattlegroundsAgent(AgentBase):
         return enriched
 
     async def run(self, data: Any, **extra_kwargs) -> dict[str, float]:
-        """Run one full BG match (or dry-run replay) and return `{id: reward}`."""
         base_url = extra_kwargs["base_url"]
         api_key = extra_kwargs["api_key"]
         http_client = extra_kwargs.get("http_client")
@@ -824,7 +805,6 @@ class BattlegroundsAgent(AgentBase):
 
         action_probs: dict[str, float] = {}
         if choice.logprobs and choice.logprobs.content:
-            # Capture top token probabilities around the chosen action token
             for tok in choice.logprobs.content[-4:]:
                 if tok.token.strip().lstrip("-").isdigit():
                     action_probs[tok.token.strip()] = round(math.exp(tok.logprob), 6)
@@ -833,7 +813,6 @@ class BattlegroundsAgent(AgentBase):
             chosen = parsed.action
             invalid = False
         else:
-            # Safe fallback: END_TURN if available, otherwise first legal action
             end_turn = next(
                 (a for a in legal_actions if a.action_type == "END_TURN"),
                 legal_actions[0],
@@ -924,7 +903,6 @@ class BattlegroundsAgent(AgentBase):
         return outcome, chosen, turn_record
 
     async def _record_observed_mmr(self, rating: int | None) -> None:
-        """Record a BG_LOBBY rating observation and backfill any pending match."""
         if rating is None or isinstance(rating, bool):
             return
         value = int(rating)
@@ -1009,7 +987,6 @@ class BattlegroundsAgent(AgentBase):
             started_controller = True
 
         try:
-            # Option A: replay a Power.log fixture and decide on recruiting snapshots
             if "power_log_lines" in config or "power_log_path" in config:
                 lines = config.get("power_log_lines")
                 if lines is None:
@@ -1070,7 +1047,6 @@ class BattlegroundsAgent(AgentBase):
                     skip_match_upsert_if_empty=not replay_match_registered,
                 )
 
-            # Option B: interactive synthetic Battlegrounds match simulator
             seed = int(config.get("seed", 42))
             max_turns = int(config.get("max_turns", 3))
             sim = DryRunMatchSimulator(seed=seed, max_turns=max_turns)
@@ -1105,7 +1081,6 @@ class BattlegroundsAgent(AgentBase):
                     steps_in_turn >= self.max_steps_per_turn
                     and chosen.action_type != "END_TURN"
                 ):
-                    # Guard against infinite loops if model never chooses END_TURN
                     end_action = LegalAction(
                         0, "END_TURN", "END_TURN (forced step cap)", {}
                     )
@@ -1176,7 +1151,6 @@ class BattlegroundsAgent(AgentBase):
         if self.current_mmr is None and self.telemetry is not None:
             self.current_mmr = await self.telemetry.fetch_latest_mmr()
 
-        # Drain any stale game_over lines accumulated during a training pause
         if config.get("drain_stale_log") or (
             self.tailer.from_end and self.tailer._active_file is not None
         ):
@@ -1187,7 +1161,6 @@ class BattlegroundsAgent(AgentBase):
                     self.tailer.state.phase,
                 )
 
-        # Wait for game to enter an active phase
         initial_game_id = self.tailer.state.game_id
         explicit_match_id = bool(config.get("match_id"))
         match_id = str(config.get("match_id") or initial_game_id)
@@ -1270,7 +1243,6 @@ class BattlegroundsAgent(AgentBase):
         last_discover_sig: tuple[int, ...] | None = None
         discover_stuck_attempts = 0
         suppressed_discover_sigs: set[tuple[int, ...]] = set()
-        # Combat-to-recruiting animation sync & per-turn no-op action guard
         combat_ended_ts: float | None = None
         anim_wait_started_ts: float | None = None
         was_ui_transitioning = False
@@ -1321,8 +1293,6 @@ class BattlegroundsAgent(AgentBase):
                             controller.reset_stuck_state()
                         if not explicit_match_id:
                             match_id = state.game_id
-                        # Defer bg_matches upsert until turn>=1 or hero selection
-                        # to avoid empty 0-turn ghost rows on restarts/reconnects.
                         if _is_match_ready_to_register(state):
                             await _sync_match_row(match_id, state)
                     elif ev.kind == "combat_ended":
@@ -1334,7 +1304,6 @@ class BattlegroundsAgent(AgentBase):
                     elif ev.kind == "game_over":
                         saw_game_over_event = True
 
-                # Handle state transitions polled concurrently by DuplexStreamController
                 if not explicit_match_id and state.game_id != initial_game_id:
                     match_active = True
                     match_id = state.game_id
@@ -1382,9 +1351,6 @@ class BattlegroundsAgent(AgentBase):
                         noop_counts_by_sig.clear()
                         suppressed_action_sigs.clear()
 
-                    # Combat-to-recruiting animation sync: Power.log GameState emits
-                    # recruiting / Timewarped choices 8-20s before client animations
-                    # and the "招揽随从" banner finish. Wait cleanly before acting.
                     if self.tailer.parser.is_ui_transitioning:
                         now_anim = time.monotonic()
                         if anim_wait_started_ts is None:
@@ -1430,8 +1396,6 @@ class BattlegroundsAgent(AgentBase):
                             continue
                         combat_ended_ts = None
 
-                    # Clear stale/stuck DISCOVER choices after 3 unchanged attempts
-                    # (never clears active Timewarped Tavern shop offers).
                     if state.discover_options and not state.is_timewarped_shop:
                         curr_disc_sig = tuple(
                             d.entity_id for d in state.discover_options
@@ -1457,8 +1421,6 @@ class BattlegroundsAgent(AgentBase):
                         last_discover_sig = None
                         discover_stuck_attempts = 0
 
-                    # Per-turn no-op action guard: detect zero Power.log state change
-                    # after repeating the same action and suppress dead clicks.
                     state_key = _recruiting_state_key(state)
                     if last_executed_state_key is not None:
                         if state_key != last_executed_state_key:
@@ -1488,8 +1450,6 @@ class BattlegroundsAgent(AgentBase):
                                 suppressed_action_sigs.add(last_executed_action_sig)
                             last_executed_action_sig = None
 
-                    # If repeated in-match actions produced zero Power.log change,
-                    # a tutorial modal (好！/OK) or popup may be blocking the board.
                     if (
                         controller is not None
                         and self.visual_ui_grounding
@@ -1704,8 +1664,6 @@ class BattlegroundsAgent(AgentBase):
                             await asyncio.sleep(self.action_settle_s)
                             continue
 
-                # Visual game-over fallback: 8-player BG elimination stops writing
-                # Power.log without emitting STATE=COMPLETE or PLAYSTATE=LOST.
                 now_mono = time.monotonic()
                 idle_s = now_mono - last_power_event_ts
                 idle_recheck_s = min(15.0, max(self.power_idle_check_s * 0.25, 0.02))
@@ -1841,7 +1799,6 @@ class BattlegroundsAgent(AgentBase):
                     else:
                         visual_gameover_confirm_count = 0
 
-                # Visual UI Grounding mode: lobby / game_over / hero_select / popups
                 if (
                     controller is not None
                     and self.visual_ui_grounding
@@ -1852,7 +1809,6 @@ class BattlegroundsAgent(AgentBase):
                         if self.action_settle_s >= 0.25
                         else max(self.action_settle_s, 0.02)
                     )
-                    # Periodically check /health for missing Hearthstone window (>=30s)
                     now_h = time.monotonic()
                     health_poll_interval = (
                         min(5.0, max(self.missing_window_relaunch_s / 3.0, 0.02))

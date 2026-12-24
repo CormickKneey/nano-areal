@@ -1,19 +1,3 @@
-"""Shared case construction and output for real-checkpoint fixtures.
-
-Numpy + Pillow only, so every oracle (HF transformers via `gen_fixtures.py
---checkpoint`, mlx-vlm via `gen_mlx_fixtures.py`) sees identical token ids and
-pixel patches. Two kinds of cases:
-
-* synthetic (`build_cases`): random ordinary-text ids and uniform patches,
-  shaped like the tiny fixtures, followed by random decode tokens;
-* requests (`request_cases`): chats of the processor fixture with real media —
-  HF's `input_ids`, and HF's pixel values re-derived bit-exactly from the
-  recorded resized frames — followed by the oracle's own greedy continuation.
-
-Fixtures reference the checkpoint by path instead of copying weights and are
-written under `fixtures/hf/` (gitignored).
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -26,7 +10,6 @@ import safetensors.numpy
 from PIL import Image
 
 SEED = 20270113
-# Same structure as the tiny fixtures: (text run length) or (kind, (t, h, w)).
 SPECS: dict[str, list] = {
     "text": [17],
     "image": [5, ("image", (1, 8, 12)), 7],
@@ -36,8 +19,6 @@ SPECS: dict[str, list] = {
 }
 DECODE_TOKENS = 3
 
-# Processor-fixture chats run as model cases (single image, two images, video,
-# image + sampled video), each continued greedily by the oracle.
 PROCESSOR_FIXTURE = "processor/qwen3-vl"
 REQUESTS = {
     "request_image": "image",
@@ -49,13 +30,12 @@ GREEDY_TOKENS = 8
 
 
 def checkpoint_info(path: Path) -> dict:
-    """`{repo, revision, path}` for an HF-cache snapshot (or any directory)."""
     path = path.resolve()
     parts = path.parts
     info = dict(repo=None, revision=None, path=str(path))
     if "snapshots" in parts:
         i = parts.index("snapshots")
-        repo_dir = parts[i - 1]  # models--org--name
+        repo_dir = parts[i - 1]
         if repo_dir.startswith("models--"):
             info["repo"] = repo_dir[len("models--") :].replace("--", "/")
         info["revision"] = parts[i + 1] if i + 1 < len(parts) else None
@@ -84,11 +64,9 @@ def tokens(cfg: dict) -> dict:
 
 
 def build_cases(cfg: dict) -> list[dict]:
-    """Random ordinary-text ids, uniform [-1, 1] patches (normalized-pixel range)."""
     rng = np.random.default_rng(SEED)
     vc = cfg["vision_config"]
     tok = tokens(cfg)
-    # Ordinary text ids: below the first special token of the Qwen vocabularies.
     text_vocab = min(tok.values()) - 16
     m2 = vc["spatial_merge_size"] ** 2
     patch_dim = vc["in_channels"] * vc["temporal_patch_size"] * vc["patch_size"] ** 2
@@ -112,27 +90,23 @@ def build_cases(cfg: dict) -> list[dict]:
                 ids += [tok["vision_start"]] + [tok["image"]] * (t * per_frame) + [tok["vision_end"]]
             else:
                 for _ in range(t):
-                    ids += text(2)  # timestamp tokens
+                    ids += text(2)
                     ids += [tok["vision_start"]] + [tok["video"]] * per_frame + [tok["vision_end"]]
         cases.append(dict(name=name, ids=ids, media=media, decode=text(DECODE_TOKENS)))
     return cases
 
 
 def normalize_torch(u8: np.ndarray) -> np.ndarray:
-    """HF torchvision backend: rescale and normalize fused into (x - 127.5) / 127.5."""
     c = np.float32(127.5)
     return (u8.astype(np.float32) - c) / c
 
 
 def normalize_pil(u8: np.ndarray) -> np.ndarray:
-    """HF PIL backend: f64 rescale by 1/255, cast to f32, then (x - 0.5) / 0.5."""
     x = (u8.astype(np.float64) * (1 / 255)).astype(np.float32)
     return (x - np.float32(0.5)) / np.float32(0.5)
 
 
 def patchify(frames: np.ndarray, patch: int, temporal: int, merge: int) -> tuple[np.ndarray, list[int]]:
-    """(T, H, W, C) f32 -> (gt*gh*gw, C*temporal*patch*patch); pads T by
-    repeating the last frame (a single image is repeated `temporal` times)."""
     t, h, w, c = frames.shape
     if t % temporal:
         frames = np.concatenate([frames, np.repeat(frames[-1:], temporal - t % temporal, 0)])
@@ -148,9 +122,6 @@ def f32_sha256(x: np.ndarray) -> str:
 
 
 def request_cases(cfg: dict) -> list[dict]:
-    """`REQUESTS` from the processor fixture: HF `input_ids`, pixel values
-    rebuilt from the recorded resized frames (default torchvision backend) and
-    checked against the recorded sha256. `decode` is left to the oracle."""
     root = Path(__file__).resolve().parents[2] / "fixtures" / PROCESSOR_FIXTURE
     fx = json.loads((root / "cases.json").read_text())
     vc = cfg["vision_config"]
@@ -191,10 +162,6 @@ def write_fixture(
     results: list[tuple[dict, dict[str, np.ndarray]]],
     placeholder_tokens: dict | None = None,
 ) -> None:
-    """`results`: (case from `build_cases` / `request_cases` with `decode`
-    filled, output tensors) per case. Request cases record their chat and
-    `decode: greedy` (the decode tokens are the oracle's argmax).
-    `placeholder_tokens` defaults to the placeholder ids of a top-level (Qwen3-VL style) config."""
     out_dir.mkdir(parents=True, exist_ok=True)
     for old in out_dir.glob("case_*.safetensors"):
         old.unlink()

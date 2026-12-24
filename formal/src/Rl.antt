@@ -1,0 +1,564 @@
+from Prim.Native.Nat use ℕ, zero, suc, ◌≤◌, ◌+◌ as ◌+ₙ◌, ◌/◌ as ◌/ₙ◌, ◌%◌ as ◌%ₙ◌
+from native.Bool use eqb as eqbₙ, ltb as ltbₙ, eqb-eq-true_iff
+from native.Int use ℤ, of_nat, 𝟘, 𝟙, eqb as eqbᶻ, leb as lebᶻ, leb-eq-true_iff, ◌+◌, ◌*◌, ◌-◌, linear, of_nat-suc, mul-add, add-mul, one-mul
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌, not, beq
+from Prim.Native.String use String, ◌++◌ as ◌++ˢ◌
+from archon.Json use num
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, subst, ap, ◌∙◌
+
+unfoldable pub total : List ℤ → ℤ
+total [] = 𝟘
+total (r ∷ rs) = r + total rs
+
+unfoldable pub size : {A : Type 0} → List A → ℕ
+size [] = 0
+size (r ∷ rs) = suc (size rs)
+
+unfoldable pub shifted : ℤ → ℤ → List ℤ → List ℤ
+shifted n s [] = []
+shifted n s (r ∷ rs) = (n * r - s) ∷ shifted n s rs
+
+pub centered : List ℤ → List ℤ
+centered row = shifted (of_nat (size row)) (total row) row
+
+pub shifted-total : (n s : ℤ) (row : List ℤ) → total (shifted n s row) ≡ n * total row - of_nat (size row) * s
+unfolding total shifted size
+shifted-total n s [] = omega linear
+shifted-total n s (r ∷ rs) =
+    let ih = shifted-total n s rs in
+    let e1 : total (r ∷ rs) ≡ r + total rs = refl in
+    let e2 : total (shifted n s (r ∷ rs)) ≡ (n * r - s) + total (shifted n s rs) = refl in
+    let e3 : of_nat (size (r ∷ rs)) ≡ of_nat (size rs) + 𝟙 = of_nat-suc (size rs) in
+    let m1 : n * (r + total rs) ≡ n * r + n * total rs = mul-add n r (total rs) in
+    let m2 = add-mul (of_nat (size rs)) 𝟙 s in
+    let m3 = one-mul s in
+    rw (e1, e2, e3, m1, m2, m3) (omega (linear, ih))
+
+pub centered_sums_to_zero : (row : List ℤ) → total (centered row) ≡ 𝟘
+unfolding total centered
+centered_sums_to_zero row = let t = shifted-total (of_nat (size row)) (total row) row in omega (linear, t)
+
+unfoldable pub replicate : {A : Type 0} → ℕ → A → List A
+replicate zero a = []
+replicate (suc k) a = a ∷ replicate k a
+
+pub total-replicate : (k : ℕ) (c : ℤ) → total (replicate k c) ≡ of_nat k * c
+unfolding total replicate
+total-replicate zero c = omega linear
+total-replicate (suc k) c = let ih = total-replicate k c in omega (linear, ih, of_nat-suc k)
+
+pub size-replicate : {A : Type 0} (k : ℕ) (a : A) → size (replicate k a) ≡ k
+unfolding size replicate
+size-replicate zero a = refl
+size-replicate (suc k) a = ap suc (size-replicate k a)
+
+pub shifted-replicate : (n c : ℤ) (j : ℕ) → shifted n (n * c) (replicate j c) ≡ replicate j 𝟘
+unfolding replicate shifted
+shifted-replicate n c zero = refl
+shifted-replicate n c (suc j) =
+    let z : n * c - n * c ≡ 𝟘 = omega linear in
+    grind_qf (z, shifted-replicate n c j)
+
+pub constant_rewards_have_zero_advantage : (k : ℕ) (c : ℤ) → centered (replicate k c) ≡ replicate k 𝟘
+unfolding centered
+constant_rewards_have_zero_advantage k c =
+    let t = total-replicate k c in
+    let s = size-replicate k c in
+    let e : shifted (of_nat (size (replicate k c))) (total (replicate k c)) (replicate k c)
+        ≡ shifted (of_nat k) (of_nat k * c) (replicate k c) = λ i. shifted (of_nat (s i)) (t i) (replicate k c) in
+    e ∙ shifted-replicate (of_nat k) c k
+
+by-bool : {P : Type 0} (b : Bool) → (b ≡ true → P) → (b ≡ false → P) → P
+by-bool {P} true f g = f refl
+by-bool {P} false f g = g refl
+
+pub data Incomplete : Type 0 where
+  batch : Incomplete
+  zeros : Incomplete
+
+pub data Scope : Type 0 where
+  in_batch : Scope
+  by_group_ids : Scope
+  by_group : Scope
+
+pub record Stats : Type 0 where
+  pub incomplete_groups : ℕ
+  pub skipped_groups : ℕ
+  pub scope : Scope
+
+pub stats : ℕ → ℕ → Scope → Stats
+stats i s c = record { incomplete_groups = i; skipped_groups = s; scope = c }
+
+abbrev pub Adv : Type 0
+Adv = ℤ × ℕ
+
+pub data Advantages : Type 0 where
+  mismatch : Advantages
+  computed : List Adv → Stats → Advantages
+
+unfoldable pub over : ℕ → List ℤ → List Adv
+over d [] = []
+over d (a ∷ xs) = (a, d) ∷ over d xs
+
+unfoldable pub numerators : List Adv → List ℤ
+numerators [] = []
+numerators (a ∷ xs) = a.0 ∷ numerators xs
+
+pub normalize : List ℤ → List Adv
+normalize row = over (size row) (centered row)
+
+pub zero_advs : ℕ → List Adv
+zero_advs k = replicate k (𝟘, 1)
+
+unfoldable pub same : ℤ → List ℤ → Bool
+same r [] = true
+same r (x ∷ xs) = eqbᶻ x r && same r xs
+
+unfoldable pub flat : List ℤ → Bool
+flat [] = true
+flat (r ∷ rs) = same r rs
+
+unfoldable pub take : ℕ → List ℤ → List ℤ
+take zero l = []
+take (suc k) [] = []
+take (suc k) (r ∷ rs) = r ∷ take k rs
+
+unfoldable pub drop : ℕ → List ℤ → List ℤ
+drop zero l = l
+drop (suc k) [] = []
+drop (suc k) (r ∷ rs) = drop k rs
+
+unfoldable pub chunked : ℕ → Bool → ℕ → List ℤ → List Adv × ℕ
+chunked g scale zero rest = (zero_advs (size rest), 0)
+chunked g scale (suc k) rest =
+    (normalize (take g rest) ++ (chunked g scale k (drop g rest)).0,
+        cond (scale && flat (take g rest)) 1 0 +ₙ (chunked g scale k (drop g rest)).1)
+
+unfoldable pub members : ℕ → List ℤ → List ℕ → List ℤ
+members g [] is = []
+members g (r ∷ rs) [] = []
+members g (r ∷ rs) (i ∷ is) = cond (eqbₙ i g) (r ∷ members g rs is) (members g rs is)
+
+unfoldable pub by_ids : List ℤ → List ℕ → List ℤ → List ℕ → List Adv
+by_ids R I [] is = []
+by_ids R I (r ∷ rs) [] = []
+by_ids R I (r ∷ rs) (i ∷ is) =
+    (of_nat (size (members i R I)) * r - total (members i R I), size (members i R I)) ∷ by_ids R I rs is
+
+unfoldable pub singles : List ℤ → List ℕ → List ℕ → ℕ
+singles R I [] = 0
+singles R I (i ∷ is) = cond (eqbₙ (size (members i R I)) 1) 1 0 +ₙ singles R I is
+
+unfoldable pub is_batch : Incomplete → Bool
+is_batch batch = true
+is_batch zeros = false
+
+pub grouped : List ℤ → ℕ → Bool → Incomplete → Advantages
+grouped R g scale inc =
+    let full = size R /ₙ g in
+    let incomplete = eqbₙ full 0 || not (eqbₙ (size R %ₙ g) 0) in
+    cond (incomplete && is_batch inc) (computed (normalize R) (stats 1 0 in_batch))
+        (cond (eqbₙ full 0) (computed (zero_advs (size R)) (stats 1 0 by_group))
+            (computed (chunked g scale full R).0 (stats (cond incomplete 1 0) (chunked g scale full R).1 by_group)))
+
+unfoldable pub sized : List ℤ → Option ℕ → Bool → Incomplete → Advantages
+sized R none scale inc = computed (normalize R) (stats 0 0 in_batch)
+sized R (some g) scale inc = cond (ltbₙ 1 g) (grouped R g scale inc) (computed (normalize R) (stats 0 0 in_batch))
+
+unfoldable pub group_advantages : List ℤ → Option ℕ → Bool → Incomplete → Option (List ℕ) → Advantages
+group_advantages [] gs scale inc ids = computed [] (stats 0 0 in_batch)
+group_advantages (r ∷ rs) gs scale inc (some I) =
+    cond (eqbₙ (size I) (size (r ∷ rs)))
+        (computed (by_ids (r ∷ rs) I (r ∷ rs) I) (stats (singles (r ∷ rs) I I) 0 by_group_ids)) mismatch
+group_advantages (r ∷ rs) gs scale inc none = sized (r ∷ rs) gs scale inc
+
+pub numerators-over : (d : ℕ) (l : List ℤ) → numerators (over d l) ≡ l
+unfolding numerators over
+numerators-over d [] = refl
+numerators-over d (a ∷ xs) = ap (λ t. a ∷ t) (numerators-over d xs)
+
+pub normalized_rows_sum_to_zero : (row : List ℤ) → total (numerators (normalize row)) ≡ 𝟘
+unfolding normalize over
+normalized_rows_sum_to_zero row =
+    let e = numerators-over (size row) (centered row) in
+    (λ i. total (e i)) ∙ centered_sums_to_zero row
+
+unfoldable pub pick : ℕ → List ℕ → List Adv → List Adv
+pick g [] xs = []
+pick g (i ∷ is) [] = []
+pick g (i ∷ is) (a ∷ xs) = cond (eqbₙ i g) (a ∷ pick g is xs) (pick g is xs)
+
+pub pick-by_ids : (R : List ℤ) (I : List ℕ) (g : ℕ) (rs : List ℤ) (is : List ℕ)
+    → numerators (pick g is (by_ids R I rs is))
+        ≡ shifted (of_nat (size (members g R I))) (total (members g R I)) (members g rs is)
+unfolding shifted numerators members pick by_ids
+pick-by_ids R I g [] [] = refl
+pick-by_ids R I g [] (i ∷ is) = refl
+pick-by_ids R I g (r ∷ rs) [] = refl
+pick-by_ids R I g (r ∷ rs) (i ∷ is) =
+    let ih = pick-by_ids R I g rs is in
+    by-bool (eqbₙ i g)
+        (λ e.
+            let p : i ≡ g = (eqb-eq-true_iff i g).0 e in
+            let h : of_nat (size (members i R I)) * r - total (members i R I)
+                ≡ of_nat (size (members g R I)) * r - total (members g R I) =
+                λ k. of_nat (size (members (p k) R I)) * r - total (members (p k) R I) in
+            grind_qf (e, ih, h))
+        (λ e. grind_qf (e, ih))
+
+pub group_ids_rows_sum_to_zero : (R : List ℤ) (I : List ℕ) (g : ℕ)
+    → total (numerators (pick g I (by_ids R I R I))) ≡ 𝟘
+group_ids_rows_sum_to_zero R I g =
+    let e = pick-by_ids R I g R I in
+    let t = shifted-total (of_nat (size (members g R I))) (total (members g R I)) (members g R I) in
+    (λ k. total (e k)) ∙ t ∙ omega linear
+
+unfoldable pub entry : {A : Type 0} → List A → ℕ → Option A
+entry [] i = none
+entry (h ∷ hs) zero = some h
+entry (h ∷ hs) (suc i) = entry hs i
+
+pub offpolicy : ℤ → ℤ → Bool
+offpolicy gap eta = not (lebᶻ 𝟘 gap && lebᶻ gap eta)
+
+unfoldable pub lower : ℕ → Option ℕ → ℕ
+lower h none = h
+lower h (some k) = cond (ltbₙ k h) k h
+
+unfoldable pub earliest : List (Option ℕ) → Option ℕ
+earliest [] = none
+earliest (none ∷ hs) = earliest hs
+earliest (some h ∷ hs) = some (lower h (earliest hs))
+
+unfoldable pub stale_at : ℕ → ℕ → Option ℕ → Bool
+stale_at version eta none = false
+stale_at version eta (some h) = offpolicy (of_nat version - of_nat h) (of_nat eta)
+
+pub is_stale : ℕ → ℕ → List (Option ℕ) → Bool
+is_stale version eta heads = stale_at version eta (earliest heads)
+
+pub offpolicy-false : (gap eta : ℤ) → offpolicy gap eta ≡ false → (lebᶻ 𝟘 gap ≡ true) × (lebᶻ gap eta ≡ true)
+unfolding offpolicy
+offpolicy-false gap eta e = by-bool (lebᶻ 𝟘 gap)
+    (λ a. by-bool (lebᶻ gap eta) (λ b. (a, b)) (λ b. absurd (grind_qf (e, a, b))))
+    (λ a. absurd (grind_qf (e, a)))
+
+pub fresh_group_head_within_eta : (version eta : ℕ) (heads : List (Option ℕ)) (h : ℕ)
+    → is_stale version eta heads ≡ false → earliest heads ≡ some h → (h ≤ version) × (version ≤ h +ₙ eta)
+unfolding is_stale stale_at
+fresh_group_head_within_eta version eta heads h s e =
+    let o : offpolicy (of_nat version - of_nat h) (of_nat eta) ≡ false = grind_qf (s, e) in
+    let b = offpolicy-false (of_nat version - of_nat h) (of_nat eta) o in
+    let l0 = (leb-eq-true_iff 𝟘 (of_nat version - of_nat h)).0 b.0 in
+    let l1 = (leb-eq-true_iff (of_nat version - of_nat h) (of_nat eta)).0 b.1 in
+    omega (linear, l0, l1)
+
+pub lower-le : (h : ℕ) (o : Option ℕ) → lower h o ≤ h
+unfolding lower
+lower-le h none = omega
+lower-le h (some k) = grind
+
+pub lower-le-some : (h k : ℕ) → lower h (some k) ≤ k
+unfolding lower
+lower-le-some h k = grind
+
+pub earliest-le : (heads : List (Option ℕ)) (i t : ℕ) → entry heads i ≡ some (some t)
+    → (h : ℕ) × (earliest heads ≡ some h) × (h ≤ t)
+unfolding entry earliest
+earliest-le [] i t e = absurd (grind_qf e)
+earliest-le (none ∷ hs) zero t e = absurd (grind_qf e)
+earliest-le (none ∷ hs) (suc i) t e = earliest-le hs i t e
+earliest-le (some h ∷ hs) zero t e =
+    let p : h ≡ t = grind_qf e in
+    (lower h (earliest hs), refl, grind (lower-le h (earliest hs), p))
+earliest-le (some h ∷ hs) (suc i) t e =
+    let r = earliest-le hs i t e in
+    let q : lower h (earliest hs) ≤ r.0 = subst (λ z. lower h z ≤ r.0) (sym r.1) (lower-le-some h r.0) in
+    (lower h (earliest hs), refl, omega (q, r.2))
+
+pub fresh_group_members_within_eta : (version eta : ℕ) (heads : List (Option ℕ)) (i t : ℕ)
+    → is_stale version eta heads ≡ false → entry heads i ≡ some (some t) → version ≤ t +ₙ eta
+fresh_group_members_within_eta version eta heads i t s e =
+    let m = earliest-le heads i t e in
+    let w = fresh_group_head_within_eta version eta heads m.0 s m.1 in
+    omega (w.1, m.2)
+
+pub data Val : Type 0 where
+  finite : ℤ → Val
+  nan : Val
+  inf : Val
+  ninf : Val
+
+unfoldable pub is_finite : Val → Bool
+is_finite (finite z) = true
+is_finite nan = false
+is_finite inf = false
+is_finite ninf = false
+
+pub record Episode : Type 0 where
+  pub id : ℕ
+  pub reward : Val
+  pub advantage : Option Val
+
+pub record Api : Type 0 where
+  pub closed : Bool
+  pub mode : Option Bool
+  pub submissions : ℕ
+
+pub data Reply : Type 0 where
+  accepted : Reply
+  unavailable : Reply
+  invalid : String → Reply
+
+pub data Step : Type 0 where
+  submit_step : List Episode → Step
+  close_step : Step
+
+pub opened : Api
+opened = record { closed = false; mode = none; submissions = 0 }
+
+pub close : Api → Api
+close st = record { closed = true; mode = st.mode; submissions = st.submissions }
+
+unfoldable pub is_some : Option Val → Bool
+is_some none = false
+is_some (some v) = true
+
+pub has : Episode → Bool
+has e = is_some e.advantage
+
+unfoldable pub fin_adv : Option Val → Bool
+fin_adv none = true
+fin_adv (some v) = is_finite v
+
+unfoldable pub seen : ℕ → List ℕ → Bool
+seen k [] = false
+seen k (j ∷ js) = eqbₙ j k || seen k js
+
+pub name : ℕ → String
+name k = "ep-" ++ˢ num k
+
+pub twice : ℕ → String
+twice k = "episode " ++ˢ name k ++ˢ " submitted twice"
+
+pub nonfinite : ℕ → String
+nonfinite k = "episode " ++ˢ name k ++ˢ ": reward and advantage must be finite"
+
+pub partial : String
+partial = "advantage: set it on every episode or on none"
+
+unfoldable pub mode_msg : Option Bool → String
+mode_msg (some true) = "advantage: this run's episodes set it"
+mode_msg (some false) = "advantage: this run's episodes do not set it"
+mode_msg none = ""
+
+unfoldable pub vet : List ℕ → List Episode → Option String
+vet ids [] = none
+vet ids (e ∷ es) =
+    cond (seen e.id ids) (some (twice e.id))
+        (cond (is_finite e.reward && fin_adv e.advantage) (vet (e.id ∷ ids) es) (some (nonfinite e.id)))
+
+unfoldable pub count_has : List Episode → ℕ
+count_has [] = 0
+count_has (e ∷ es) = cond (has e) 1 0 +ₙ count_has es
+
+pub all_or_none : List Episode → Bool
+all_or_none es = eqbₙ (count_has es) 0 || eqbₙ (count_has es) (size es)
+
+unfoldable pub fixes : Option Bool → List Episode → Option Bool
+fixes m [] = m
+fixes m (e ∷ es) = some (has e)
+
+unfoldable pub clash : Option Bool → List Episode → Bool
+clash none es = false
+clash (some b) [] = false
+clash (some b) (e ∷ es) = not (beq b (has e))
+
+pub admitted : Api → List Episode → Reply × Api
+admitted st es =
+    cond (clash st.mode es) (invalid (mode_msg st.mode), st)
+        (accepted, record { closed = st.closed; mode = fixes st.mode es; submissions = suc st.submissions })
+
+unfoldable pub vetted : Api → List Episode → Option String → Reply × Api
+vetted st es (some msg) = (invalid msg, st)
+vetted st es none = cond (all_or_none es) (admitted st es) (invalid partial, st)
+
+pub submit : Api → List Episode → Reply × Api
+submit st es = cond st.closed (unavailable, st) (vetted st es (vet [] es))
+
+unfoldable pub step : Api → Step → Reply × Api
+step st (submit_step es) = submit st es
+step st close_step = (accepted, close st)
+
+unfoldable pub admit : Reply → List Episode → List Episode
+admit accepted es = es
+admit unavailable es = []
+admit (invalid m) es = []
+
+unfoldable pub match_submit : Step → List Episode
+match_submit (submit_step es) = es
+match_submit close_step = []
+
+unfoldable pub queued : Api → List Step → List Episode
+queued st [] = []
+queued st (s ∷ ss) = admit (step st s).0 (match_submit s) ++ queued (step st s).1 ss
+
+unfoldable pub all_has : Bool → List Episode → Bool
+all_has b [] = true
+all_has b (e ∷ es) = beq (has e) b && all_has b es
+
+unfoldable pub uniform : List Episode → Bool
+uniform [] = true
+uniform (e ∷ es) = all_has (has e) es
+
+unfoldable pub respects : Option Bool → List Episode → Bool
+respects none es = uniform es
+respects (some b) es = all_has b es
+
+pub all_has-++ : (b : Bool) (xs ys : List Episode) → all_has b (xs ++ ys) ≡ (all_has b xs && all_has b ys)
+unfolding all_has
+all_has-++ b [] ys = refl
+all_has-++ b (x ∷ xs) ys = rw (all_has-++ b xs ys) grind_qf
+
+pub count_has-le : (es : List Episode) → count_has es ≤ size es
+unfolding count_has size
+count_has-le [] = omega
+count_has-le (e ∷ es) = by-bool (has e)
+    (λ h. let ih = count_has-le es in rw h (omega ih))
+    (λ h. let ih = count_has-le es in rw h (omega ih))
+
+pub none_has : (es : List Episode) → count_has es ≡ 0 → all_has false es ≡ true
+unfolding all_has count_has
+none_has [] c = refl
+none_has (e ∷ es) c = by-bool (has e)
+    (λ h. let k : count_has (e ∷ es) ≡ 1 +ₙ count_has es = rw h refl in absurd (omega (k, c)))
+    (λ h. let k : count_has (e ∷ es) ≡ 0 +ₙ count_has es = rw h refl in
+        let t : count_has es ≡ 0 = omega (k, c) in grind_qf (h, none_has es t))
+
+pub every_has : (es : List Episode) → count_has es ≡ size es → all_has true es ≡ true
+unfolding all_has count_has size
+every_has [] c = refl
+every_has (e ∷ es) c = by-bool (has e)
+    (λ h. let k : count_has (e ∷ es) ≡ 1 +ₙ count_has es = rw h refl in
+        let t : count_has es ≡ size es = omega (k, c) in grind_qf (h, every_has es t))
+    (λ h. let k : count_has (e ∷ es) ≡ 0 +ₙ count_has es = rw h refl in absurd (omega (count_has-le es, k, c)))
+
+pub all_has-head : (c : Bool) (e : Episode) (es : List Episode) → all_has c (e ∷ es) ≡ true
+    → (has e ≡ c) × (all_has c es ≡ true)
+unfolding all_has has
+all_has-head true e es a = by-bool (has e)
+    (λ h. (h, grind_qf (a, h)))
+    (λ h. absurd (grind_qf (a, h)))
+all_has-head false e es a = by-bool (has e)
+    (λ h. absurd (grind_qf (a, h)))
+    (λ h. (h, grind_qf (a, h)))
+
+pub all_or_none-uniform : (e : Episode) (es : List Episode) → all_or_none (e ∷ es) ≡ true → all_has (has e) es ≡ true
+unfolding count_has size all_or_none
+all_or_none-uniform e es a =
+    by-bool (eqbₙ (count_has (e ∷ es)) 0)
+        (λ z. let u = all_has-head false e es (none_has (e ∷ es) ((eqb-eq-true_iff (count_has (e ∷ es)) 0).0 z)) in
+            subst (λ c. all_has c es ≡ true) (sym u.0) u.1)
+        (λ z. let f : eqbₙ (count_has (e ∷ es)) (size (e ∷ es)) ≡ true = grind_qf (a, z) in
+            let u = all_has-head true e es
+                (every_has (e ∷ es) ((eqb-eq-true_iff (count_has (e ∷ es)) (size (e ∷ es))).0 f)) in
+            subst (λ c. all_has c es ≡ true) (sym u.0) u.1)
+
+pub beq-eq : (a b : Bool) → beq a b ≡ true → a ≡ b
+beq-eq true true e = refl
+beq-eq true false e = absurd (grind_qf e)
+beq-eq false true e = absurd (grind_qf e)
+beq-eq false false e = refl
+
+pub beq-refl : (a : Bool) → beq a a ≡ true
+beq-refl true = refl
+beq-refl false = refl
+
+pub accept-respects : (m : Option Bool) (es q : List Episode) → all_or_none es ≡ true → clash m es ≡ false
+    → respects (fixes m es) q ≡ true → respects m (es ++ q) ≡ true
+unfolding fixes respects uniform has clash all_has
+accept-respects m [] q a c r = r
+accept-respects none (e ∷ es) q a c r =
+    rw (all_has-++ (has e) es q, all_or_none-uniform e es a, r) refl
+accept-respects (some b) (e ∷ es) q a c r =
+    let p : b ≡ has e = beq-eq b (has e) (grind_qf c) in
+    let u : all_has b es ≡ true = subst (λ x. all_has x es ≡ true) (sym p) (all_or_none-uniform e es a) in
+    let w : all_has b q ≡ true = subst (λ x. all_has x q ≡ true) (sym p) r in
+    let v : beq (has e) b ≡ true = subst (λ x. beq (has e) x ≡ true) (sym p) (beq-refl (has e)) in
+    rw (all_has-++ b es q, u, w, v) refl
+
+by-opt : {A P : Type 0} (o : Option A) → ((a : A) → o ≡ some a → P) → (o ≡ none → P) → P
+by-opt {A} {P} (some a) f g = f a refl
+by-opt {A} {P} none f g = g refl
+
+pub SubmitGoal : Api → List Episode → List Episode → Type 0
+SubmitGoal st es q = respects (submit st es).1.mode q ≡ true → respects st.mode (admit (submit st es).0 es ++ q) ≡ true
+
+pub goal-of : (st : Api) (es q : List Episode) (o : Reply × Api) → submit st es ≡ o
+    → (respects o.1.mode q ≡ true → respects st.mode (admit o.0 es ++ q) ≡ true) → SubmitGoal st es q
+unfolding SubmitGoal
+goal-of st es q o p g = subst (λ x. respects x.1.mode q ≡ true → respects st.mode (admit x.0 es ++ q) ≡ true) (sym p) g
+
+pub submit-respects : (st : Api) (es q : List Episode) → SubmitGoal st es q
+unfolding submit admit vetted admitted mode_msg
+submit-respects st es q = by-bool {P = SubmitGoal st es q} st.closed
+    (λ c. goal-of st es q (unavailable, st) (rw c refl) (λ r. r))
+    (λ c. by-opt {A = String} {P = SubmitGoal st es q} (vet [] es)
+        (λ msg v. goal-of st es q (invalid msg, st) (rw (c, v) refl) (λ r. r))
+        (λ v. by-bool {P = SubmitGoal st es q} (all_or_none es)
+            (λ a. by-bool {P = SubmitGoal st es q} (clash st.mode es)
+                (λ k. goal-of st es q (invalid (mode_msg st.mode), st) (rw (c, v, a, k) refl) (λ r. r))
+                (λ k. goal-of st es q
+                    (accepted, record { closed = st.closed; mode = fixes st.mode es; submissions = suc st.submissions })
+                    (rw (c, v, a, k) refl) (λ r. accept-respects st.mode es q a k r)))
+            (λ a. goal-of st es q (invalid partial, st) (rw (c, v, a) refl) (λ r. r))))
+
+pub step-respects : (st : Api) (s : Step) (q : List Episode)
+    → respects (step st s).1.mode q ≡ true → respects st.mode (admit (step st s).0 (match_submit s) ++ q) ≡ true
+unfolding SubmitGoal step submit match_submit close admit
+step-respects st (submit_step es) q = submit-respects st es q
+step-respects st close_step q = λ r. r
+
+pub respects-nil : (m : Option Bool) → respects m [] ≡ true
+unfolding respects uniform all_has
+respects-nil none = refl
+respects-nil (some b) = refl
+
+pub queued_respects_mode : (st : Api) (ss : List Step) → respects st.mode (queued st ss) ≡ true
+unfolding queued
+queued_respects_mode st [] = respects-nil st.mode
+queued_respects_mode st (s ∷ ss) =
+    step-respects st s (queued (step st s).1 ss) (queued_respects_mode (step st s).1 ss)
+
+pub accepted_respects_mode : (st : Api) (b : Bool) → st.mode ≡ some b → (ss : List Step)
+    → all_has b (queued st ss) ≡ true
+unfolding all_has respects
+accepted_respects_mode st b m ss =
+    subst (λ x. respects x (queued st ss) ≡ true) m (queued_respects_mode st ss)
+
+pub accepted_never_mixed : (ss : List Step) → uniform (queued opened ss) ≡ true
+unfolding uniform respects queued opened
+accepted_never_mixed ss = queued_respects_mode opened ss
+
+pub all_has-entry : (b : Bool) (xs : List Episode) (i : ℕ) (x : Episode) → all_has b xs ≡ true
+    → entry xs i ≡ some x → has x ≡ b
+unfolding entry all_has
+all_has-entry b [] i x a e = absurd (grind_qf e)
+all_has-entry b (y ∷ ys) zero x a e =
+    let p : y ≡ x = grind_qf e in
+    subst (λ z. has z ≡ b) p (all_has-head b y ys a).0
+all_has-entry b (y ∷ ys) (suc i) x a e = all_has-entry b ys i x (all_has-head b y ys a).1 e
+
+pub uniform-entries : (xs : List Episode) (i j : ℕ) (x y : Episode) → uniform xs ≡ true
+    → entry xs i ≡ some x → entry xs j ≡ some y → has x ≡ has y
+unfolding entry uniform all_has
+uniform-entries [] i j x y u ex ey = absurd (grind_qf ex)
+uniform-entries (e ∷ es) i j x y u ex ey =
+    let a : all_has (has e) (e ∷ es) ≡ true = rw (beq-refl (has e), u) refl in
+    all_has-entry (has e) (e ∷ es) i x a ex ∙ sym (all_has-entry (has e) (e ∷ es) j y a ey)
+
+pub no_mixed_batch : (ss : List Step) (i j : ℕ) (x y : Episode)
+    → entry (queued opened ss) i ≡ some x → entry (queued opened ss) j ≡ some y → has x ≡ has y
+no_mixed_batch ss i j x y = uniform-entries (queued opened ss) i j x y (accepted_never_mixed ss)

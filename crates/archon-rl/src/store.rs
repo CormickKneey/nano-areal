@@ -1,6 +1,3 @@
-//! Persistence: `trajectories.jsonl` (one [`Record`] per line, in
-//! consumption order) and `media/<sha256>.safetensors` (each media item once).
-
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -13,7 +10,6 @@ use safetensors::{Dtype, tensor::TensorView};
 
 use crate::trajectory::{Record, Trajectory, hex};
 
-/// Content-addressed pre-processed media.
 #[derive(Clone, Debug)]
 pub struct MediaDir {
     dir: PathBuf,
@@ -30,7 +26,6 @@ impl MediaDir {
         self.dir.join(format!("{}.safetensors", hex(hash)))
     }
 
-    /// Store `item` unless present.
     pub fn put(&self, item: &MediaItem) -> Result<()> {
         let path = self.path(&item.hash);
         if path.exists() {
@@ -42,14 +37,12 @@ impl MediaDir {
             TensorView::new(Dtype::F32, data.shape.clone(), &bytes).map_err(|e| Error::invalid(e.to_string()))?;
         let meta = HashMap::from([("meta".to_string(), serde_json::to_string(&item.input.meta)?)]);
         let out = safetensors::serialize([("data", view)], Some(meta)).map_err(|e| Error::invalid(e.to_string()))?;
-        // Write then rename: a crash never leaves a truncated file.
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, out)?;
         std::fs::rename(tmp, path)?;
         Ok(())
     }
 
-    /// Load `hash`, checking the content against it.
     pub fn get(&self, hash: MediaHash) -> Result<MediaItem> {
         let path = self.path(&hash);
         let bytes = std::fs::read(&path)?;
@@ -72,7 +65,6 @@ impl MediaDir {
     }
 }
 
-/// Append-only trajectory log of a run directory.
 pub struct TrajectoryLog {
     file: BufWriter<File>,
     media: MediaDir,
@@ -80,15 +72,12 @@ pub struct TrajectoryLog {
 }
 
 impl TrajectoryLog {
-    /// Append to `dir/trajectories.jsonl` (media under `dir/media`).
     pub fn open(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         let file = File::options().create(true).append(true).open(dir.join("trajectories.jsonl"))?;
         Ok(Self { file: BufWriter::new(file), media: MediaDir::new(dir.join("media"))?, written: HashSet::new() })
     }
 
-    /// Append `t` (consumed at `step`); `with_media` also stores its media
-    /// (otherwise only their hashes are logged and replay needs them elsewhere).
     pub fn append(&mut self, t: &Trajectory, step: Option<u64>, with_media: bool) -> Result<()> {
         for m in t.media.iter().filter(|_| with_media) {
             if self.written.insert(m.hash) {
@@ -105,7 +94,6 @@ impl TrajectoryLog {
     }
 }
 
-/// Replay a run directory's trajectories (media shared by content).
 pub fn load_trajectories(dir: &Path) -> Result<Vec<(Option<u64>, Trajectory)>> {
     let media = MediaDir::new(dir.join("media"))?;
     let mut cache: HashMap<MediaHash, Arc<MediaInput>> = HashMap::new();

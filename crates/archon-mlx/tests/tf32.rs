@@ -1,7 +1,3 @@
-//! TF32 is a process-wide MLX setting, so this lives in its own test binary.
-//! Default: off (operator contract holds). Opt-in on a NAX GPU must be caught
-//! by the f32 matmul conformance cases — proof the default is load-bearing.
-
 use archon_conformance::Rng;
 use archon_conformance::backend::{self, Case, Input, Op, tol_for};
 use archon_core::DType;

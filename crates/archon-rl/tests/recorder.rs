@@ -1,8 +1,3 @@
-//! `EpisodeRecorder` behind the real server: an agent's chat turns, tagged
-//! with `x-archon-episode`, become trajectories carrying exactly the served
-//! tokens and logprobs; a turn whose prompt extends the previous sequence
-//! chains into the same trajectory, otherwise it starts a new one.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 

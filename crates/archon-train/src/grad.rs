@@ -1,24 +1,3 @@
-//! [`Grad<B>`]: reverse-mode automatic differentiation as a backend wrapper.
-//!
-//! `Grad<B>` is a [`Backend`] whose tensors are `B` tensors plus a node id.
-//! Model code is unchanged: the same `Model<Grad<B>>` serves (no tape: every
-//! op is a plain `B` op on constants) and trains (under a [`Tape`], ops whose
-//! inputs depend on a tape input or a parameter are recorded with a backward
-//! rule written in `B` ops).
-//!
-//! Scope (fail closed, never silently zero): every backward rule needed by
-//! the decoder layers, LoRA and the LM head — layout ops, elementwise and
-//! sum/mean reductions, matmul / linear, softmax, the fused norms and rotary
-//! embeddings, SDPA, gather, and the input side of `quantized_matmul` (frozen
-//! quantized weights). Differentiating through `Maximum`/`Minimum`/`Max`,
-//! `GeluErf`, `dequantize`, `quantized_gather`, `scatter_rows` or
-//! `paged_attention` is an [`Error::Unsupported`]; so is using a tensor of an
-//! older tape.
-//!
-//! Rules compute in f32 where the forward's statistics are f32 (norms,
-//! softmax, attention, activations) and return gradients in the input's
-//! dtype. Gradients flow through roundings unchanged (straight-through).
-
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -31,11 +10,9 @@ use std::time::Instant;
 use archon_core::attention::PagedMeta;
 use archon_core::{AttnMask, Backend, BinaryOp, DType, Error, HostData, QuantSpec, ReduceOp, Result, Tensor, UnaryOp};
 
-/// Autograd over backend `B` (see the module docs).
 #[derive(Copy, Clone, Default, Debug)]
 pub struct Grad<B>(PhantomData<B>);
 
-/// Identity of a trainable parameter (process-unique).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ParamId(u64);
 
@@ -46,7 +23,6 @@ enum Node {
     Var { tape: u64, idx: u32, out: u32 },
 }
 
-/// A `B` tensor and where it came from.
 #[derive(Clone)]
 pub struct GTensor<B: Backend> {
     value: B::Tensor,
@@ -60,12 +36,10 @@ impl<B: Backend> fmt::Debug for GTensor<B> {
 }
 
 impl<B: Backend> GTensor<B> {
-    /// A tensor no gradient flows into.
     pub fn constant(value: B::Tensor) -> Self {
         Self { value, node: Node::Const }
     }
 
-    /// A new trainable parameter.
     pub fn param(value: B::Tensor) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self { value, node: Node::Param(ParamId(NEXT.fetch_add(1, Ordering::Relaxed))) }
@@ -86,8 +60,6 @@ impl<B: Backend> GTensor<B> {
         }
     }
 
-    /// A new value for the same parameter (an optimizer update) or constant.
-    /// requires: not a recorded tensor.
     pub fn with_value(&self, value: B::Tensor) -> Result<Self> {
         match self.node {
             Node::Var { .. } => Err(Error::invalid("with_value of a recorded tensor")),
@@ -95,18 +67,15 @@ impl<B: Backend> GTensor<B> {
         }
     }
 
-    /// The same value as a constant.
     pub fn detach(&self) -> Self {
         Self::constant(self.value.clone())
     }
 
-    /// Recorded on (or an input of) a tape.
     pub fn is_tracked(&self) -> bool {
         matches!(self.node, Node::Var { .. })
     }
 }
 
-/// `Tensor<Grad<B>>` <-> `Tensor<B>` helpers.
 pub fn lift<B: Backend>(t: &Tensor<B>) -> Tensor<Grad<B>> {
     Tensor::from_inner(GTensor::constant(t.inner().clone()))
 }
@@ -115,18 +84,13 @@ pub fn lower<B: Backend>(t: &Tensor<Grad<B>>) -> Tensor<B> {
     Tensor::from_inner(t.inner().value.clone())
 }
 
-// ---- the tape ------------------------------------------------------------------
-
 type Backward<B> = Box<dyn FnOnce(&[Option<<B as Backend>::Tensor>]) -> Result<Vec<Option<<B as Backend>::Tensor>>>>;
 
 struct Entry<B: Backend> {
-    /// Node, shape and dtype of each input.
     inputs: Vec<(Node, Vec<usize>, DType)>,
     n_out: usize,
-    /// `None` for tape inputs (leaves) and after running.
     backward: Option<Backward<B>>,
     leaf: bool,
-    /// Where the op was recorded (for [`profile`]).
     site: &'static Location<'static>,
 }
 
@@ -141,9 +105,6 @@ thread_local! {
 
 static NEXT_TAPE: AtomicU64 = AtomicU64::new(1);
 
-/// A recording session on the current thread (at most one at a time).
-/// Ops on tracked tensors are recorded until [`backward`](Self::backward) or
-/// drop. Not `Send`: recording is per thread.
 pub struct Tape<B: Backend> {
     id: u64,
     _not_send: PhantomData<(B, *const ())>,
@@ -162,7 +123,6 @@ impl<B: Backend> Tape<B> {
         })
     }
 
-    /// A tape input whose gradient [`Gradients::get`] reports.
     #[track_caller]
     pub fn input(&self, value: B::Tensor) -> Result<GTensor<B>> {
         let site = Location::caller();
@@ -173,7 +133,6 @@ impl<B: Backend> Tape<B> {
         })
     }
 
-    /// Recorded ops so far.
     pub fn len(&self) -> usize {
         with_state::<B, _>(self.id, |st| Ok(st.entries.len())).unwrap_or(0)
     }
@@ -182,9 +141,6 @@ impl<B: Backend> Tape<B> {
         self.len() == 0
     }
 
-    /// Back-propagate `seeds` (output, cotangent of the output's shape) and
-    /// end the recording. Each recorded rule runs at most once, newest first,
-    /// and is freed right after.
     pub fn backward(self, seeds: &[(&GTensor<B>, B::Tensor)]) -> Result<Gradients<B>> {
         let state = TAPE.with(|cell| {
             let mut slot = cell.borrow_mut();
@@ -249,7 +205,6 @@ impl<B: Backend> Drop for Tape<B> {
     }
 }
 
-/// Gradients of tape inputs and parameters (absent: no path to a seed).
 pub struct Gradients<B: Backend> {
     tape: u64,
     inputs: HashMap<u32, B::Tensor>,
@@ -257,7 +212,6 @@ pub struct Gradients<B: Backend> {
 }
 
 impl<B: Backend> Gradients<B> {
-    /// Gradient of a tape input or parameter.
     pub fn get(&self, t: &GTensor<B>) -> Option<&B::Tensor> {
         match t.node {
             Node::Var { tape, idx, .. } if tape == self.tape => self.inputs.get(&idx),
@@ -275,8 +229,6 @@ impl<B: Backend> Gradients<B> {
     }
 }
 
-/// Add `g` (checked against the target's shape, cast to its dtype) to the
-/// gradient of `node`.
 fn route<B: Backend>(
     tape: u64,
     node: Node,
@@ -324,8 +276,6 @@ fn with_state<B: Backend, R>(id: u64, f: impl FnOnce(&mut TapeState<B>) -> Resul
     })
 }
 
-/// Which inputs carry gradient, or `None` when the op is not recorded (no
-/// tape, or only constants).
 fn tracked<B: Backend>(inputs: &[&GTensor<B>]) -> Result<Option<Vec<bool>>> {
     if inputs.iter().all(|t| t.node == Node::Const) {
         return Ok(None);
@@ -360,8 +310,6 @@ fn record<B: Backend>(inputs: &[&GTensor<B>], outs: Vec<B::Tensor>, backward: Ba
     })
 }
 
-/// Record a single-output op: `make(needs)` builds the rule from which
-/// inputs need gradients.
 #[track_caller]
 fn op1<B: Backend>(
     inputs: &[&GTensor<B>],
@@ -381,12 +329,9 @@ fn unsupported<B: Backend>(op: &str, inputs: &[&GTensor<B>]) -> Result<()> {
     }
 }
 
-/// Rule helper: the single output gradient.
 fn g0<B: Backend>(gs: &[Option<B::Tensor>]) -> T<B> {
     T::from_inner(gs[0].clone().expect("rules run only with an output gradient"))
 }
-
-// ---- tensor math for rules ---------------------------------------------------------
 
 type T<B> = Tensor<B>;
 
@@ -402,7 +347,6 @@ fn some<B: Backend>(need: bool, f: impl FnOnce() -> Result<T<B>>) -> Result<Opti
     if need { Ok(Some(f()?.into_inner())) } else { Ok(None) }
 }
 
-/// Sum `g` down to `shape` (the adjoint of broadcasting), in f32.
 fn sum_to<B: Backend>(g: T<B>, shape: &[usize]) -> Result<T<B>> {
     let gs = g.shape();
     if gs == shape {
@@ -424,7 +368,6 @@ fn sum_to<B: Backend>(g: T<B>, shape: &[usize]) -> Result<T<B>> {
     Ok(g)
 }
 
-/// Sum over every axis but the last: `(.., n)` -> `(n,)`, in f32.
 fn sum_rows<B: Backend>(g: &T<B>) -> Result<T<B>> {
     let n = *g.shape().last().ok_or_else(|| Error::shape("sum_rows of a scalar"))?;
     f32(g)?.reshape(&[g.numel() / n.max(1), n])?.sum(0, false)
@@ -434,12 +377,10 @@ fn scalar<B: Backend>(v: f64) -> Result<T<B>> {
     T::scalar(v, DType::F32)
 }
 
-/// Derivative of `act` at `x` (f32).
 fn act_grad<B: Backend>(op: UnaryOp, x: &T<B>) -> Result<T<B>> {
     match op {
         UnaryOp::Silu => {
             let s = x.sigmoid()?;
-            // s (1 + x (1 - s))
             let one = scalar::<B>(1.0)?;
             s.mul(&one.add(&x.mul(&one.sub(&s)?)?)?)
         }
@@ -463,8 +404,6 @@ fn act_grad<B: Backend>(op: UnaryOp, x: &T<B>) -> Result<T<B>> {
     }
 }
 
-/// `rms_norm` backward (f32): returns `(dx, dw)` for `y = x r w`,
-/// `r = rsqrt(mean(x^2) + eps)`.
 fn rms_backward<B: Backend>(x: &T<B>, w: &T<B>, eps: f32, g: &T<B>, need_w: bool) -> Result<(T<B>, Option<T<B>>)> {
     let xf = f32(x)?;
     let r = xf.square()?.mean(-1, true)?.add_scalar(eps as f64)?.rsqrt()?;
@@ -479,8 +418,6 @@ fn rms_backward<B: Backend>(x: &T<B>, w: &T<B>, eps: f32, g: &T<B>, need_w: bool
     Ok((dx, dw))
 }
 
-/// Adjoint of the rotate-half rotary embedding: `g cos + R^T (g sin)` with
-/// `R^T [u1, u2] = [u2, -u1]` (f32).
 fn rope_backward<B: Backend>(g: &T<B>, cos: &T<B>, sin: &T<B>) -> Result<T<B>> {
     let gf = f32(g)?;
     let d = gf.dim(-1)?;
@@ -520,9 +457,6 @@ impl OwnedMask {
     }
 }
 
-/// [`Backend::sdpa_backward`]. The `SdpaNoRowsum` flaw runs the default
-/// composition on a zero forward output instead, which drops exactly the
-/// softmax row term `rowsum(g * o)`.
 fn sdpa_backward<B: Backend>(
     qkv: &[B::Tensor],
     o: &B::Tensor,
@@ -541,14 +475,9 @@ fn sdpa_backward<B: Backend>(
     B::sdpa_backward(q, k, v, o, g, scale, mask)
 }
 
-/// Opt-in per-rule timing of [`Tape::backward`] on this thread, keyed by
-/// the source line that recorded the op. Enabling it evaluates every rule's
-/// gradients eagerly (serializing lazy backends), so it measures, not runs
-/// fast.
 pub mod profile {
     use super::*;
 
-    /// `(file, line)` -> `(seconds, calls)`.
     type Sites = HashMap<(&'static str, u32), (f64, usize)>;
 
     thread_local! {
@@ -573,7 +502,6 @@ pub mod profile {
         });
     }
 
-    /// Stop profiling; `(site, seconds, calls)` by descending time.
     pub fn take() -> Vec<(String, f64, usize)> {
         let m = PROFILE.with(|p| p.borrow_mut().take()).unwrap_or_default();
         let mut v: Vec<_> = m.into_iter().map(|((f, l), (s, n))| (format!("{f}:{l}"), s, n)).collect();
@@ -582,20 +510,13 @@ pub mod profile {
     }
 }
 
-// ---- deliberate flaws ----------------------------------------------------------------
-
-/// Broken backward rules the gradient suite must catch (`flaws` feature).
 #[cfg(feature = "flaws")]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GradFlaw {
     None,
-    /// RMSNorm backward without the projection (mean) term.
     RmsNoMean,
-    /// Rotary backward applies the forward rotation instead of its transpose.
     RopeForwardRotation,
-    /// SDPA backward drops the softmax-normalization term.
     SdpaNoRowsum,
-    /// Matmul backward for the right operand forgets the transpose of `a`.
     MatmulNoTranspose,
 }
 
@@ -604,7 +525,6 @@ thread_local! {
     static FLAW: std::cell::Cell<GradFlaw> = const { std::cell::Cell::new(GradFlaw::None) };
 }
 
-/// Inject a flaw on this thread (tests only).
 #[cfg(feature = "flaws")]
 pub fn set_flaw(f: GradFlaw) {
     FLAW.with(|c| c.set(f));
@@ -614,8 +534,6 @@ pub fn set_flaw(f: GradFlaw) {
 fn flaw() -> GradFlaw {
     FLAW.with(|c| c.get())
 }
-
-// ---- the backend --------------------------------------------------------------------
 
 fn vals<B: Backend>(ts: &[&GTensor<B>]) -> Vec<B::Tensor> {
     ts.iter().map(|t| t.value.clone()).collect()
@@ -649,8 +567,6 @@ impl<B: Backend> Backend for Grad<B> {
     fn async_eval(ts: &[&GTensor<B>]) -> Result<()> {
         B::async_eval(&ts.iter().map(|t| &t.value).collect::<Vec<_>>())
     }
-
-    // ---- layout ----
 
     fn cast(t: &GTensor<B>, dtype: DType) -> Result<GTensor<B>> {
         let y = B::cast(&t.value, dtype)?;
@@ -720,8 +636,6 @@ impl<B: Backend> Backend for Grad<B> {
         let s0 = B::shape(&t.value);
         op1(&[t], y, |_| Box::new(move |gs| Ok(vec![Some(sum_to(g0::<B>(gs), &s0)?.into_inner())])))
     }
-
-    // ---- elementwise / reductions ----
 
     fn unary(op: UnaryOp, t: &GTensor<B>) -> Result<GTensor<B>> {
         if op == UnaryOp::GeluErf {
@@ -807,8 +721,6 @@ impl<B: Backend> Backend for Grad<B> {
         })
     }
 
-    // ---- linear algebra / indexing ----
-
     fn matmul(a: &GTensor<B>, b: &GTensor<B>) -> Result<GTensor<B>> {
         let y = B::matmul(&a.value, &b.value)?;
         let (av, bv) = (a.value.clone(), b.value.clone());
@@ -864,8 +776,6 @@ impl<B: Backend> Backend for Grad<B> {
             })
         })
     }
-
-    // ---- fused ----
 
     fn softmax(t: &GTensor<B>, axis: usize) -> Result<GTensor<B>> {
         let y = B::softmax(&t.value, axis)?;
@@ -1046,8 +956,6 @@ impl<B: Backend> Backend for Grad<B> {
         })
     }
 
-    // ---- paged KV (serving only) ----
-
     fn scatter_rows(dst: &GTensor<B>, idx: &GTensor<B>, src: &GTensor<B>) -> Result<GTensor<B>> {
         unsupported("scatter_rows", &[dst, idx, src])?;
         B::scatter_rows(&dst.value, &idx.value, &src.value).map(GTensor::constant)
@@ -1064,8 +972,6 @@ impl<B: Backend> Backend for Grad<B> {
         let meta = meta.map::<B>(|t| t.value.clone());
         B::paged_attention(&q.value, &k_pool.value, &v_pool.value, &meta, scale).map(GTensor::constant)
     }
-
-    // ---- quantized (frozen weights) ----
 
     fn dequantize(w: &GTensor<B>, scales: &GTensor<B>, biases: &GTensor<B>, spec: QuantSpec) -> Result<GTensor<B>> {
         unsupported("dequantize", &[w, scales, biases])?;

@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
-/// Element types understood across backends and weight files.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DType {
     Bool,
@@ -29,7 +28,6 @@ impl DType {
         matches!(self, DType::F16 | DType::BF16 | DType::F32)
     }
 
-    /// Parse a safetensors dtype tag.
     pub fn from_safetensors(tag: &str) -> Result<Self> {
         Ok(match tag {
             "BOOL" => DType::Bool,

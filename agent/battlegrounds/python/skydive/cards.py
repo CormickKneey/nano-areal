@@ -1,5 +1,3 @@
-"""Offline-safe card metadata resolver for Hearthstone Battlegrounds."""
-
 from __future__ import annotations
 
 import json
@@ -15,8 +13,6 @@ DEFAULT_CACHE_PATHS = (
 
 @dataclass(frozen=True)
 class CardInfo:
-    """Compact metadata for a Hearthstone Battlegrounds card."""
-
     card_id: str
     name: str
     card_type: str = "MINION"
@@ -25,10 +21,7 @@ class CardInfo:
     text: str = ""
 
 
-# Built-in fallback metadata for common Battlegrounds heroes, buttons, spells,
-# and representative minions so offline runs and tests stay readable.
 BUILTIN_CARDS: dict[str, CardInfo] = {
-    # Heroes
     "TB_BaconShop_HERO_16": CardInfo("TB_BaconShop_HERO_16", "A. F. Kay", "HERO"),
     "TB_BaconShop_HERO_18": CardInfo(
         "TB_BaconShop_HERO_18", "Patches the Pirate", "HERO"
@@ -52,7 +45,6 @@ BUILTIN_CARDS: dict[str, CardInfo] = {
     "TB_BaconShop_HERO_90": CardInfo("TB_BaconShop_HERO_90", "C'Thun", "HERO"),
     "TB_BaconShop_HERO_PH": CardInfo("TB_BaconShop_HERO_PH", "Bartender Bob", "HERO"),
     "TB_BaconShopBob": CardInfo("TB_BaconShopBob", "Bartender Bob", "HERO"),
-    # Hero powers & Tavern controls
     "TB_BaconShop_HP_022": CardInfo(
         "TB_BaconShop_HP_022",
         "Reborn Rites",
@@ -92,7 +84,6 @@ BUILTIN_CARDS: dict[str, CardInfo] = {
     "TB_BaconShopTechUp06_Button": CardInfo(
         "TB_BaconShopTechUp06_Button", "Tavern Tier 6", "GAME_MODE_BUTTON"
     ),
-    # Tokens & Spells
     "GAME_005": CardInfo(
         "GAME_005", "The Coin", "SPELL", text="Gain 1 Gold this turn only."
     ),
@@ -115,7 +106,6 @@ BUILTIN_CARDS: dict[str, CardInfo] = {
         tech_level=1,
         text="Give a minion +4 Attack.",
     ),
-    # Classic / Representative BG Minions
     "CFM_315": CardInfo(
         "CFM_315", "Alleycat", "MINION", "Beast", 1, "Battlecry: Summon a 1/1 Cat."
     ),
@@ -179,11 +169,6 @@ BUILTIN_CARDS: dict[str, CardInfo] = {
 
 
 class CardDatabase:
-    """Resolves card IDs using local HearthstoneJSON cache + built-in fallback.
-
-    Never performs network calls and never raises on missing/corrupt cache files.
-    """
-
     def __init__(self, cache_path: Path | str | None = None):
         self._cards: dict[str, CardInfo] = dict(BUILTIN_CARDS)
         self._cache_path: Path | None = None
@@ -238,7 +223,6 @@ class CardDatabase:
             )
 
     def resolve(self, card_id: str, fallback_name: str = "") -> CardInfo:
-        """Resolve a card_id to CardInfo; gracefully falls back to card_id offline."""
         self._ensure_loaded()
         if card_id and card_id in self._cards:
             return self._cards[card_id]
@@ -254,7 +238,6 @@ class CardDatabase:
 
 
 def _strip_html(text: str) -> str:
-    """Remove simple HearthstoneJSON markup tags like <b>, <i>, $/#, and newlines."""
     if not text:
         return ""
     out: list[str] = []

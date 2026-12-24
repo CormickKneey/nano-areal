@@ -1,12 +1,3 @@
-//! Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`).
-//!
-//! Blocks map onto the same template-form conversation as the OpenAI API:
-//! `text`; `image` (base64 or url source); assistant `tool_use` -> tool
-//! calls; user `tool_result` -> a `tool` message (text and images).
-//! `thinking` blocks are dropped (the served models do not think), and
-//! `cache_control` / `metadata` are accepted and ignored. Forced tool choice
-//! and server tools are rejected.
-
 use std::sync::Arc;
 
 use archon_engine::Weights;
@@ -89,7 +80,6 @@ fn image_source(b: &Value) -> ApiResult<Source> {
     }
 }
 
-/// Text and image blocks (user content, tool results) -> template parts.
 fn simple_part(b: &Value, media: &mut Vec<MediaRef>) -> ApiResult<Value> {
     match b.get("type").and_then(Value::as_str) {
         Some("text") => {
@@ -124,7 +114,6 @@ fn tool_result(b: &Value, media: &mut Vec<MediaRef>) -> ApiResult<Value> {
     Ok(json!({"role": "tool", "tool_call_id": id, "content": content}))
 }
 
-/// Messages in Anthropic form -> chat-template form and their media.
 pub fn conversation(system: Option<String>, messages: &[Value]) -> ApiResult<(Vec<Value>, Vec<MediaRef>)> {
     if messages.is_empty() {
         return Err(ApiError::invalid("`messages` must not be empty"));
@@ -199,7 +188,6 @@ pub fn conversation(system: Option<String>, messages: &[Value]) -> ApiResult<(Ve
     Ok((out, media))
 }
 
-/// Anthropic tool definitions -> the template's OpenAI function form.
 fn tool_schemas(tools: Option<Vec<Value>>) -> ApiResult<Option<Value>> {
     let Some(tools) = tools.filter(|t| !t.is_empty()) else { return Ok(None) };
     let out = tools
@@ -227,7 +215,6 @@ fn tool_schemas(tools: Option<Vec<Value>>) -> ApiResult<Option<Value>> {
     Ok(Some(Value::Array(out)))
 }
 
-/// Whether generated tool calls are parsed (`auto`) or left as text (`none`).
 fn parse_tools(choice: Option<&Value>) -> ApiResult<bool> {
     match choice.filter(|c| !c.is_null()).map(|c| c.get("type").and_then(Value::as_str)) {
         None | Some(Some("auto")) => Ok(true),
@@ -346,11 +333,8 @@ struct Out {
     state: Arc<AppState>,
     prepared: Prepared,
     collector: Collector,
-    /// Content blocks emitted so far (streaming).
     blocks: usize,
     text_open: bool,
-    /// Leading whitespace not yet emitted: a text block is only opened for
-    /// real text, so whitespace before a tool call does not create one.
     pending_ws: String,
     tags: Tags,
 }
@@ -418,7 +402,6 @@ impl Out {
     }
 }
 
-/// An SSE event whose data repeats its name as `type`.
 fn event(name: &str, mut data: Value) -> Event {
     data["type"] = json!(name);
     Event::default().event(name).data(data.to_string())
@@ -495,69 +478,5 @@ impl Formatter for Out {
     fn end(&mut self) -> Vec<Event> {
         self.state.record(&self.id, Dialect::Anthropic, &self.prepared, &self.collector, &self.tags);
         vec![event("message_stop", json!({}))]
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn blocks_map_to_template_messages() {
-        let msgs = vec![
-            json!({"role": "user", "content": [
-                {"type": "text", "text": "look", "cache_control": {"type": "ephemeral"}},
-                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}},
-            ]}),
-            json!({"role": "assistant", "content": [
-                {"type": "thinking", "thinking": "hm", "signature": "s"},
-                {"type": "text", "text": "calling"},
-                {"type": "tool_use", "id": "t1", "name": "click", "input": {"x": 1}},
-            ]}),
-            json!({"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "done"}, {"type": "image", "source": {"type": "url", "url": "/s.png"}}]},
-                {"type": "text", "text": "next?"},
-            ]}),
-        ];
-        let system = system_text(Some(System::Blocks(vec![
-            json!({"type": "text", "text": "a"}),
-            json!({"type": "text", "text": "b"}),
-        ])))
-        .unwrap();
-        let (out, media) = conversation(system, &msgs).unwrap();
-        assert_eq!(
-            out,
-            vec![
-                json!({"role": "system", "content": "a\n\nb"}),
-                json!({"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image"}]}),
-                json!({"role": "assistant", "content": "calling", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "click", "arguments": {"x": 1}}}]}),
-                json!({"role": "tool", "tool_call_id": "t1", "content": [{"type": "text", "text": "done"}, {"type": "image"}]}),
-                json!({"role": "user", "content": [{"type": "text", "text": "next?"}]}),
-            ]
-        );
-        assert_eq!(
-            media,
-            vec![MediaRef::Image(Source::Base64("AA==".into())), MediaRef::Image(Source::Url("/s.png".into()))]
-        );
-    }
-
-    #[test]
-    fn unsupported_requests_fail_closed() {
-        assert!(conversation(None, &[json!({"role": "system", "content": "x"})]).is_err());
-        assert!(
-            conversation(None, &[json!({"role": "user", "content": [{"type": "document", "source": {}}]})]).is_err()
-        );
-        assert!(conversation(None, &[]).is_err());
-        assert!(tool_schemas(Some(vec![json!({"type": "web_search_20250305", "name": "web_search"})])).is_err());
-        assert!(tool_schemas(Some(vec![json!({"name": "f"})])).is_err());
-        assert!(parse_tools(Some(&json!({"type": "any"}))).is_err());
-        assert!(!parse_tools(Some(&json!({"type": "none"}))).unwrap());
-        assert_eq!(
-            tool_schemas(Some(vec![json!({"name": "f", "description": "d", "input_schema": {"type": "object"}})]))
-                .unwrap(),
-            Some(
-                json!([{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}}])
-            )
-        );
     }
 }

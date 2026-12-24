@@ -1,0 +1,98 @@
+from Prim.Native.Nat use ℕ, zero, suc
+from Prim.Native.String use String, ◌++◌ as ◌++ˢ◌
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌, map
+from std.Option use some, none
+from archon.Json use num, nums, str, arr, obj, boolean, opt, case
+from archon.PrefixCache use Weights, policy, base, Root, Span, blocks, shared, length
+
+pub salt_json : ℕ → String
+salt_json zero = str ""
+salt_json (suc k) = str ("s" ++ˢ num (suc k))
+
+pub weights_json : Weights → String
+weights_json policy = str "policy"
+weights_json base = str "base"
+
+pub span_json : Span → String
+span_json s = obj (("start", num s.start) ∷ ("len", num s.len) ∷ ("media", num s.media) ∷ ("offset", num s.offset) ∷ [])
+
+pub record Side : Type 0 where
+  pub root : Root
+  pub tokens : List ℕ
+  pub spans : List Span
+  pub media : List ℕ
+
+pub side_json : Side → String
+side_json s = obj (("salt", opt salt_json s.root.salt) ∷ ("weights", weights_json s.root.weights)
+    ∷ ("tokens", nums s.tokens) ∷ ("spans", arr (map span_json s.spans)) ∷ ("media", nums s.media) ∷ [])
+
+pub pcase : ℕ → Bool → Side → Side → String
+pcase bs wm a b =
+    let ba = blocks bs wm a.spans a.media a.tokens in
+    let bb = blocks bs wm b.spans b.media b.tokens in
+    case (obj (("block_size", num bs) ∷ ("with_media", boolean wm) ∷ ("a", side_json a) ∷ ("b", side_json b) ∷ []))
+        (obj (("blocks_a", num (length ba)) ∷ ("blocks_b", num (length bb))
+            ∷ ("shared", arr (map boolean (shared a.root ba b.root bb))) ∷ []))
+
+pub plain : Root
+plain = record { salt = none; weights = policy }
+
+pub salted : ℕ → Root
+salted k = record { salt = some k; weights = policy }
+
+pub based : Root
+based = record { salt = none; weights = base }
+
+pub sp : ℕ → ℕ → ℕ → ℕ → Span
+sp st l m o = record { start = st; len = l; media = m; offset = o }
+
+pub text : Root → List ℕ → Side
+text r t = record { root = r; tokens = t; spans = []; media = [] }
+
+pub with : List ℕ → List Span → List ℕ → Side
+with t s m = record { root = plain; tokens = t; spans = s; media = m }
+
+pub ten : List ℕ
+ten = 1 ∷ 2 ∷ 3 ∷ 4 ∷ 5 ∷ 6 ∷ 7 ∷ 8 ∷ 9 ∷ 10 ∷ []
+
+pub pads : List ℕ
+pads = 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ []
+
+pub prefix_cache : String
+prefix_cache = arr (
+    pcase 4 true (text plain ten) (text plain ten) ∷
+    pcase 4 true (text plain ten) (text plain (1 ∷ 2 ∷ 3 ∷ 4 ∷ 5 ∷ 6 ∷ 7 ∷ 9 ∷ 9 ∷ 10 ∷ [])) ∷
+    pcase 4 true (text plain ten) (text plain (0 ∷ 2 ∷ 3 ∷ 4 ∷ 5 ∷ 6 ∷ 7 ∷ 8 ∷ 9 ∷ 10 ∷ [])) ∷
+    pcase 4 true (text plain ten) (text plain (1 ∷ 2 ∷ 3 ∷ 4 ∷ 5 ∷ 6 ∷ 7 ∷ 8 ∷ 11 ∷ 12 ∷ 13 ∷ 14 ∷ 15 ∷ [])) ∷
+    pcase 4 true (text plain ten) (text plain (1 ∷ 2 ∷ 3 ∷ 4 ∷ 5 ∷ 6 ∷ 7 ∷ 8 ∷ [])) ∷
+    pcase 4 true (text plain (1 ∷ 2 ∷ 3 ∷ [])) (text plain (1 ∷ 2 ∷ 3 ∷ [])) ∷
+    pcase 4 true (text plain []) (text plain ten) ∷
+    pcase 1 true (text plain (5 ∷ 6 ∷ 7 ∷ [])) (text plain (5 ∷ 6 ∷ 8 ∷ [])) ∷
+    pcase 16 true (text plain ten) (text plain ten) ∷
+    pcase 4 true (text plain ten) (text (salted 0) ten) ∷
+    pcase 4 true (text (salted 0) ten) (text (salted 0) ten) ∷
+    pcase 4 true (text (salted 1) ten) (text (salted 1) ten) ∷
+    pcase 4 true (text (salted 1) ten) (text (salted 2) ten) ∷
+    pcase 4 true (text plain ten) (text based ten) ∷
+    pcase 4 true (text based ten) (text based ten) ∷
+    pcase 4 true (with pads (sp 4 4 0 0 ∷ []) (1 ∷ [])) (with pads (sp 4 4 0 0 ∷ []) (1 ∷ [])) ∷
+    pcase 4 true (with pads (sp 4 4 0 0 ∷ []) (1 ∷ [])) (with pads (sp 4 4 0 0 ∷ []) (2 ∷ [])) ∷
+    pcase 4 false (with pads (sp 4 4 0 0 ∷ []) (1 ∷ [])) (with pads (sp 4 4 0 0 ∷ []) (2 ∷ [])) ∷
+    pcase 4 false (with pads (sp 4 4 0 0 ∷ []) (1 ∷ [])) (text plain pads) ∷
+    pcase 4 true (with pads (sp 4 4 0 0 ∷ []) (1 ∷ [])) (text plain pads) ∷
+    pcase 4 true (with pads (sp 4 4 1 0 ∷ []) (7 ∷ 8 ∷ [])) (with pads (sp 4 4 0 0 ∷ []) (8 ∷ [])) ∷
+    pcase 4 true (with pads (sp 4 4 0 0 ∷ []) (1 ∷ [])) (with pads (sp 5 3 0 0 ∷ []) (1 ∷ [])) ∷
+    pcase 4 true (with pads (sp 4 4 0 0 ∷ []) (1 ∷ [])) (with pads (sp 4 4 0 2 ∷ []) (1 ∷ [])) ∷
+    pcase 4 true (with pads (sp 4 4 0 0 ∷ []) (1 ∷ [])) (with pads (sp 4 3 0 0 ∷ []) (1 ∷ [])) ∷
+    pcase 4 true (with pads (sp 2 5 0 0 ∷ []) (1 ∷ [])) (with pads (sp 2 5 0 0 ∷ []) (2 ∷ [])) ∷
+    pcase 4 true (with pads (sp 8 6 0 0 ∷ []) (1 ∷ [])) (with pads (sp 8 6 0 0 ∷ []) (2 ∷ [])) ∷
+    pcase 4 true (with pads (sp 10 2 0 0 ∷ []) (1 ∷ [])) (with (0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ []) [] []) ∷
+    pcase 4 true (with pads (sp 0 2 0 0 ∷ sp 2 2 1 0 ∷ []) (1 ∷ 2 ∷ []))
+        (with pads (sp 0 2 1 0 ∷ sp 2 2 0 0 ∷ []) (2 ∷ 1 ∷ [])) ∷
+    pcase 4 true (with pads (sp 0 2 0 0 ∷ sp 2 2 1 0 ∷ []) (1 ∷ 2 ∷ []))
+        (with pads (sp 0 2 0 0 ∷ sp 2 2 1 0 ∷ []) (2 ∷ 1 ∷ [])) ∷
+    pcase 4 true (with pads (sp 2 0 0 0 ∷ []) (1 ∷ [])) (text plain pads) ∷
+    pcase 4 true (with pads (sp 4 0 0 0 ∷ []) (1 ∷ [])) (text plain pads) ∷
+    pcase 4 true (with pads (sp 0 12 0 3 ∷ []) (1 ∷ [])) (with pads (sp 0 12 0 3 ∷ []) (1 ∷ [])) ∷
+    [])

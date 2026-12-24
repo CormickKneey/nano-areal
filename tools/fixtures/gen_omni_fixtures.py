@@ -9,37 +9,6 @@
 #   "numpy>=2",
 # ]
 # ///
-"""Generate Qwen2.5-Omni thinker golden fixtures (model + processor).
-
-Three modes, run from the repo root:
-
-* tiny model (default): a random tiny `Qwen2_5OmniThinkerForConditionalGeneration`
-  (window + full attention vision blocks, chunked audio encoder, Qwen2 LM
-  with M-RoPE) and cases covering text, image, audio, video and video with
-  its soundtrack (`use_audio_in_video`, TMRoPE chunk interleave). Same format
-  as `gen_fixtures.py` (audio "pixels" are the log-mel `[mel, frames]`,
-  grid `[frames, 1, 1]`):
-
-      uv run tools/fixtures/gen_omni_fixtures.py [--out fixtures]
-
-* processor: HF `Qwen2_5OmniProcessor` of a real checkpoint on synthetic
-  images, videos, WAV files and chats; same format as
-  `gen_processor_fixtures.py` plus `audios` cases whose Whisper log-mel
-  features are stored in `audio.safetensors`:
-
-      uv run tools/fixtures/gen_omni_fixtures.py --processor \
-          --checkpoint ~/.cache/huggingface/hub/models--Qwen--Qwen2.5-Omni-3B/snapshots/<rev> \
-          --out fixtures/processor/qwen2.5-omni
-
-* real checkpoint: f32 HF eager thinker, text tower truncated to `--layers`,
-  full vision and audio towers; synthetic cases plus processor-fixture chats
-  continued greedily (run the processor mode first):
-
-      uv run tools/fixtures/gen_omni_fixtures.py \
-          --checkpoint ~/.cache/huggingface/hub/models--Qwen--Qwen2.5-Omni-3B/snapshots/<rev> \
-          --layers 4 --out fixtures/hf/qwen2.5-omni-3b-l4
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -73,24 +42,17 @@ from gen_processor_fixtures import make_image_input, check_equal, save_png, stri
 from real_cases import checkpoint_info, f32_sha256, patchify, sha256
 
 SEED = 20270301
-TEXT_VOCAB = 400  # tiny model: ordinary text ids are drawn from [0, TEXT_VOCAB)
+TEXT_VOCAB = 400
 VISION_START, VISION_END, IMAGE, VIDEO, AUDIO, AUDIO_START, AUDIO_END = 498, 499, 500, 501, 502, 503, 504
-# `Qwen2_5OmniProcessor` hard-codes fps 2 for `video_second_per_grid` (= temporal_patch_size / fps).
 VIDEO_FPS = 2.0
 
-# Parts: text run length, ("image" | "video", (t, h, w)), ("audio", frames) or
-# ("video_audio", (t, h, w), frames): a video with its soundtrack.
 TINY_SPECS: dict[str, list] = {
     "text": [17],
     "image": [5, ("image", (1, 8, 12)), 7],
     "audio": [4, ("audio", 75), 5],
     "video": [4, ("video", (3, 4, 6)), 6],
-    # Video chunks (2 s = 2 temporal steps) V8 A50 V8 A7 V4.
     "video_audio": [3, ("video_audio", (5, 4, 4), 230), 4],
-    # V8 A50 V8 A7: the closing tokens restart after the last (audio) chunk,
-    # below the video's highest position (HF `get_rope_index` behaviour).
     "video_audio_short": [2, ("video_audio", (4, 4, 4), 230), 3],
-    # V8 A50 A27: audio outlasts the video.
     "video_audio_tail": [2, ("video_audio", (2, 4, 4), 310), 3],
     "image_audio": [2, ("audio", 40), 2, ("image", (1, 6, 10)), 3, ("audio", 21), 4],
 }
@@ -127,7 +89,7 @@ def tiny_config() -> Qwen2_5OmniThinkerConfig:
             patch_size=8,
             spatial_merge_size=2,
             temporal_patch_size=2,
-            window_size=32,  # 2 x 2 merged units per window
+            window_size=32,
             fullatt_block_indexes=[2],
             out_hidden_size=96,
             in_channels=3,
@@ -139,7 +101,7 @@ def tiny_config() -> Qwen2_5OmniThinkerConfig:
             encoder_ffn_dim=64,
             d_model=32,
             max_source_positions=1500,
-            n_window=8,  # 16-frame attention chunks
+            n_window=8,
             output_dim=96,
         ),
         audio_token_index=AUDIO,
@@ -157,12 +119,11 @@ def tiny_config() -> Qwen2_5OmniThinkerConfig:
 
 @torch.no_grad()
 def reinit(model: torch.nn.Module, gen: torch.Generator) -> None:
-    """Larger-than-default random weights so every path moves the logits."""
     for name, p in model.named_parameters():
         shape = p.shape
         if name.endswith("embed_tokens.weight"):
             v = torch.randn(shape, generator=gen) * 0.3
-        elif name.endswith("weight") and p.ndim == 1:  # RMSNorm / LayerNorm scales
+        elif name.endswith("weight") and p.ndim == 1:
             v = 1.0 + 0.1 * torch.randn(shape, generator=gen)
         elif name.endswith("bias"):
             v = 0.1 * torch.randn(shape, generator=gen)
@@ -172,12 +133,10 @@ def reinit(model: torch.nn.Module, gen: torch.Generator) -> None:
 
 
 def audio_tokens(frames: int) -> int:
-    """HF `_get_feat_extract_output_lengths`: conv stride 2, then avg-pool 2."""
     return ((frames - 1) // 2 + 1 - 2) // 2 + 1
 
 
 def interleave(grid: list[int], merge: int, n_audio: int, temporal: int, tokens: dict) -> list[int]:
-    """`Qwen2_5OmniProcessor.replace_video_with_audio_token` (as ids)."""
     t, h, w = grid
     spg = temporal / VIDEO_FPS
     video_pos = np.repeat(np.arange(t), (h // merge) * (w // merge)) * spg * 25
@@ -194,8 +153,6 @@ def interleave(grid: list[int], merge: int, n_audio: int, temporal: int, tokens:
 
 
 def build_case(parts: list, vc: dict, tokens: dict, text, pixels, mel) -> dict:
-    """`text(n)` ids, `pixels(rows, dim)` patches and `mel(frames)` features
-    come from the caller's generator (torch for tiny, numpy for real)."""
     merge = vc["spatial_merge_size"]
     patch_dim = vc["in_channels"] * vc["temporal_patch_size"] * vc["patch_size"] ** 2
     ids: list[int] = []
@@ -256,7 +213,6 @@ def media_kwargs(media: list[dict], temporal: int) -> dict[str, torch.Tensor]:
 
 
 def positions(model, ids: torch.Tensor, kw: dict, use_audio_in_video: bool) -> tuple[torch.Tensor, torch.Tensor]:
-    """HF `get_rope_index` -> ((3, L), rope_delta)."""
     mask = torch.ones_like(ids)
     seqlens = kw["feature_attention_mask"].sum(-1) if "feature_attention_mask" in kw else None
     pos, delta = model.model.get_rope_index(
@@ -294,7 +250,6 @@ def forward(model, case: dict, ids: list[int], temporal: int) -> tuple[torch.Ten
 
 @torch.no_grad()
 def greedy(model, case: dict, n: int, temporal: int) -> list[int]:
-    """`n` argmax tokens after the prompt (full forward per step, no cache)."""
     ids = list(case["ids"])
     for _ in range(n):
         logits, _, _ = forward(model, case, ids, temporal)
@@ -317,7 +272,6 @@ def run_case(model, case: dict, decode: list[int], temporal: int) -> dict[str, t
 
 
 def tokens_of(cfg) -> dict:
-    """Placeholder ids of a thinker config (object or dict)."""
     get = (lambda k: cfg[k]) if isinstance(cfg, dict) else (lambda k: getattr(cfg, k))
     return dict(
         vision_start=get("vision_start_token_id"),
@@ -386,8 +340,6 @@ def gen_tiny(root: Path) -> None:
     print(f"wrote {out_dir} ({sum(p.stat().st_size for p in files) / 1e6:.2f} MB)")
 
 
-# ---------------------------------------------------------------- processor
-
 PROCESSOR_FILES = ["config.json", "chat_template.json", "preprocessor_config.json", "tokenizer_config.json"]
 IMAGE_CASES = [
     dict(name="a", hw=(220, 300)),
@@ -397,23 +349,19 @@ IMAGE_CASES = [
     dict(name="tiny", hw=(10, 20)),
 ]
 PIL_BACKEND_CASES = ["a"]
-# archon samples a video to 2 fps iff its source rate is higher (HF: the
-# processor's `do_sample_frames` with `fps=2`, else every frame is kept).
 VIDEO_CASES = [
     dict(name="v6", frames=6, hw=(120, 160), fps=2.0),
     dict(name="v5", frames=5, hw=(64, 160), fps=1.0),
     dict(name="v30", frames=30, hw=(60, 40), fps=10.0),
 ]
-# WAV inputs: `format` (PCM bits or "f32"), `channels`, duration in samples
-# at 16 kHz; `kwargs` go to the feature extractor.
 AUDIO_CASES = [
-    dict(name="short", samples=7200, format=16),  # 0.45 s, a multiple of the hop
-    dict(name="odd", samples=19753, format=16),  # 1.23 s, not a multiple of the hop
+    dict(name="short", samples=7200, format=16),
+    dict(name="odd", samples=19753, format=16),
     dict(name="stereo", samples=24000, format="f32", channels=2),
     dict(name="pcm24", samples=12345, format=24, extensible=True),
     dict(name="silence", samples=4000, format=16, silent=True),
     dict(name="trunc", samples=24000, format=16, kwargs=dict(max_length=16000)),
-    dict(name="long", samples=192000, format=16),  # 12 s: many encoder chunks
+    dict(name="long", samples=192000, format=16),
 ]
 CHAT_CASES = [
     dict(
@@ -481,8 +429,6 @@ CHAT_CASES = [
 
 
 def synth_audio(n: int, seed: int, rate: int = 16000, channels: int = 1) -> np.ndarray:
-    """Deterministic (n, channels) f64 in [-1, 1): a log sine sweep, a tone,
-    a short burst and white noise."""
     rng = np.random.default_rng([SEED, seed])
     t = np.arange(n) / rate
     out = []
@@ -500,8 +446,6 @@ def synth_audio(n: int, seed: int, rate: int = 16000, channels: int = 1) -> np.n
 
 
 def write_wav(path: Path, x: np.ndarray, fmt, rate: int = 16000, extensible: bool = False) -> np.ndarray:
-    """Write (n, channels) samples; returns the stored values decoded to
-    mono f32 exactly as `archon_media::decode_wav` does."""
     channels = x.shape[1]
     if fmt == "f32":
         stored = x.astype("<f4")
@@ -520,7 +464,6 @@ def write_wav(path: Path, x: np.ndarray, fmt, rate: int = 16000, extensible: boo
         tag, decoded = 1, q.astype(np.float64) / scale
     block = channels * bits // 8
     if extensible:
-        # cbSize 22, valid bits, channel mask, SubFormat GUID (format tag + KSDATAFORMAT suffix).
         fmt_body = struct.pack("<HHIIHHHHI", 0xFFFE, channels, rate, rate * block, block, bits, 22, bits, 0)
         fmt_body += struct.pack("<H", tag) + bytes.fromhex("000000001000800000aa00389b71")
     elif tag == 3:
@@ -528,7 +471,7 @@ def write_wav(path: Path, x: np.ndarray, fmt, rate: int = 16000, extensible: boo
     else:
         fmt_body = struct.pack("<HHIIHH", tag, channels, rate, rate * block, block, bits)
     chunks = b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body
-    chunks += b"LIST" + struct.pack("<I", 4) + b"INFO"  # an unknown chunk the parser skips
+    chunks += b"LIST" + struct.pack("<I", 4) + b"INFO"
     chunks += b"data" + struct.pack("<I", len(data)) + data + (b"\0" if len(data) % 2 else b"")
     path.write_bytes(b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WAVE" + chunks)
     return decoded.mean(axis=1).astype(np.float32)
@@ -577,9 +520,6 @@ def gen_images(ckpt: Path, out: Path, processor) -> tuple[list[dict], dict]:
 
 
 def normalizer(proc, backend: str = "torchvision"):
-    """u8 (..., 3) -> f32 as HF computes rescale + normalize (CLIP mean/std
-    here, unlike `real_cases.normalize_*`): torchvision fuses the rescale
-    into f32 mean/std, PIL rescales in f64 first."""
     mean, std = np.asarray(proc.image_mean, np.float32), np.asarray(proc.image_std, np.float32)
     rescale = proc.rescale_factor
     if backend == "torchvision":
@@ -606,8 +546,6 @@ def gen_videos(out: Path, processor) -> tuple[list[dict], dict]:
         metadata = dict(total_num_frames=len(frames), fps=case["fps"])
         if not sample:
             metadata["frames_indices"] = list(range(len(frames)))
-        # The Omni processor overrides the video pixel range at call time
-        # (`Qwen2_5OmniProcessor.videos_kwargs`: 128..768 merged patches per frame).
         res = vp(
             videos=[frames],
             video_metadata=[metadata],
@@ -772,16 +710,11 @@ def gen_processor(ckpt: Path, out: Path) -> None:
     print(f"wrote {out} ({size:.2f} MB, {len(files)} files)")
 
 
-# ---------------------------------------------------------- real checkpoint
-
 PROCESSOR_FIXTURE = "processor/qwen2.5-omni"
 REQUESTS = {"request_image": "image", "request_audio": "audio", "request_video_audio": "video_audio"}
 
 
 def request_cases(vc: dict) -> list[dict]:
-    """Processor-fixture chats: HF `input_ids`, pixel values rebuilt from the
-    recorded resized frames and HF log-mel features, both checked against the
-    recorded sha256."""
     root = Path(__file__).resolve().parents[2] / "fixtures" / PROCESSOR_FIXTURE
     fx = json.loads((root / "cases.json").read_text())
     feats = safetensors.numpy.load_file(root / "audio.safetensors")
@@ -836,7 +769,6 @@ def gen_real(checkpoint: Path, layers: int, out_dir: Path, attn: str) -> None:
     cfg.text_config.num_hidden_layers = layers
     if getattr(cfg.text_config, "layer_types", None):
         cfg.text_config.layer_types = cfg.text_config.layer_types[:layers]
-    # The thinker alone (the full model's loader also wants the talker's `spk_dict.pt`).
     model = Qwen2_5OmniThinkerForConditionalGeneration.from_pretrained(
         checkpoint, config=cfg, dtype=torch.float32, attn_implementation=attn, key_mapping={r"^thinker\.": ""}
     ).eval()

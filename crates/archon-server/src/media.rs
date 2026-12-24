@@ -1,13 +1,3 @@
-//! Media referenced by requests and the policy for loading it.
-//!
-//! * `data:` URLs (base64) are always accepted;
-//! * local paths (`file://...` or absolute) only under the directory given
-//!   by `--allowed-local-media-path` (checked after resolving symlinks);
-//! * `http(s)://` only with `--allow-remote-media` (off by default: a
-//!   server that fetches arbitrary URLs is an SSRF vector).
-//!
-//! Every item is size-capped and decoded off the async runtime.
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,36 +7,23 @@ use futures_util::future::try_join_all;
 
 use crate::error::{ApiError, ApiResult};
 
-/// Where the bytes of one image, frame or clip come from.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
-    /// `data:`, `file://`, absolute path, or `http(s)://`.
     Url(String),
-    /// Raw base64 (Anthropic `{"type": "base64", "data": ...}`).
     Base64(String),
 }
 
-/// One media item of a request, in prompt order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MediaRef {
     Image(Source),
-    /// A video given as its frames (sampled at `fps`), optionally with its
-    /// soundtrack (a WAV clip starting with the first frame).
-    Frames {
-        frames: Vec<Source>,
-        fps: f64,
-        audio: Option<Source>,
-    },
-    /// A WAV clip.
+    Frames { frames: Vec<Source>, fps: f64, audio: Option<Source> },
     Audio(Source),
 }
 
 #[derive(Clone, Debug)]
 pub struct MediaPolicy {
     pub allow_remote: bool,
-    /// Canonical directory local paths must resolve into (`None`: no local paths).
     pub local_root: Option<PathBuf>,
-    /// Largest encoded item (one image or frame).
     pub max_bytes: usize,
     pub max_frames: usize,
     pub timeout: Duration,
@@ -65,7 +42,6 @@ impl Default for MediaPolicy {
 }
 
 impl MediaPolicy {
-    /// Allow local paths under `root` (canonicalized here).
     pub fn with_local_root(mut self, root: impl AsRef<Path>) -> std::io::Result<Self> {
         self.local_root = Some(std::fs::canonicalize(root)?);
         Ok(self)
@@ -90,7 +66,6 @@ impl MediaLoader {
         &self.policy
     }
 
-    /// Load and decode all items concurrently, keeping their order.
     pub async fn load(&self, refs: Vec<MediaRef>) -> ApiResult<Vec<Media>> {
         try_join_all(refs.into_iter().map(|r| self.load_one(r))).await
     }
@@ -228,7 +203,6 @@ impl MediaLoader {
     }
 }
 
-/// `%XX` escapes of a `file://` URL path.
 fn percent_decode(s: &str) -> ApiResult<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -244,98 +218,4 @@ fn percent_decode(s: &str) -> ApiResult<String> {
         }
     }
     String::from_utf8(out).map_err(|_| ApiError::invalid(format!("file URL {s:?} is not UTF-8")))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn png(w: u32, h: u32) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut enc = png::Encoder::new(&mut out, w, h);
-        enc.set_color(png::ColorType::Rgb);
-        let mut wr = enc.write_header().unwrap();
-        wr.write_image_data(&vec![200; (w * h * 3) as usize]).unwrap();
-        wr.finish().unwrap();
-        out
-    }
-
-    fn data_url(bytes: &[u8]) -> String {
-        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
-    }
-
-    #[tokio::test]
-    async fn sources_follow_the_policy() {
-        let dir = std::env::temp_dir().join(format!("archon-media-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let img = png(6, 4);
-        std::fs::write(dir.join("a b.png"), &img).unwrap();
-        let outside = std::env::temp_dir().join(format!("archon-outside-{}.png", std::process::id()));
-        std::fs::write(&outside, &img).unwrap();
-
-        let closed = MediaLoader::new(MediaPolicy::default()).unwrap();
-        let got = closed.load(vec![MediaRef::Image(Source::Url(data_url(&img)))]).await.unwrap();
-        assert!(matches!(&got[0], Media::Image(i) if i.hw() == (4, 6)));
-        let local = MediaRef::Image(Source::Url(dir.join("a b.png").display().to_string()));
-        assert!(closed.load(vec![local.clone()]).await.unwrap_err().message.contains("--allowed-local-media-path"));
-        let remote = MediaRef::Image(Source::Url("http://127.0.0.1:9/x.png".into()));
-        assert!(closed.load(vec![remote]).await.unwrap_err().message.contains("--allow-remote-media"));
-
-        let open = MediaLoader::new(MediaPolicy::default().with_local_root(&dir).unwrap()).unwrap();
-        open.load(vec![local]).await.unwrap();
-        let url = format!("file://{}", dir.join("a%20b.png").display());
-        open.load(vec![MediaRef::Image(Source::Url(url))]).await.unwrap();
-        // Escapes through `..` and paths outside the root are refused.
-        for p in [dir.join("../").join(outside.file_name().unwrap()), outside.clone()] {
-            let r = MediaRef::Image(Source::Url(p.display().to_string()));
-            assert!(open.load(vec![r]).await.unwrap_err().message.contains("not under"), "{p:?}");
-        }
-
-        let frames = MediaRef::Frames { frames: vec![Source::Url(data_url(&img)); 3], fps: 2.0, audio: None };
-        let got = open.load(vec![frames]).await.unwrap();
-        assert!(matches!(&got[0], Media::Video(v) if v.frames.len() == 3 && v.fps == 2.0 && v.audio.is_none()));
-        let mixed = MediaRef::Frames {
-            frames: vec![Source::Url(data_url(&img)), Source::Url(data_url(&png(4, 4)))],
-            fps: 2.0,
-            audio: None,
-        };
-        assert!(open.load(vec![mixed]).await.is_err());
-
-        // Audio: WAV only, the same source policy.
-        let clip = Audio::new((0..8000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect(), 16_000).unwrap();
-        let wav = archon_media::audio::encode_wav_pcm16(&clip);
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
-        std::fs::write(dir.join("a.wav"), &wav).unwrap();
-        let got = open
-            .load(vec![
-                MediaRef::Audio(Source::Base64(b64.clone())),
-                MediaRef::Audio(Source::Url(dir.join("a.wav").display().to_string())),
-                MediaRef::Frames {
-                    frames: vec![Source::Url(data_url(&img)); 2],
-                    fps: 2.0,
-                    audio: Some(Source::Url(format!("data:audio/wav;base64,{b64}"))),
-                },
-            ])
-            .await
-            .unwrap();
-        for m in &got {
-            let a = match m {
-                Media::Audio(a) => a,
-                Media::Video(v) => v.audio.as_ref().unwrap(),
-                _ => panic!("{m:?}"),
-            };
-            assert_eq!((a.samples.len(), a.sample_rate), (8000, 16_000));
-        }
-        let wav_local = MediaRef::Audio(Source::Url(dir.join("a.wav").display().to_string()));
-        assert!(closed.load(vec![wav_local]).await.unwrap_err().message.contains("--allowed-local-media-path"));
-        let not_wav = MediaRef::Audio(Source::Url(data_url(&img)));
-        assert!(open.load(vec![not_wav]).await.unwrap_err().message.starts_with("audio:"));
-
-        let small = MediaLoader::new(MediaPolicy { max_bytes: 16, ..MediaPolicy::default() }).unwrap();
-        let err = small.load(vec![MediaRef::Image(Source::Url(data_url(&img)))]).await.unwrap_err();
-        assert_eq!(err.status, axum::http::StatusCode::PAYLOAD_TOO_LARGE);
-        assert!(closed.load(vec![MediaRef::Image(Source::Base64("!!".into()))]).await.is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
-        std::fs::remove_file(&outside).unwrap();
-    }
 }

@@ -1,6 +1,3 @@
-//! `archon bench engine`: the engine in-process (no HTTP), with a per-phase
-//! breakdown of the engine thread's time.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -19,8 +16,8 @@ use crate::serve::Precision;
 
 #[derive(Args, Debug)]
 pub struct EngineArgs {
-    /// Checkpoint directory, or an HF repo id already in the hub cache.
     #[arg(long)]
+    #[arg(help = "Checkpoint directory, or an HF repo id already in the hub cache")]
     model: String,
     #[arg(long, value_enum, default_value_t = BackendKind::Mlx)]
     backend: BackendKind,
@@ -28,15 +25,15 @@ pub struct EngineArgs {
     dtype: Precision,
     #[arg(long, value_delimiter = ',', default_value = "1,4,8")]
     concurrency: Vec<usize>,
-    /// Image size WIDTHxHEIGHT, or `none` for text-only prompts.
     #[arg(long, default_value = "1280x720")]
+    #[arg(help = "Image size WIDTHxHEIGHT, or `none` for text-only prompts")]
     image: String,
     #[arg(long, default_value = "Describe this image in detail.")]
     prompt: String,
     #[arg(long, default_value_t = 256)]
     max_tokens: usize,
-    /// 0 = greedy.
     #[arg(long, default_value_t = 0.7)]
+    #[arg(help = "0 = greedy")]
     temperature: f32,
     #[arg(long, default_value_t = 2.0)]
     kv_cache_gib: f64,
@@ -109,7 +106,6 @@ fn bench<B: Backend>(a: EngineArgs) -> Result<()> {
         Ok(Request::new(p.ids, p.media.into_iter().map(|m| MediaItem::new(m.input)).collect(), s))
     };
 
-    // Warm up: compile kernels for prefill and decode.
     run_batch(&mut engine, vec![make(8)?])?;
     println!(
         "| c | prompt | TTFT p50 (s) | decode tok/s/req | output tok/s | step ms (decode) | schedule | encode | build | eval | sample | peak GiB |"
@@ -145,7 +141,6 @@ struct BatchResult {
     ttft_p50: f64,
     decode_tps_p50: f64,
     output_tps: f64,
-    /// Mean wall time of steps after every request produced its first token.
     decode_step_ms: f64,
 }
 

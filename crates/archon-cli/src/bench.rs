@@ -1,26 +1,34 @@
-//! `archon bench`: serving benchmarks (see `archon-bench`).
-
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use archon_bench::{ServeConfig, ServeReport, markdown, run_serve};
+use archon_bench::{ServeConfig, ServeReport, gate, markdown, run_serve};
 use clap::{Args, Subcommand};
 use serde_json::{Map, Value};
 
 #[derive(Subcommand, Debug)]
 pub enum BenchCmd {
-    /// Load an OpenAI-compatible streaming server with image requests.
+    #[command(about = "Load an OpenAI-compatible streaming server with image requests")]
     Serve(Box<ServeArgs>),
-    /// Run the engine in-process (no HTTP) with a per-phase step breakdown.
+    #[command(about = "Run the engine in-process (no HTTP) with a per-phase step breakdown")]
     Engine(Box<crate::bench_engine::EngineArgs>),
-    /// One policy-gradient update on a fixed synthetic group (QLoRA).
+    #[command(about = "One policy-gradient update on a fixed synthetic group (QLoRA)")]
     Train(Box<crate::bench_train::TrainArgs>),
-    /// Render saved `serve` reports as one markdown table.
+    #[command(about = "Render saved `serve` reports as one markdown table")]
     Table {
-        /// Report JSON files.
         #[arg(required = true)]
+        #[arg(help = "Report JSON files")]
         reports: Vec<PathBuf>,
+    },
+    #[command(about = "Check a `serve` report against the per-concurrency best of baseline reports")]
+    Gate {
+        #[arg(help = "Report JSON file to check")]
+        report: PathBuf,
+        #[arg(long, required = true, num_args = 1..)]
+        #[arg(help = "Baseline report JSON files (target: min TTFT p50, max decode tok/s/req p50, max output tok/s)")]
+        baseline: Vec<PathBuf>,
+        #[arg(long, help = "Exit non-zero when a check misses its target (default: print the table and warn)")]
+        strict: bool,
     },
 }
 
@@ -28,38 +36,38 @@ pub enum BenchCmd {
 pub struct ServeArgs {
     #[arg(long, default_value = "http://127.0.0.1:8000")]
     url: String,
-    /// Value of the request's `model` field.
     #[arg(long)]
+    #[arg(help = "Value of the request's `model` field")]
     model: String,
-    /// Engine label in the report (default: the model).
     #[arg(long)]
+    #[arg(help = "Engine label in the report (default: the model)")]
     label: Option<String>,
     #[arg(long, value_delimiter = ',', default_value = "1,4,8")]
     concurrency: Vec<usize>,
-    /// Requests per concurrency level (default: max(4, 2c)).
     #[arg(long)]
+    #[arg(help = "Requests per concurrency level (default: max(4, 2c))")]
     requests: Option<usize>,
     #[arg(long, default_value_t = 1)]
     warmup: usize,
-    /// Image size WIDTHxHEIGHT (1280x720 = a mini-skydive game frame).
     #[arg(long, default_value = "1280x720")]
+    #[arg(help = "Image size WIDTHxHEIGHT (1280x720 = a mini-skydive game frame)")]
     image: String,
     #[arg(long, default_value = "Describe this image in detail.")]
     prompt: String,
     #[arg(long, default_value_t = 256)]
     max_tokens: u32,
-    /// Extra JSON object merged into every request body.
     #[arg(long)]
+    #[arg(help = "Extra JSON object merged into every request body")]
     extra: Option<String>,
-    /// Server PID; its process tree's physical footprint is sampled.
     #[arg(long)]
+    #[arg(help = "Server PID; its process tree's physical footprint is sampled")]
     pid: Option<i32>,
     #[arg(long, default_value_t = 0x5EED)]
     seed: u64,
     #[arg(long, default_value_t = 900)]
     timeout_s: u64,
-    /// Write the JSON report here.
     #[arg(long)]
+    #[arg(help = "Write the JSON report here")]
     out: Option<PathBuf>,
 }
 
@@ -69,17 +77,33 @@ pub fn run(cmd: BenchCmd) -> Result<()> {
         BenchCmd::Engine(a) => crate::bench_engine::run(*a),
         BenchCmd::Train(a) => crate::bench_train::run(*a),
         BenchCmd::Table { reports } => {
-            let reports = reports
-                .iter()
-                .map(|p| -> Result<ServeReport> {
-                    let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
-                    serde_json::from_str(&text).with_context(|| format!("parsing {}", p.display()))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            print!("{}", markdown(&reports));
+            print!("{}", markdown(&read_reports(&reports)?));
+            Ok(())
+        }
+        BenchCmd::Gate { report, baseline, strict } => {
+            let report = read_reports(std::slice::from_ref(&report))?.remove(0);
+            let result = gate(&report, &read_reports(&baseline)?)?;
+            print!("{}", result.markdown());
+            if !result.passed() {
+                let msg = format!("{}: {} of {} checks failed", report.label, result.failures(), result.verdicts.len());
+                if strict {
+                    bail!(msg);
+                }
+                eprintln!("warning: {msg}");
+            }
             Ok(())
         }
     }
+}
+
+fn read_reports(paths: &[PathBuf]) -> Result<Vec<ServeReport>> {
+    paths
+        .iter()
+        .map(|p| -> Result<ServeReport> {
+            let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", p.display()))
+        })
+        .collect()
 }
 
 fn serve(a: ServeArgs) -> Result<()> {

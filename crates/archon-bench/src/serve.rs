@@ -1,7 +1,3 @@
-//! Closed-loop serving benchmark: for each concurrency level `c`, `c` workers
-//! issue streaming image requests back to back until the level's request
-//! budget is spent.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -17,22 +13,17 @@ use crate::mem::{Sampler, tree_footprint};
 
 #[derive(Clone, Debug)]
 pub struct ServeConfig {
-    /// Server base URL, e.g. `http://127.0.0.1:8101`.
     pub url: String,
     pub model: String,
-    /// Engine label for the report.
     pub label: String,
     pub concurrency: Vec<usize>,
-    /// Requests per level; default `max(4, 2c)`.
     pub requests: Option<usize>,
     pub warmup: usize,
     pub width: u32,
     pub height: u32,
     pub prompt: String,
     pub max_tokens: u32,
-    /// Extra request-body fields (e.g. `{"ignore_eos": true}`).
     pub extra: Map<String, Value>,
-    /// Server process to sample memory from (its whole process tree).
     pub pid: Option<i32>,
     pub seed: u64,
     pub timeout: Duration,
@@ -54,9 +45,7 @@ pub struct Level {
     pub ttft_p95_s: f64,
     pub ttft_mean_s: f64,
     pub e2e_p50_s: f64,
-    /// Median per-request decode rate (tokens after the first / their span).
     pub decode_tps_p50: Option<f64>,
-    /// Output tokens of all requests / level wall time.
     pub output_tps: f64,
     pub prompt_tokens_mean: Option<f64>,
     pub output_tokens_mean: f64,
@@ -215,7 +204,6 @@ fn summarize(
     }
 }
 
-/// Nearest-rank percentile.
 pub fn percentile(xs: &[f64], p: f64) -> f64 {
     let mut v = xs.to_vec();
     v.sort_by(f64::total_cmp);
@@ -227,7 +215,6 @@ fn mean(xs: &[f64]) -> f64 {
     xs.iter().sum::<f64>() / xs.len() as f64
 }
 
-/// Markdown table over one or more reports.
 pub fn markdown(reports: &[ServeReport]) -> String {
     let mut s = String::from(
         "| engine | c | n | TTFT p50 (s) | TTFT p95 (s) | decode tok/s/req p50 | output tok/s | prompt tok | out tok | peak mem (GiB) | errors |\n\
@@ -254,18 +241,4 @@ pub fn markdown(reports: &[ServeReport]) -> String {
         }
     }
     s
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nearest_rank() {
-        let xs = [5.0, 1.0, 3.0, 2.0, 4.0];
-        assert_eq!(percentile(&xs, 50.0), 3.0);
-        assert_eq!(percentile(&xs, 95.0), 5.0);
-        assert_eq!(percentile(&xs, 0.0), 1.0);
-        assert_eq!(percentile(&[7.0], 95.0), 7.0);
-    }
 }

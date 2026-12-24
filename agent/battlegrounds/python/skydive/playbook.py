@@ -1,5 +1,3 @@
-"""SQLite-backed Dynamic Playbook store matching `bg_playbook_rules`."""
-
 from __future__ import annotations
 
 import math
@@ -21,8 +19,6 @@ def _utc_now() -> str:
 
 @dataclass
 class PlaybookRule:
-    """One strategic rule matching Supabase `bg_playbook_rules`."""
-
     id: str
     rule_text: str
     status: RuleStatus
@@ -34,7 +30,6 @@ class PlaybookRule:
     updated_at: str
 
     def ucb_score(self, total_matches: int, c: float = 0.25) -> float:
-        """UCB score balancing empirical confidence and exploration."""
         n = max(1, self.matches_observed)
         t = max(2, total_matches)
         exploration = c * math.sqrt(math.log(t) / n)
@@ -55,8 +50,6 @@ class PlaybookRule:
 
 
 class PlaybookStore:
-    """SQLite store for `bg_playbook_rules` with EMA/UCB & auto-retirement."""
-
     def __init__(
         self,
         db_path: Path | str,
@@ -116,7 +109,6 @@ class PlaybookStore:
         status: RuleStatus = "active",
         rule_id: str | None = None,
     ) -> PlaybookRule:
-        """Add a playbook rule, enforcing `max_active_rules` cap via retirement."""
         cleaned = " ".join(rule_text.strip().split())
         if not cleaned:
             raise ValueError("rule_text must be non-empty")
@@ -164,7 +156,6 @@ class PlaybookStore:
         return [self._row_to_rule(r) for r in rows]
 
     def get_active_rules(self, limit: int | None = None) -> list[PlaybookRule]:
-        """Return active rules ranked by UCB/confidence score."""
         active = self.list_rules(status="active")
         total_obs = sum(r.matches_observed for r in active) + len(active)
         active.sort(
@@ -189,15 +180,13 @@ class PlaybookStore:
         min_confidence: float = 0.35,
         min_win_delta: float = -0.15,
     ) -> list[PlaybookRule]:
-        """Update confidence & win_delta via EMA for rules active during a match."""
         if not rule_ids:
             return []
         if not 1 <= placement <= 8:
             raise ValueError(f"placement must be 1..8, got {placement}")
 
-        # Placement mapped to [0, 1] confidence target and [-1, +1] win_delta signal
-        perf_01 = (8.0 - float(placement)) / 7.0  # 1st -> 1.0, 8th -> 0.0
-        top4_signal = 1.0 if placement <= 4 else -1.0  # top4 -> +1, bot4 -> -1
+        perf_01 = (8.0 - float(placement)) / 7.0
+        top4_signal = 1.0 if placement <= 4 else -1.0
         now = _utc_now()
         updated: list[PlaybookRule] = []
 
@@ -209,7 +198,6 @@ class PlaybookStore:
                 if row is None:
                     continue
                 obs = int(row["matches_observed"]) + 1
-                # Adaptive alpha early on so initial matches move estimates cleanly
                 alpha = max(ema_alpha, 1.0 / obs)
                 old_conf = float(row["confidence"])
                 old_delta = float(row["win_delta"])
@@ -250,7 +238,6 @@ class PlaybookStore:
         min_confidence: float = 0.35,
         min_win_delta: float = -0.15,
     ) -> list[PlaybookRule]:
-        """Retire active rules whose performance drops below thresholds."""
         now = _utc_now()
         retired: list[PlaybookRule] = []
         with self._connect() as conn:
@@ -279,11 +266,9 @@ class PlaybookStore:
     def _enforce_active_cap(
         self, protected_id: str | None = None
     ) -> list[PlaybookRule]:
-        """Retire weakest active rules when active count exceeds max_active_rules."""
         active = self.list_rules(status="active")
         if len(active) <= self.max_active_rules:
             return []
-        # Sort weakest first, keeping protected_id safe
         candidates = [r for r in active if r.id != protected_id]
         candidates.sort(key=lambda r: (r.confidence, r.win_delta, -r.matches_observed))
         to_retire = candidates[: len(active) - self.max_active_rules]

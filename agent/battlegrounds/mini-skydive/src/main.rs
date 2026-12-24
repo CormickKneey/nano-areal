@@ -1,15 +1,3 @@
-//! `mini-skydive`: play, evaluate and train the skydive agent.
-//!
-//! * `sim` — simulated matches with a scripted (`greedy|random|passive`) or
-//!   model policy: placement, top-4, invalid rate, decision latency.
-//! * `replay` — a recorded Power.log, open loop (decisions are printed).
-//! * `train` — online RL on the simulator: every update trains on
-//!   `--games-per-group` matches, the adapter is hot-swapped into the engine
-//!   (no restart), fixed-seed greedy evaluation.
-//! * `live` — Hearthstone's Power.log + screen + pointer (`--dry-run` records
-//!   pointer commands instead, `--check` only reports permissions); `--train`
-//!   updates after every 4 matches, between matches (η = 0).
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -44,13 +32,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Simulated matches with a scripted or model policy.
+    #[command(about = "Simulated matches with a scripted or model policy")]
     Sim(SimArgs),
-    /// A recorded Power.log, open loop.
+    #[command(about = "A recorded Power.log, open loop")]
     Replay(ReplayArgs),
-    /// Online RL on the simulator.
+    #[command(about = "Online RL on the simulator")]
     Train(TrainArgs),
-    /// Live play from Hearthstone's Power.log (optionally training online).
+    #[command(about = "Live play from Hearthstone's Power.log (optionally training online)")]
     Live(LiveArgs),
 }
 
@@ -68,7 +56,6 @@ enum PolicyArg {
     Model,
 }
 
-/// A `WxH` box or `none`.
 #[derive(Copy, Clone, Debug)]
 struct FrameBox(Option<(u32, u32)>);
 
@@ -83,19 +70,19 @@ fn parse_box(s: &str) -> Result<FrameBox, String> {
 
 #[derive(Args, Clone, Debug)]
 struct ModelArgs {
-    /// Checkpoint directory, or an HF repo id already in the hub cache.
     #[arg(long, default_value = "mlx-community/Qwen3-VL-4B-Instruct-4bit")]
+    #[arg(help = "Checkpoint directory, or an HF repo id already in the hub cache")]
     model: String,
     #[arg(long, value_enum, default_value_t = BackendArg::Mlx)]
     backend: BackendArg,
-    /// PEFT adapter to serve (e.g. a `train` run's `adapter/`).
     #[arg(long)]
+    #[arg(help = "PEFT adapter to serve (e.g. a `train` run's `adapter/`)")]
     adapter: Option<PathBuf>,
-    /// Completion budget per decision.
     #[arg(long, default_value_t = 96)]
+    #[arg(help = "Completion budget per decision")]
     max_tokens: usize,
-    /// Key frame box `WxH` (frames are rendered / downscaled to fit), or `none`.
     #[arg(long = "frame", value_name = "WxH", default_value = "448x256", value_parser = parse_box)]
+    #[arg(help = "Key frame box `WxH` (frames are rendered / downscaled to fit), or `none`")]
     frame_box: FrameBox,
     #[arg(long, default_value_t = 1536)]
     max_prompt_tokens: usize,
@@ -117,13 +104,13 @@ impl ModelArgs {
 
 #[derive(Args, Clone, Debug)]
 struct SimOpts {
-    /// The match ends after this turn's combat.
     #[arg(long, default_value_t = 3)]
+    #[arg(help = "The match ends after this turn's combat")]
     max_turns: u32,
     #[arg(long, default_value_t = 7)]
     opponents: usize,
-    /// Decisions per turn before only END_TURN is offered.
     #[arg(long, default_value_t = 6)]
+    #[arg(help = "Decisions per turn before only END_TURN is offered")]
     max_steps_per_turn: usize,
     #[arg(long, default_value_t = 60)]
     max_total_steps: usize,
@@ -146,17 +133,17 @@ struct SimArgs {
     policy: PolicyArg,
     #[arg(long, default_value_t = 20)]
     games: u64,
-    /// Matches use seeds `seed .. seed + games`.
     #[arg(long, default_value_t = 1_000_000)]
+    #[arg(help = "Matches use seeds `seed .. seed + games`")]
     seed: u64,
-    /// Model sampling temperature (0: greedy).
     #[arg(long, default_value_t = 0.0)]
+    #[arg(help = "Model sampling temperature (0: greedy)")]
     temperature: f32,
-    /// Model matches played at once.
     #[arg(long, default_value_t = 8)]
+    #[arg(help = "Model matches played at once")]
     concurrency: usize,
-    /// Per-match results (jsonl).
     #[arg(long)]
+    #[arg(help = "Per-match results (jsonl)")]
     out: Option<PathBuf>,
     #[command(flatten)]
     sim: SimOpts,
@@ -166,11 +153,11 @@ struct SimArgs {
 
 #[derive(Args, Debug)]
 struct ReplayArgs {
-    /// Power.log to replay.
     #[arg(long)]
+    #[arg(help = "Power.log to replay")]
     log: PathBuf,
-    /// Pins the local player by name (default: detected from the log).
     #[arg(long)]
+    #[arg(help = "Pins the local player by name (default: detected from the log)")]
     player: Option<String>,
     #[arg(long, value_enum, default_value_t = PolicyArg::Greedy)]
     policy: PolicyArg,
@@ -180,16 +167,16 @@ struct ReplayArgs {
 
 #[derive(Args, Clone, Debug)]
 struct RlOpts {
-    /// Updates.
     #[arg(long, default_value_t = 12)]
+    #[arg(help = "Updates")]
     steps: u64,
-    /// Matches per rollout group (one update = groups-per-step groups).
     #[arg(long, default_value_t = 4)]
+    #[arg(help = "Matches per rollout group (one update = groups-per-step groups)")]
     games_per_group: usize,
     #[arg(long, default_value_t = 1)]
     groups_per_step: usize,
-    /// Max policy versions between sampling and training.
     #[arg(long, default_value_t = 1)]
+    #[arg(help = "Max policy versions between sampling and training")]
     max_offpolicyness: u64,
     #[arg(long, default_value_t = 1.0)]
     temperature: f32,
@@ -207,8 +194,8 @@ struct RlOpts {
     save_every: u64,
     #[arg(long, default_value_t = 0)]
     seed: u64,
-    /// Run directory: run.json, metrics.jsonl, evals.jsonl, trajectories, adapter.
     #[arg(long)]
+    #[arg(help = "Run directory: run.json, metrics.jsonl, evals.jsonl, trajectories, adapter")]
     out: PathBuf,
 }
 
@@ -216,8 +203,8 @@ struct RlOpts {
 struct TrainArgs {
     #[command(flatten)]
     rl: RlOpts,
-    /// Evaluation matches (greedy, fixed seeds 1000000..).
     #[arg(long, default_value_t = 16)]
+    #[arg(help = "Evaluation matches (greedy, fixed seeds 1000000..)")]
     eval_games: u64,
     #[command(flatten)]
     sim: SimOpts,
@@ -227,28 +214,30 @@ struct TrainArgs {
 
 #[derive(Args, Debug)]
 struct LiveArgs {
-    /// Power.log, or a Hearthstone Logs directory (default: the newest under
-    /// ~/Library/Logs/Hearthstone and /Applications/Hearthstone/Logs).
     #[arg(long)]
+    #[arg(
+        help = "Power.log, or a Hearthstone Logs directory (default: the newest under ~/Library/Logs/Hearthstone and /Applications/Hearthstone/Logs)"
+    )]
     log: Option<PathBuf>,
-    /// Pins the local player by name (default: detected from the log).
     #[arg(long)]
+    #[arg(help = "Pins the local player by name (default: detected from the log)")]
     player: Option<String>,
-    /// Game window `x,y,width,height` in points (default: the main display).
     #[arg(long)]
+    #[arg(help = "Game window `x,y,width,height` in points (default: the main display)")]
     region: Option<mini_skydive::live::Region>,
-    /// Record pointer commands instead of posting them; frames are rendered
-    /// from the parsed state instead of captured.
     #[arg(long)]
+    #[arg(
+        help = "Record pointer commands instead of posting them; frames are rendered from the parsed state instead of captured"
+    )]
     dry_run: bool,
-    /// Report permissions, display and log, then exit.
     #[arg(long)]
+    #[arg(help = "Report permissions, display and log, then exit")]
     check: bool,
-    /// Matches to play (without --train).
     #[arg(long, default_value_t = 1)]
+    #[arg(help = "Matches to play (without --train)")]
     games: usize,
-    /// Train online (needs --out).
     #[arg(long)]
+    #[arg(help = "Train online (needs --out)")]
     train: bool,
     #[arg(long)]
     steps: Option<u64>,
@@ -314,7 +303,6 @@ fn sampling(temperature: f32, max_tokens: usize) -> SamplingParams {
     SamplingParams { temperature, max_tokens, ..SamplingParams::default() }
 }
 
-/// An inference engine on `B`, serving `--adapter` if given.
 fn serving_engine<B: Backend>(m: &ModelArgs, dir: &Path) -> Result<EngineHandle> {
     if m.backend == BackendArg::Mlx {
         archon_mlx::set_cache_limit((m.mlx_cache_gib * (1u64 << 30) as f64) as usize)?;
@@ -350,7 +338,6 @@ fn print_summary(label: &str, s: &std::collections::BTreeMap<String, f64>) {
     );
 }
 
-/// Scripted matches (no engine).
 fn scripted(policy: PolicyArg, game: &mut dyn Game, rng: &mut SplitMix64) -> Result<(Option<u8>, usize, f64)> {
     let (mut steps, mut n) = (Vec::new(), 0);
     while let Some(obs) = game.observe()? {
@@ -477,7 +464,6 @@ fn replay_model<B: Backend>(a: &ReplayArgs, game: ReplayGame) -> Result<()> {
     Ok(())
 }
 
-/// Online RL: `games` supplies matches, `eval` seeds (simulated) or none.
 fn train<B: Backend>(m: &ModelArgs, rl: &RlOpts, games: Arc<dyn GameFactory>, eval: Option<Vec<u64>>) -> Result<()> {
     if m.backend == BackendArg::Mlx {
         archon_mlx::set_cache_limit((m.mlx_cache_gib * (1u64 << 30) as f64) as usize)?;
@@ -554,7 +540,6 @@ fn train<B: Backend>(m: &ModelArgs, rl: &RlOpts, games: Arc<dyn GameFactory>, ev
     Ok(())
 }
 
-/// Live matches: the newest Power.log at each match start.
 struct LiveFactory {
     log: Option<PathBuf>,
     player: Option<String>,
@@ -620,8 +605,6 @@ fn live(a: LiveArgs) -> Result<()> {
             steps: a.steps.unwrap_or(u64::MAX),
             games_per_group: 4,
             groups_per_step: 1,
-            // η = 0: the update runs between matches (the next match waits for
-            // it), so training micro-batches never delay a live decision.
             max_offpolicyness: 0,
             temperature: 1.0,
             lr: 2e-5,

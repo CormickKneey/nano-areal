@@ -1,16 +1,10 @@
-//! Deterministic signal synthesis: a SplitMix64 generator, mono tracks with
-//! enveloped tones and noise, solid-color frames, and a 16-bit WAV writer
-//! (for inspecting generated tasks).
-
 use std::io::Write;
 use std::path::Path;
 
 use archon_core::RgbImage;
 
-/// Whisper's (and Qwen2.5-Omni's) input rate.
 pub const SAMPLE_RATE: u32 = 16_000;
 
-/// SplitMix64: the whole task is a function of its seed.
 #[derive(Clone, Debug)]
 pub struct Rng(u64);
 
@@ -27,7 +21,6 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    /// Uniform in `[0, 1)`.
     pub fn unit(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
@@ -36,7 +29,6 @@ impl Rng {
         lo + (hi - lo) * self.unit()
     }
 
-    /// Uniform in `0..n` (`n > 0`).
     pub fn below(&mut self, n: usize) -> usize {
         (self.unit() * n as f64) as usize
     }
@@ -48,7 +40,6 @@ impl Rng {
     }
 }
 
-/// A mono clip at [`SAMPLE_RATE`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Track {
     pub samples: Vec<f32>,
@@ -63,7 +54,6 @@ impl Track {
         self.samples.len() as f64 / SAMPLE_RATE as f64
     }
 
-    /// A sine tone with 10 ms raised-cosine ramps (no clicks), mixed in.
     pub fn add_tone(&mut self, start: f64, seconds: f64, freq: f64, amp: f32) {
         let rate = SAMPLE_RATE as f64;
         let (s0, n) = ((start * rate).round() as usize, (seconds * rate).round() as usize);
@@ -77,7 +67,6 @@ impl Track {
         }
     }
 
-    /// Uniform noise in `[-amp, amp)`.
     pub fn add_noise(&mut self, amp: f32, rng: &mut Rng) {
         for x in &mut self.samples {
             *x += amp * (2.0 * rng.unit() as f32 - 1.0);
@@ -90,7 +79,6 @@ pub fn solid_frame(width: usize, height: usize, rgb: [u8; 3]) -> RgbImage {
     RgbImage::new(width, height, data).expect("non-empty frame")
 }
 
-/// 16-bit PCM mono WAV.
 pub fn write_wav(path: &Path, samples: &[f32], rate: u32) -> std::io::Result<()> {
     let data_len = (samples.len() * 2) as u32;
     let mut out = Vec::with_capacity(44 + data_len as usize);

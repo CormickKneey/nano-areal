@@ -1,8 +1,3 @@
-//! The agent API end to end on the reference backend: an HTTP agent chats
-//! with the real server (untagged and tagged), rewards its episodes over
-//! `/v1/rl/groups`, and the runner trains on them; base-weight, opted-out
-//! and other-temperature requests are never trained on.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -154,12 +149,10 @@ async fn agent_rewards_train_the_served_policy() {
     assert_eq!(engine.stats().policy_version, summary.version);
 }
 
-/// An open-ended run (`steps: u64::MAX`) ends on its stop signal after the
-/// current step and saves the adapter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_ends_an_open_ended_run() {
     let Setup { engine, api, base, .. } = setup().await;
-    let out = std::env::temp_dir().join(format!("archon-rl-agent-stop-{}", std::process::id()));
+    let out = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("archon-rl-agent-stop");
     let _ = std::fs::remove_dir_all(&out);
     let run_cfg = RunConfig { steps: u64::MAX, out: Some(out.clone()), ..RunConfig::default() };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -178,7 +171,6 @@ async fn stop_ends_an_open_ended_run() {
     assert_eq!(summary.steps.len(), 1);
     assert!(out.join("adapter").join("adapter_model.safetensors").exists());
 
-    // Nothing trains on submissions any more: a blocked one fails, so does a new one.
     let (b, c, d) = (chat(&base, "b", T, &[]).await, chat(&base, "c", T, &[]).await, chat(&base, "d", T, &[]).await);
     for id in [&b, &c] {
         let (status, _) = post(&base, "/v1/rl/groups", json!({"episodes": [{"id": id, "reward": 1.0}]})).await;

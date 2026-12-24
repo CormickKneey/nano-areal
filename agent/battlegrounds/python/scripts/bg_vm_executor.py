@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""Standalone permission-isolated macOS/VM HTTP executor daemon (`BGExecutor.app`).
-
-Serves on `127.0.0.1:8765` (configurable) so macOS TCC Accessibility & Screen
-Recording permissions can be granted solely to `BGExecutor.app` (or inside a
-UTM VM) without granting Accessibility to Orca or other host processes:
-    BG_VM_EXECUTOR_TOKEN=<secret> python3 scripts/bg_vm_executor.py --port 8765
-
-Endpoints:
-  - GET  /health
-  - GET  /frame?width=640&height=360&quality=70
-  - GET  /screenshot
-  - POST /click
-  - POST /drag
-  - POST /interrupt
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -40,7 +24,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-# Ensure repo root is importable when launched directly from BGExecutor.app
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
@@ -57,7 +40,6 @@ from skydive.executor import (  # noqa: E402
     normalize_overlay_coords,
 )
 
-# VM-first Hearthstone app bundle paths for server-side focus activation
 VM_HEARTHSTONE_APP_PATHS: tuple[str, ...] = (
     "/Applications/Hearthstone/Hearthstone.app",
     "/Volumes/workspace/Hearthstone/Hearthstone.app",
@@ -71,7 +53,6 @@ BATTLE_NET_BIN_PATHS: tuple[str, ...] = (
 
 
 def is_hearthstone_running() -> bool:
-    """Return True if a `Hearthstone` process is currently running."""
     try:
         res = subprocess.run(
             ["pgrep", "-x", "Hearthstone"],
@@ -84,7 +65,6 @@ def is_hearthstone_running() -> bool:
     except Exception:
         return False
 
-# Minimal valid 1x1 transparent PNG for --mock /screenshot responses
 MOCK_PNG_BYTES = (
     b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
     b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
@@ -101,13 +81,6 @@ def activate_hearthstone_sync(
     app_paths: tuple[str, ...] = VM_HEARTHSTONE_APP_PATHS,
     settle_s: float = 0.15,
 ) -> bool:
-    """Bring Hearthstone to the foreground on macOS without extra TCC prompts.
-
-    Checks `/Applications/Hearthstone/Hearthstone.app` first (standard UTM VM
-    install), then `/Volumes/workspace/Hearthstone/Hearthstone.app`, then
-    `/Applications/Hearthstone.app`, with fallback to `open -a Hearthstone`.
-    Strictly non-fatal: returns False if activation fails.
-    """
     if sys.platform != "darwin":
         return False
     try:
@@ -165,7 +138,6 @@ def _bezier_points(
 
 
 def _cgimage_to_pil(quartz: Any, cg_image: Any) -> Any | None:
-    """Convert a Quartz CGImageRef to a PIL RGB Image."""
     from PIL import Image
 
     width = int(quartz.CGImageGetWidth(cg_image))
@@ -189,8 +161,6 @@ def _cgimage_to_pil(quartz: Any, cg_image: Any) -> Any | None:
 
 
 class NativePointerBridgeClient:
-    """Thread-safe newline-delimited JSON client for BGExecutor.app's AF_UNIX bridge."""
-
     def __init__(self, socket_path: str | Path, *, timeout_s: float = 2.0):
         self.socket_path = str(socket_path)
         self.timeout_s = max(0.1, float(timeout_s))
@@ -275,8 +245,6 @@ class NativePointerBridgeClient:
 
 
 class PointerBackend:
-    """Interruptible click/drag + Hearthstone window frame capture backend."""
-
     def __init__(
         self,
         *,
@@ -356,7 +324,6 @@ class PointerBackend:
                 self._active_action_id = None
 
     def interrupt(self) -> dict[str, Any]:
-        """Immediately trigger the cancel event to abort any in-flight click/drag."""
         with self._state_lock:
             active_id = self._active_action_id
             self._cancel_event.set()
@@ -372,7 +339,6 @@ class PointerBackend:
         force_restart: bool = False,
         bnet_paths: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
-        """Launch or restart Hearthstone via Battle.net `--exec=launch WTCG`."""
         force = bool(force_restart)
         resolved_bnet_paths = (
             BATTLE_NET_BIN_PATHS if bnet_paths is None else bnet_paths
@@ -568,7 +534,6 @@ class PointerBackend:
         self._quartz.CGEventPost(self._quartz.kCGHIDEventTap, ev)
 
     def _wait_step(self, seconds: float) -> bool:
-        """Sleep up to `seconds`; returns True immediately if cancel event fires."""
         if self._cancel_event.is_set():
             return True
         if seconds <= 0.0:
@@ -576,7 +541,6 @@ class PointerBackend:
         return self._cancel_event.wait(timeout=seconds)
 
     def _ensure_hearthstone_focused(self) -> bool:
-        """Throttled, non-fatal macOS Hearthstone activation before click/drag."""
         if (
             not self.auto_focus_hearthstone
             or sys.platform != "darwin"
@@ -836,7 +800,6 @@ class PointerBackend:
         height: int = 360,
         quality: int = 70,
     ) -> dict[str, Any]:
-        """Capture Hearthstone window resized to `width x height` JPEG."""
         t0 = time.monotonic()
         w = max(64, min(1920, int(width)))
         h = max(64, min(1080, int(height)))
@@ -880,7 +843,6 @@ class PointerBackend:
         wid = win_info.get("window_id") if win_info else None
         titlebar = float(win_info.get("titlebar_height", 0.0)) if win_info else 0.0
 
-        # 1. Preferred: fast Quartz CGWindowListCreateImage for the Hearthstone window
         if wid is not None and self._quartz is not None and hasattr(
             self._quartz, "CGWindowListCreateImage"
         ):
@@ -896,7 +858,6 @@ class PointerBackend:
             except Exception:
                 pil_img = None
 
-        # 2. Fallback: `screencapture -x -o -l <window_id>` via temp file
         if pil_img is None and wid is not None:
             tmp_path: str | None = None
             try:
@@ -930,14 +891,12 @@ class PointerBackend:
                     except OSError:
                         pass
 
-        # 3. Last resort: full display capture
         if pil_img is None:
             raw_png = self.screenshot()
             with Image.open(io.BytesIO(raw_png)) as img:
                 pil_img = img.convert("RGB")
             titlebar = 0.0
 
-        # Trim macOS titlebar from windowed capture when applicable
         if titlebar > 0 and win_info is not None:
             raw_h = float(win_info.get("raw_bounds", {}).get("height", 0.0))
             if raw_h > titlebar and pil_img.height > 40:
@@ -1139,7 +1098,6 @@ def create_server(
     auto_focus_hearthstone: bool | None = None,
     focus_throttle_s: float = 3.0,
 ) -> VMExecutorHTTPServer:
-    """Create a configured VMExecutorHTTPServer (use port=0 for ephemeral port)."""
     backend = PointerBackend(
         mock=mock,
         mock_step_delay_s=mock_step_delay_s,

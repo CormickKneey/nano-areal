@@ -8,25 +8,6 @@
 #   "pillow==13.*",
 # ]
 # ///
-"""Generate golden fixtures from HF transformers.
-
-The fixtures are the "twin" of the specification: random tiny models whose
-outputs the Rust backends must reproduce. Run from the repo root:
-
-    uv run tools/fixtures/gen_fixtures.py [--out fixtures]
-
-Outputs `fixtures/<name>/{config.json, model.safetensors, case_*.safetensors,
-MANIFEST.json}`. MANIFEST.json records generator versions, case metadata and
-sha256 of every file; regenerate only when the fixture contract changes.
-
-Real-checkpoint mode (f32 HF eager on a real checkpoint, text tower truncated
-to `--layers`, full vision tower; cases from `real_cases.py`; the manifest
-points at the checkpoint instead of copying it):
-
-    uv run tools/fixtures/gen_fixtures.py --checkpoint <snapshot dir> \
-        --layers 4 --out fixtures/hf/qwen3-vl-4b-l4
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -44,7 +25,7 @@ from transformers import Qwen3VLConfig, Qwen3VLForConditionalGeneration
 
 SEED = 20261222
 VISION_START, VISION_END, IMAGE, VIDEO = 498, 499, 500, 501
-TEXT_VOCAB = 400  # ordinary text ids are drawn from [0, TEXT_VOCAB)
+TEXT_VOCAB = 400
 
 
 def tiny_qwen3_vl_config() -> Qwen3VLConfig:
@@ -88,7 +69,6 @@ def tiny_qwen3_vl_config() -> Qwen3VLConfig:
 
 @torch.no_grad()
 def reinit(model: torch.nn.Module, gen: torch.Generator) -> None:
-    """Larger-than-default random weights so every path moves the logits."""
     for name, p in model.named_parameters():
         shape = p.shape
         if name.endswith("embed_tokens.weight"):
@@ -110,7 +90,6 @@ def text(gen: torch.Generator, n: int) -> list[int]:
 
 
 def build_case(gen: torch.Generator, cfg: Qwen3VLConfig, parts: list) -> dict:
-    """parts: ints (text run length) or ("image", (t,h,w)) / ("video", (t,h,w))."""
     vc = cfg.vision_config
     m2 = vc.spatial_merge_size**2
     patch_dim = vc.in_channels * vc.temporal_patch_size * vc.patch_size**2
@@ -128,7 +107,7 @@ def build_case(gen: torch.Generator, cfg: Qwen3VLConfig, parts: list) -> dict:
             ids += [VISION_START] + [IMAGE] * (t * per_frame) + [VISION_END]
         else:
             for f in range(t):
-                ids += text(gen, 2)  # timestamp tokens, e.g. "<0.5 seconds>"
+                ids += text(gen, 2)
                 ids += [VISION_START] + [VIDEO] * per_frame + [VISION_END]
     return dict(ids=ids, media=media)
 
@@ -155,7 +134,6 @@ def mm_types(cfg, ids: torch.Tensor) -> torch.Tensor:
 
 @torch.no_grad()
 def greedy(model, cfg, case: dict, n: int) -> list[int]:
-    """`n` argmax tokens after the prompt (full forward per step, no cache)."""
     ids, kw = list(case["ids"]), media_kwargs(case["media"])
     for _ in range(n):
         t = torch.tensor([ids])
@@ -174,7 +152,6 @@ def run_case(model, cfg, case: dict, decode_tokens: list[int]) -> tuple[dict[str
     kw = media_kwargs(case["media"])
 
     out: dict[str, torch.Tensor] = {"input_ids": ids[0].to(torch.int32)}
-    # Media in order of appearance, each with its own encoder outputs.
     for i, m in enumerate(case["media"]):
         out[f"media.{i}.pixels"] = m["pixels"]
         grid = torch.tensor([m["grid"]])
@@ -203,7 +180,7 @@ def run_case(model, cfg, case: dict, decode_tokens: list[int]) -> tuple[dict[str
         h.remove()
     out["logits"] = res.logits[0].float()
     for i, h in enumerate(layer_out):
-        out[f"decoder.{i}"] = h[0].float()  # layer output before DeepStack injection
+        out[f"decoder.{i}"] = h[0].float()
     return out, prompt_len
 
 
@@ -308,8 +285,6 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--checkpoint", type=Path, help="real checkpoint directory (HF format)")
     ap.add_argument("--layers", type=int, default=4, help="text layers kept with --checkpoint")
-    # `sdpa` regenerates the same fixture with different f32 rounding: the
-    # oracle's own noise floor, used to justify the real-checkpoint tolerances.
     ap.add_argument("--attn", choices=["eager", "sdpa"], default="eager")
     args = ap.parse_args()
     torch.use_deterministic_algorithms(True)

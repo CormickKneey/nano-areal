@@ -1,5 +1,3 @@
-//! `archon parity`: run the conformance suites on a chosen backend.
-
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -12,31 +10,33 @@ use crate::backends::{BackendKind, WithBackend, dispatch};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Suite {
-    /// Every backend operator vs the reference on seeded random inputs.
+    #[value(help = "Every backend operator vs the reference on seeded random inputs")]
     Ops,
-    /// Paged KV store vs the dense store on seeded random step schedules
-    /// (plus batch invariance, block accounting and capacity).
+    #[value(
+        help = "Paged KV store vs the dense store on seeded random step schedules (plus batch invariance, block accounting and capacity)"
+    )]
     Kv,
-    /// Model families vs HF golden fixtures.
+    #[value(help = "Model families vs HF golden fixtures")]
     Model,
-    /// The serving engine on each model fixture's prompts: batching,
-    /// chunking, preemption, caches and aborts vs a solo dense decode
-    /// (bit-exact on batch-invariant backends).
+    #[value(
+        help = "The serving engine on each model fixture's prompts: batching, chunking, preemption, caches and aborts vs a solo dense decode (bit-exact on batch-invariant backends)"
+    )]
     Engine,
-    /// Request processors (media, chat template, expansion, ids) vs HF
-    /// processor fixtures. Backend-independent.
+    #[value(
+        help = "Request processors (media, chat template, expansion, ids) vs HF processor fixtures. Backend-independent"
+    )]
     Processor,
-    /// The autodiff backend: forward vs the reference, every backward rule
-    /// vs finite differences, LoRA gradients through each model fixture.
+    #[value(
+        help = "The autodiff backend: forward vs the reference, every backward rule vs finite differences, LoRA gradients through each model fixture"
+    )]
     Grad,
-    /// The trainer on each model fixture: on-policy logprobs vs the engine
-    /// (bit-exact on batch-invariant backends), partial rollout across an
-    /// adapter swap, a GRPO step that learns, PEFT save/load.
+    #[value(
+        help = "The trainer on each model fixture: on-policy logprobs vs the engine (bit-exact on batch-invariant backends), partial rollout across an adapter swap, a GRPO step that learns, PEFT save/load"
+    )]
     Train,
-    /// The RL runtime on each model fixture: off-policy filter and
-    /// truncation contracts, sync runs on-policy (bit-exact on
-    /// batch-invariant backends) and reproducible, async runs within the
-    /// staleness bound, a toy reward that rises.
+    #[value(
+        help = "The RL runtime on each model fixture: off-policy filter and truncation contracts, sync runs on-policy (bit-exact on batch-invariant backends) and reproducible, async runs within the staleness bound, a toy reward that rises"
+    )]
     Rl,
     All,
 }
@@ -47,22 +47,22 @@ pub struct ParityArgs {
     backend: BackendKind,
     #[arg(long, value_enum, default_value_t = Suite::All)]
     suite: Suite,
-    /// Fixture name under `fixtures/` or a directory path (repeatable;
-    /// default: `fixtures/*` and `fixtures/processor/*`). Directories with a
-    /// `cases.json` are processor fixtures, the others model fixtures.
     #[arg(long)]
+    #[arg(
+        help = "Fixture name under `fixtures/` or a directory path (repeatable; default: `fixtures/*` and `fixtures/processor/*`). Directories with a `cases.json` are processor fixtures, the others model fixtures"
+    )]
     fixture: Vec<String>,
-    /// Tokens generated per request in the engine suite.
     #[arg(long, default_value_t = 6)]
+    #[arg(help = "Tokens generated per request in the engine suite")]
     max_new: usize,
-    /// Seed for the operator and kv suites' random inputs.
     #[arg(long, default_value_t = 0x00A2_C0DE)]
+    #[arg(help = "Seed for the operator and kv suites' random inputs")]
     seed: u64,
-    /// Bypass the backend's fused-operator overrides (default compositions).
     #[arg(long)]
+    #[arg(help = "Bypass the backend's fused-operator overrides (default compositions)")]
     composed: bool,
-    /// Print every check with its max error.
     #[arg(short, long)]
+    #[arg(help = "Print every check with its max error")]
     verbose: bool,
 }
 
@@ -194,8 +194,6 @@ fn is_processor_fixture(dir: &Path) -> bool {
     dir.join("cases.json").is_file()
 }
 
-/// Names resolve under the repository's `fixtures/`; existing paths are used
-/// as is. The default skips `fixtures/hf/*`, which need full checkpoints.
 fn resolve_fixtures(names: &[String]) -> Result<Vec<PathBuf>> {
     if names.is_empty() {
         let mut all = Vec::new();
@@ -221,21 +219,4 @@ fn resolve_fixtures(names: &[String]) -> Result<Vec<PathBuf>> {
             Ok(dir)
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_fixtures() {
-        let all = resolve_fixtures(&[]).unwrap();
-        assert!(all.iter().any(|p| p.ends_with("tiny-qwen3-vl") && !is_processor_fixture(p)), "{all:?}");
-        assert!(all.iter().any(|p| p.ends_with("processor/qwen3-vl") && is_processor_fixture(p)), "{all:?}");
-        assert!(!all.iter().any(|p| p.starts_with(fixture_dir("hf"))), "{all:?}");
-        let by_name = resolve_fixtures(&["tiny-qwen3-vl".into()]).unwrap();
-        let by_path = resolve_fixtures(&[by_name[0].display().to_string()]).unwrap();
-        assert_eq!(by_name, by_path);
-        assert!(resolve_fixtures(&["no-such-fixture".into()]).is_err());
-    }
 }

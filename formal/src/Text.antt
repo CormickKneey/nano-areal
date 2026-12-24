@@ -1,0 +1,529 @@
+from Prim.Native.Nat use ℕ, zero, suc
+from Prim.Native.Char use Char, code
+from Prim.Native.String use String, [] as []ˢ, ◌∷◌ as ◌∷ˢ◌
+from std.Logic use ◌≢◌
+from native.Bool use eqb, ltb, eqb-eq-true_iff
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, subst, ap
+
+abbrev pub Str : Type 0
+Str = List Char
+
+unfoldable pub ceq : Char → Char → Bool
+ceq a b = eqb (code a) (code b)
+
+unfoldable pub len : List Char → ℕ
+len [] = 0
+len (c ∷ t) = suc (len t)
+
+unfoldable pub pre : List Char → List Char → Bool
+pre [] t = true
+pre (a ∷ s) [] = false
+pre (a ∷ s) (c ∷ t) = cond (ceq a c) (pre s t) false
+
+unfoldable pub ppre : List Char → List Char → Bool
+ppre [] [] = false
+ppre [] (a ∷ s) = true
+ppre (c ∷ h) [] = false
+ppre (c ∷ h) (a ∷ s) = cond (ceq a c) (ppre h s) false
+
+unfoldable pub at : List (List Char) → ℕ → Option (List Char)
+at [] k = none
+at (s ∷ ss) zero = some s
+at (s ∷ ss) (suc k) = at ss k
+
+unfoldable pub longer : List Char → Option (List Char) → List Char
+longer s none = s
+longer s (some s') = cond (ltb (len s) (len s')) s' s
+
+unfoldable pub best : List (List Char) → List Char → Option (List Char)
+best [] t = none
+best (s ∷ ss) t = cond (pre s t) (some (longer s (best ss t))) (best ss t)
+
+abbrev pub Hit : Type 0
+Hit = List Char × List Char × List Char
+
+unfoldable pub cons : Char → Option Hit → Option Hit
+cons c none = none
+cons c (some h) = some (c ∷ h.0, h.1, h.2)
+
+unfoldable pub here : List Char → Option (List Char) → Option Hit → Option Hit
+here t (some s) r = some ([], s, t)
+here t none r = r
+
+unfoldable pub scan : List (List Char) → List Char → Option Hit
+scan ss [] = here [] (best ss []) none
+scan ss (c ∷ t) = here (c ∷ t) (best ss (c ∷ t)) (cons c (scan ss t))
+
+unfoldable pub anyp : List (List Char) → List Char → Bool
+anyp [] h = false
+anyp (s ∷ ss) h = cond (ppre h s) true (anyp ss h)
+
+unfoldable pub consl : Char → List Char × List Char → List Char × List Char
+consl c p = (c ∷ p.0, p.1)
+
+unfoldable pub hold : List (List Char) → List Char → List Char × List Char
+hold ss [] = ([], [])
+hold ss (c ∷ t) = cond (anyp ss (c ∷ t)) ([], c ∷ t) (consl c (hold ss t))
+
+unfoldable pub nonempty : List (List Char) → List (List Char)
+nonempty [] = []
+nonempty ([] ∷ ss) = nonempty ss
+nonempty ((c ∷ s) ∷ ss) = (c ∷ s) ∷ nonempty ss
+
+pub record Matcher : Type 0 where
+  pub stops : List (List Char)
+  pub include : Bool
+
+abbrev pub State : Type 0
+State = List Char × Option (List Char)
+
+pub new : List (List Char) → Bool → Matcher
+new stops include = record { stops = nonempty stops; include = include }
+
+pub fresh : State
+fresh = ([], none)
+
+unfoldable pub kept : Bool → List Char → List Char
+kept true s = s
+kept false s = []
+
+unfoldable pub settle : Matcher → List Char → Option Hit → List Char × State
+settle m h (some x) = (x.0 ++ kept m.include x.1, ([], some x.1))
+settle m h none = ((hold m.stops h).0, ((hold m.stops h).1, none))
+
+unfoldable pub push_at : Matcher → List Char → Option (List Char) → List Char → List Char × State
+push_at m held (some s) text = ([], (held, some s))
+push_at m held none text = settle m (held ++ text) (scan m.stops (held ++ text))
+
+pub push : Matcher → State → List Char → List Char × State
+push m st text = push_at m st.0 st.1 text
+
+pub flush : State → List Char × State
+flush st = (st.0, ([], st.1))
+
+unfoldable pub prepend : List Char → List Char × Option (List Char) → List Char × Option (List Char)
+prepend o r = (o ++ r.0, r.1)
+
+unfoldable pub feed : Matcher → State → List (List Char) → List Char × Option (List Char)
+feed m st [] = st
+feed m st (c ∷ cs) = prepend (push m st c).0 (feed m (push m st c).1 cs)
+
+unfoldable pub concat : List (List Char) → List Char
+concat [] = []
+concat (c ∷ cs) = c ++ concat cs
+
+unfoldable pub settled : Bool → List Char → Option Hit → List Char × Option (List Char)
+settled inc t (some x) = (x.0 ++ kept inc x.1, some x.1)
+settled inc t none = (t, none)
+
+pub result : Matcher → List Char → List Char × Option (List Char)
+result m t = settled m.include t (scan m.stops t)
+
+unfoldable pub chars : String → List Char
+chars []ˢ = []
+chars (c ∷ˢ s) = c ∷ chars s
+
+unfoldable pub hitstr : Option (List Char) → List Char
+hitstr none = []
+hitstr (some s) = s
+
+pub stream : List (List Char) → Bool → List (List Char) → List Char × Option (List Char)
+stream stops include chunks = feed (new stops include) fresh chunks
+
+by-bool : {P : Type 0} (b : Bool) → (b ≡ true → P) → (b ≡ false → P) → P
+by-bool {P} true f g = f refl
+by-bool {P} false f g = g refl
+
+by-opt : {A P : Type 0} (o : Option A) → ((a : A) → o ≡ some a → P) → (o ≡ none → P) → P
+by-opt {A} {P} (some a) f g = f a refl
+by-opt {A} {P} none f g = g refl
+
+pub pre-mono : (s t u : List Char) → pre s t ≡ true → pre s (t ++ u) ≡ true
+unfolding pre
+pre-mono [] t u h = refl
+pre-mono (a ∷ s) [] u h = absurd (grind_qf h)
+pre-mono (a ∷ s) (c ∷ t) u h = by-bool (ceq a c)
+    (λ e. grind_qf (e, h, pre-mono s t u (grind_qf (e, h))))
+    (λ e. absurd (grind_qf (e, h)))
+
+pub pre-grow : (s t u : List Char) → pre s (t ++ u) ≡ true → pre s t ≡ false → ppre t s ≡ true
+unfolding pre ppre
+pre-grow [] t u h n = absurd (grind_qf n)
+pre-grow (a ∷ s) [] u h n = refl
+pre-grow (a ∷ s) (c ∷ t) u h n = by-bool (ceq a c)
+    (λ e. grind_qf (e, pre-grow s t u (grind_qf (e, h)) (grind_qf (e, n))))
+    (λ e. absurd (grind_qf (e, h)))
+
+pub ceq-refl : (c : Char) → ceq c c ≡ true
+unfolding ceq
+ceq-refl c = (eqb-eq-true_iff (code c) (code c)).1 refl
+
+pub pre-self : (s u : List Char) → pre s (s ++ u) ≡ true
+unfolding pre
+pre-self [] u = refl
+pre-self (a ∷ s) u = grind_qf (ceq-refl a, pre-self s u)
+
+pub Mem : List Char → List (List Char) → Type 0
+Mem s ss = (i : ℕ) × (at ss i ≡ some s)
+
+pub best-ext : (ss : List (List Char)) (a b : List Char)
+    → ((s : List Char) → Mem s ss → pre s a ≡ pre s b) → best ss a ≡ best ss b
+unfolding best Mem at
+best-ext [] a b h = refl
+best-ext (s ∷ ss) a b h =
+    let e0 = h s (0, refl) in
+    let ih = best-ext ss a b (λ s' m. h s' (suc m.0, m.1)) in
+    grind_qf (e0, ih)
+
+pub best-some : (ss : List (List Char)) (t s : List Char) → best ss t ≡ some s → Mem s ss × (pre s t ≡ true)
+unfolding best longer Mem at
+best-some [] t s h = absurd (grind_qf h)
+best-some (x ∷ ss) t s h = by-bool (pre x t)
+    (λ e. by-opt (best ss t)
+        (λ y ey. by-bool (ltb (len x) (len y))
+            (λ l. let r = best-some ss t y ey in
+                let p : y ≡ s = grind_qf (e, ey, l, h) in
+                (subst (λ z. Mem z (x ∷ ss)) p (suc r.0.0, r.0.1), subst (λ z. pre z t ≡ true) p r.1))
+            (λ l. let p : x ≡ s = grind_qf (e, ey, l, h) in
+                (subst (λ z. Mem z (x ∷ ss)) p (0, refl), subst (λ z. pre z t ≡ true) p e)))
+        (λ ey. let p : x ≡ s = grind_qf (e, ey, h) in
+            (subst (λ z. Mem z (x ∷ ss)) p (0, refl), subst (λ z. pre z t ≡ true) p e)))
+    (λ e. let r = best-some ss t s (grind_qf (e, h)) in ((suc r.0.0, r.0.1), r.1))
+
+pub best-none : (ss : List (List Char)) (t s : List Char) → best ss t ≡ none → Mem s ss → pre s t ≡ false
+unfolding Mem at best
+best-none [] t s h m = absurd (grind_qf m.1)
+best-none (x ∷ ss) t s h (zero, e) = by-bool (pre x t)
+    (λ q. absurd (grind_qf (q, h)))
+    (λ q. let p : x ≡ s = grind_qf e in subst (λ z. pre z t ≡ false) p q)
+best-none (x ∷ ss) t s h (suc i, e) = by-bool (pre x t)
+    (λ q. absurd (grind_qf (q, h)))
+    (λ q. best-none ss t s (grind_qf (q, h)) (i, e))
+
+pub anyp-false : (ss : List (List Char)) (h s : List Char) → anyp ss h ≡ false → Mem s ss → ppre h s ≡ false
+unfolding Mem at anyp
+anyp-false [] h s a m = absurd (grind_qf m.1)
+anyp-false (x ∷ ss) h s a (zero, e) =
+    let p : x ≡ s = grind_qf e in
+    subst (λ z. ppre h z ≡ false) p (grind_qf a)
+anyp-false (x ∷ ss) h s a (suc i, e) = anyp-false ss h s (grind_qf a) (i, e)
+
+pub app-nil : (l : List Char) → l ++ [] ≡ l
+app-nil [] = refl
+app-nil (c ∷ l) = ap (λ z. c ∷ z) (app-nil l)
+
+pub app-assoc : (a b c : List Char) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+app-assoc [] b c = refl
+app-assoc (x ∷ a) b c = ap (λ z. x ∷ z) (app-assoc a b c)
+
+pub Indep : List (List Char) → Type 0
+Indep ss = (s s' : List Char) → Mem s ss → Mem s' ss → (y x : List Char) → pre s x ≡ true → ppre (y ++ x) s' ≡ true → ⊥
+
+unfoldable pub shift : List Char → Option Hit → Option Hit
+shift e none = none
+shift e (some h) = some (e ++ h.0, h.1, h.2)
+
+pub shift-nil : (r : Option Hit) → shift [] r ≡ r
+unfolding shift
+shift-nil none = refl
+shift-nil (some h) = refl
+
+pub cons-shift : (c : Char) (e : List Char) (r : Option Hit) → cons c (shift e r) ≡ shift (c ∷ e) r
+unfolding shift cons
+cons-shift c e none = refl
+cons-shift c e (some h) = refl
+
+pub scan-best : (ss : List (List Char)) (t s : List Char) → best ss t ≡ some s → scan ss t ≡ some ([], s, t)
+unfolding scan best here
+scan-best ss [] s h = grind_qf h
+scan-best ss (c ∷ t) s h = grind_qf h
+
+pub scan-skip : (ss : List (List Char)) (c : Char) (t : List Char) → best ss (c ∷ t) ≡ none
+    → scan ss (c ∷ t) ≡ cons c (scan ss t)
+unfolding scan here
+scan-skip ss c t h = grind_qf h
+
+pub scan-none : (ss : List (List Char)) (c : Char) (t : List Char) → scan ss (c ∷ t) ≡ none
+    → (best ss (c ∷ t) ≡ none) × (scan ss t ≡ none)
+unfolding cons
+scan-none ss c t h = by-opt (best ss (c ∷ t))
+    (λ s e. absurd (grind_qf (h, scan-best ss (c ∷ t) s e)))
+    (λ e. by-opt (scan ss t)
+        (λ y ey. absurd (grind_qf (h, scan-skip ss c t e, ey)))
+        (λ ey. (e, ey)))
+
+pub scan-nil : (ss : List (List Char)) → scan ss [] ≡ none → best ss [] ≡ none
+scan-nil ss h = by-opt (best ss [])
+    (λ s e. absurd (grind_qf (h, scan-best ss [] s e)))
+    (λ e. e)
+
+pub scan-some : (ss : List (List Char)) (t b s x : List Char) → scan ss t ≡ some (b, s, x)
+    → (t ≡ b ++ x) × (pre s x ≡ true) × Mem s ss
+unfolding scan here cons
+scan-some ss [] b s x h = by-opt (best ss [])
+    (λ s0 e.
+        let q = scan-best ss [] s0 e in
+        let r = best-some ss [] s0 e in
+        let ps : s0 ≡ s = grind_qf (h, q) in
+        let pb : b ≡ [] = grind_qf (h, q) in
+        let px : x ≡ [] = grind_qf (h, q) in
+        (grind_qf (pb, px), subst (λ z. pre z x ≡ true) ps (subst (λ z. pre s0 z ≡ true) (sym px) r.1),
+            subst (λ z. Mem z ss) ps r.0))
+    (λ e. absurd (grind_qf (h, e)))
+scan-some ss (c ∷ t) b s x h = by-opt (best ss (c ∷ t))
+    (λ s0 e.
+        let q = scan-best ss (c ∷ t) s0 e in
+        let r = best-some ss (c ∷ t) s0 e in
+        let ps : s0 ≡ s = grind_qf (h, q) in
+        let pb : b ≡ [] = grind_qf (h, q) in
+        let px : x ≡ c ∷ t = grind_qf (h, q) in
+        (grind_qf (pb, px), subst (λ z. pre z x ≡ true) ps (subst (λ z. pre s0 z ≡ true) (sym px) r.1),
+            subst (λ z. Mem z ss) ps r.0))
+    (λ e. by-opt (scan ss t)
+        (λ y ey.
+            let k = scan-skip ss c t e in
+            let ih = scan-some ss t y.0 y.1 y.2 ey in
+            let pb : b ≡ c ∷ y.0 = grind_qf (h, k, ey) in
+            let ps : y.1 ≡ s = grind_qf (h, k, ey) in
+            let px : y.2 ≡ x = grind_qf (h, k, ey) in
+            let tb : c ∷ t ≡ c ∷ (y.0 ++ y.2) = ap (λ z. c ∷ z) ih.0 in
+            (grind_qf (tb, pb, px), subst (λ z. pre z x ≡ true) ps (subst (λ z. pre y.1 z ≡ true) px ih.1),
+                subst (λ z. Mem z ss) ps ih.2))
+        (λ ey. absurd (grind_qf (h, scan-skip ss c t e, ey))))
+
+pub stable-best : (ss : List (List Char)) → Indep ss → (t u s : List Char) → best ss t ≡ some s
+    → best ss (t ++ u) ≡ some s
+unfolding Indep
+stable-best ss ind t u s h =
+    let r = best-some ss t s h in
+    let same : (s' : List Char) → Mem s' ss → pre s' (t ++ u) ≡ pre s' t =
+        λ s' m. by-bool (pre s' t)
+            (λ e. grind_qf (e, pre-mono s' t u e))
+            (λ e. by-bool (pre s' (t ++ u))
+                (λ e2. absurd (ind s s' r.0 m [] t r.1 (pre-grow s' t u e2 e)))
+                (λ e2. grind_qf (e, e2))) in
+    grind_qf (best-ext ss (t ++ u) t same, h)
+
+pub stable : (ss : List (List Char)) → Indep ss → (t u b s x : List Char) → scan ss t ≡ some (b, s, x)
+    → scan ss (t ++ u) ≡ some (b, s, x ++ u)
+unfolding scan here cons Indep
+stable ss ind [] u b s x h = by-opt (best ss [])
+    (λ s0 e.
+        let q = scan-best ss [] s0 e in
+        let w = scan-best ss u s0 (stable-best ss ind [] u s0 e) in
+        grind_qf (h, q, w))
+    (λ e. absurd (grind_qf (h, e)))
+stable ss ind (c ∷ t) u b s x h = by-opt (best ss (c ∷ t))
+    (λ s0 e.
+        let q = scan-best ss (c ∷ t) s0 e in
+        let w = scan-best ss (c ∷ (t ++ u)) s0 (stable-best ss ind (c ∷ t) u s0 e) in
+        grind_qf (h, q, w))
+    (λ e. by-opt (scan ss t)
+        (λ y ey.
+            let k = scan-skip ss c t e in
+            let sp = scan-some ss t y.0 y.1 y.2 ey in
+            let same : (s' : List Char) → Mem s' ss → pre s' (c ∷ (t ++ u)) ≡ pre s' (c ∷ t) =
+                λ s' m. let n = best-none ss (c ∷ t) s' e m in
+                    by-bool (pre s' (c ∷ (t ++ u)))
+                        (λ e2.
+                            let g : ppre (c ∷ t) s' ≡ true = pre-grow s' (c ∷ t) u e2 n in
+                            let g2 : ppre (c ∷ (y.0 ++ y.2)) s' ≡ true = subst (λ z. ppre (c ∷ z) s' ≡ true) sp.0 g in
+                            absurd (ind y.1 s' sp.2 m (c ∷ y.0) y.2 sp.1 g2))
+                        (λ e2. grind_qf (e2, n)) in
+            let bn : best ss (c ∷ (t ++ u)) ≡ none = grind_qf (best-ext ss (c ∷ (t ++ u)) (c ∷ t) same, e) in
+            let ih = stable ss ind t u y.0 y.1 y.2 ey in
+            let k2 = scan-skip ss c (t ++ u) bn in
+            grind_qf (h, k, ey, ih, k2))
+        (λ ey. absurd (grind_qf (h, scan-skip ss c t e, ey))))
+
+pub hold-split : (ss : List (List Char)) (h : List Char) → (hold ss h).0 ++ (hold ss h).1 ≡ h
+unfolding hold consl
+hold-split ss [] = refl
+hold-split ss (c ∷ t) = by-bool (anyp ss (c ∷ t))
+    (λ a. grind_qf a)
+    (λ a. grind_qf (a, hold-split ss t))
+
+pub scan-suffix : (ss : List (List Char)) (e k : List Char) → scan ss (e ++ k) ≡ none → scan ss k ≡ none
+scan-suffix ss [] k h = h
+scan-suffix ss (c ∷ e) k h = scan-suffix ss e k (scan-none ss c (e ++ k) h).1
+
+pub shifted : (ss : List (List Char)) (h : List Char) → scan ss h ≡ none → (u : List Char)
+    → scan ss (h ++ u) ≡ shift (hold ss h).0 (scan ss ((hold ss h).1 ++ u))
+unfolding hold consl
+shifted ss [] n u = sym (shift-nil (scan ss u))
+shifted ss (c ∷ t) n u = by-bool (anyp ss (c ∷ t))
+    (λ a. grind_qf (a, shift-nil (scan ss (c ∷ (t ++ u)))))
+    (λ a.
+        let sn = scan-none ss c t n in
+        let same : (s' : List Char) → Mem s' ss → pre s' (c ∷ (t ++ u)) ≡ pre s' (c ∷ t) =
+            λ s' m. let p = best-none ss (c ∷ t) s' sn.0 m in
+                by-bool (pre s' (c ∷ (t ++ u)))
+                    (λ e2. absurd (grind_qf (pre-grow s' (c ∷ t) u e2 p, anyp-false ss (c ∷ t) s' a m)))
+                    (λ e2. grind_qf (e2, p)) in
+        let bn : best ss (c ∷ (t ++ u)) ≡ none = grind_qf (best-ext ss (c ∷ (t ++ u)) (c ∷ t) same, sn.0) in
+        let ih = shifted ss t sn.1 u in
+        grind_qf (a, scan-skip ss c (t ++ u) bn, ih,
+            cons-shift c (hold ss t).0 (scan ss ((hold ss t).1 ++ u))))
+
+pub feed-hit : (m : Matcher) (held s : List Char) (cs : List (List Char)) → feed m (held, some s) cs ≡ (held, some s)
+unfolding feed push push_at prepend
+feed-hit m held s [] = refl
+feed-hit m held s (c ∷ cs) = grind_qf (feed-hit m held s cs)
+
+pub result-none : (m : Matcher) (t : List Char) → scan m.stops t ≡ none → result m t ≡ (t, none)
+unfolding result settled
+result-none m t n = grind_qf n
+
+pub result-some : (m : Matcher) (t : List Char) (w : Hit) → scan m.stops t ≡ some w
+    → result m t ≡ (w.0 ++ kept m.include w.1, some w.1)
+unfolding result settled
+result-some m t w n = grind_qf n
+
+pub fed : (m : Matcher) → Indep m.stops → (H : List Char) → scan m.stops H ≡ none → (cs : List (List Char))
+    → feed m (H, none) cs ≡ result m (H ++ concat cs)
+unfolding feed push push_at settle prepend concat shift
+fed m ind H n [] =
+    let q = result-none m H n in
+    subst (λ z. (H, none) ≡ result m z) (sym (app-nil H)) (sym q)
+fed m ind H n (c ∷ cs) =
+    let R = concat cs in
+    let a = app-assoc H c R in
+    by-opt (scan m.stops (H ++ c))
+        (λ y ey.
+            let st = stable m.stops ind (H ++ c) R y.0 y.1 y.2 ey in
+            let rs = result-some m ((H ++ c) ++ R) (y.0, y.1, y.2 ++ R) st in
+            let fh = feed-hit m [] y.1 cs in
+            let an = app-nil (y.0 ++ kept m.include y.1) in
+            grind_qf (ey, fh, an, rs, a))
+        (λ ey.
+            let e = (hold m.stops (H ++ c)).0 in
+            let k = (hold m.stops (H ++ c)).1 in
+            let hs = hold-split m.stops (H ++ c) in
+            let kn : scan m.stops k ≡ none = scan-suffix m.stops e k (subst (λ z. scan m.stops z ≡ none) (sym hs) ey) in
+            let ih = fed m ind k kn cs in
+            let sh = shifted m.stops (H ++ c) ey R in
+            by-opt (scan m.stops (k ++ R))
+                (λ z ez.
+                    let r1 = result-some m (k ++ R) z ez in
+                    let r2 = result-some m ((H ++ c) ++ R) (e ++ z.0, z.1, z.2) (grind_qf (sh, ez)) in
+                    let a2 = app-assoc e z.0 (kept m.include z.1) in
+                    grind_qf (ey, ih, r1, r2, a, a2))
+                (λ ez.
+                    let r1 = result-none m (k ++ R) ez in
+                    let r2 = result-none m ((H ++ c) ++ R) (grind_qf (sh, ez)) in
+                    let a2 = app-assoc e k R in
+                    let a3 : (e ++ k) ++ R ≡ (H ++ c) ++ R = ap (λ w. w ++ R) hs in
+                    grind_qf (ey, ih, r1, r2, a, a2, a3)))
+
+pub best-nonempty : (stops : List (List Char)) → best (nonempty stops) [] ≡ none
+unfolding nonempty best pre
+best-nonempty [] = refl
+best-nonempty ([] ∷ ss) = best-nonempty ss
+best-nonempty ((c ∷ s) ∷ ss) = best-nonempty ss
+
+pub scan-empty : (stops : List (List Char)) → scan (nonempty stops) [] ≡ none
+unfolding scan here
+scan-empty stops = grind_qf (best-nonempty stops)
+
+pub chunked_equals_result : (stops : List (List Char)) (include : Bool) → Indep (nonempty stops)
+    → (chunks : List (List Char)) → stream stops include chunks ≡ result (new stops include) (concat chunks)
+unfolding stream new fresh
+chunked_equals_result stops include ind chunks =
+    fed (new stops include) ind [] (scan-empty stops) chunks
+
+pub chunking_invariant : (stops : List (List Char)) (include : Bool) → Indep (nonempty stops)
+    → (chunks : List (List Char)) → stream stops include chunks ≡ stream stops include (concat chunks ∷ [])
+unfolding concat
+chunking_invariant stops include ind chunks =
+    let a = chunked_equals_result stops include ind chunks in
+    let b = chunked_equals_result stops include ind (concat chunks ∷ []) in
+    let c = app-nil (concat chunks) in
+    grind_qf (a, b, c)
+
+pub scan-head : (ss : List (List Char)) (t : List Char) → scan ss t ≡ none → best ss t ≡ none
+scan-head ss [] n = scan-nil ss n
+scan-head ss (c ∷ t) n = (scan-none ss c t n).0
+
+pub scan-before : (ss : List (List Char)) (t b s x : List Char) → scan ss t ≡ some (b, s, x) → best ss [] ≡ none
+    → scan ss b ≡ none
+unfolding scan here cons
+scan-before ss [] b s x h z = absurd (grind_qf (h, z))
+scan-before ss (c ∷ t) b s x h z = by-opt (best ss (c ∷ t))
+    (λ s0 e. grind_qf (h, scan-best ss (c ∷ t) s0 e, z))
+    (λ e. by-opt (scan ss t)
+        (λ y ey.
+            let k = scan-skip ss c t e in
+            let ih = scan-before ss t y.0 y.1 y.2 ey z in
+            let sp = scan-some ss t y.0 y.1 y.2 ey in
+            let same : (s' : List Char) → Mem s' ss → pre s' (c ∷ y.0) ≡ pre s' (c ∷ t) =
+                λ s' m. let n = best-none ss (c ∷ t) s' e m in
+                    by-bool (pre s' (c ∷ y.0))
+                        (λ e2.
+                            let g : pre s' (c ∷ (y.0 ++ y.2)) ≡ true = pre-mono s' (c ∷ y.0) y.2 e2 in
+                            absurd (grind_qf (subst (λ w. pre s' (c ∷ w) ≡ true) (sym sp.0) g, n)))
+                        (λ e2. grind_qf (e2, n)) in
+            let bn : best ss (c ∷ y.0) ≡ none = grind_qf (best-ext ss (c ∷ y.0) (c ∷ t) same, e) in
+            grind_qf (h, k, ey, ih, scan-skip ss c y.0 bn))
+        (λ ey. absurd (grind_qf (h, scan-skip ss c t e, ey))))
+
+pub clean : (ss : List (List Char)) (o : List Char) → scan ss o ≡ none → (s y z : List Char) → Mem s ss
+    → o ≡ y ++ (s ++ z) → ⊥
+clean ss o n s y z m e =
+    let n2 : scan ss (y ++ (s ++ z)) ≡ none = subst (λ w. scan ss w ≡ none) e n in
+    let n3 = scan-head ss (s ++ z) (scan-suffix ss y (s ++ z) n2) in
+    grind_qf (best-none ss (s ++ z) s n3 m, pre-self s z)
+
+pub output_has_no_stop : (stops : List (List Char)) → Indep (nonempty stops) → (chunks : List (List Char))
+    → (s y z : List Char) → Mem s (nonempty stops) → (stream stops false chunks).0 ≡ y ++ (s ++ z) → ⊥
+unfolding new kept
+output_has_no_stop stops ind chunks s y z m e =
+    let T = concat chunks in
+    let ss = nonempty stops in
+    let r = chunked_equals_result stops false ind chunks in
+    by-opt (scan ss T)
+        (λ w ew.
+            let q = result-some (new stops false) T w ew in
+            let o : (stream stops false chunks).0 ≡ w.0 = grind_qf (r, q, app-nil w.0) in
+            clean ss w.0 (scan-before ss T w.0 w.1 w.2 ew (best-nonempty stops)) s y z m (grind_qf (o, e)))
+        (λ ew.
+            let q = result-none (new stops false) T ew in
+            clean ss T ew s y z m (grind_qf (r, q, e)))
+
+pub include_appends_hit : (stops : List (List Char)) → Indep (nonempty stops) → (chunks : List (List Char))
+    → ((stream stops true chunks).0 ≡ (stream stops false chunks).0 ++ hitstr (stream stops false chunks).1)
+        × ((stream stops true chunks).1 ≡ (stream stops false chunks).1)
+unfolding new kept hitstr
+include_appends_hit stops ind chunks =
+    let T = concat chunks in
+    let rt = chunked_equals_result stops true ind chunks in
+    let rf = chunked_equals_result stops false ind chunks in
+    by-opt (scan (nonempty stops) T)
+        (λ w ew.
+            let qt = result-some (new stops true) T w ew in
+            let qf = result-some (new stops false) T w ew in
+            (grind_qf (rt, rf, qt, qf, app-nil w.0), grind_qf (rt, rf, qt, qf)))
+        (λ ew.
+            let qt = result-none (new stops true) T ew in
+            let qf = result-none (new stops false) T ew in
+            (grind_qf (rt, rf, qt, qf, app-nil T), grind_qf (rt, rf, qt, qf)))
+
+pub overlapping : List (List Char)
+overlapping = chars "b" ∷ chars "abc" ∷ []
+
+pub split_example : stream overlapping false (chars "ab" ∷ chars "c" ∷ []) ≡ (chars "a", some (chars "b"))
+unfolding stream new fresh overlapping chars feed push push_at settle prepend scan here best pre ceq longer cons
+    nonempty len kept
+split_example = refl
+
+pub whole_example : stream overlapping false (chars "abc" ∷ []) ≡ ([], some (chars "abc"))
+unfolding stream new fresh overlapping chars feed push push_at settle prepend scan here best pre ceq longer cons
+    nonempty len kept
+whole_example = refl
+
+pub chunking_needs_independence :
+    stream overlapping false (chars "ab" ∷ chars "c" ∷ []) ≢ stream overlapping false (chars "abc" ∷ [])
+unfolding chars
+chunking_needs_independence e = grind_qf (e, split_example, whole_example)

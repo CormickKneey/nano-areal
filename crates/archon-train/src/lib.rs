@@ -1,17 +1,3 @@
-//! `archon-train`: training on the serving model.
-//!
-//! * [`grad`] — [`Grad<B>`](grad::Grad), reverse-mode autodiff as a backend
-//!   wrapper: the same model code serves (no tape) and trains (under a
-//!   [`Tape`](grad::Tape)).
-//! * [`lora`] — LoRA adapters over a model's adapter sites, PEFT on disk.
-//! * [`loss`] — GRPO / CISPO / GSPO / DrGRPO with analytic `dL/dlogprob`
-//!   (an exact port of v0.2's losses and their contract tests).
-//! * [`optim`] — AdamW and global-norm clipping (PyTorch semantics).
-//! * [`store`] — [`PackedCausal`](store::PackedCausal), the training
-//!   attention store.
-//! * [`trainer`] — [`Trainer`](trainer::Trainer): checkpointed policy
-//!   gradient steps whose logprobs are the engine's.
-
 pub mod grad;
 pub mod lora;
 pub mod loss;

@@ -6,3 +6,8 @@
 	path = third_party/mlx-c
 	url = https://github.com/ml-explore/mlx-c.git
 	shallow = true
+[submodule "third_party/rattle"]
+	path = third_party/rattle
+	url = https://github.com/anthropics/rattle.git
+	shallow = true
+	update = none

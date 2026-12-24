@@ -1,0 +1,57 @@
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from std.List use List, [], ◌∷◌, map
+from archon.Json use num, str, arr, obj, nums, case
+from archon.Sampler use Ctr, Key, Row, philox4x32_10, uniform_bits, batch, by_tokens
+
+pub ctr_json : Ctr → String
+ctr_json c = nums (c.0 ∷ c.1 ∷ c.2 ∷ c.3 ∷ [])
+
+pub pcase : Ctr → Key → String
+pcase c k = case (obj (("fn", str "philox4x32_10") ∷ ("ctr", ctr_json c) ∷ ("key", nums (k.0 ∷ k.1 ∷ [])) ∷ []))
+    (ctr_json (philox4x32_10 c k))
+
+pub ucase : ℕ → ℕ → String
+ucase seed draw = case (obj (("fn", str "uniform") ∷ ("seed", num seed) ∷ ("draw", num draw) ∷ []))
+    (obj (("bits", num (uniform_bits seed draw)) ∷ []))
+
+pub row_json : Row → String
+row_json r = obj (("seed", num r.seed) ∷ ("generated", num r.generated) ∷ [])
+
+pub row : ℕ × ℕ → Row
+row p = record { seed = p.0; generated = p.1 }
+
+pub bcase : List (ℕ × ℕ) → String
+bcase ps =
+    let rows = map row ps in
+    case (obj (("fn", str "batch") ∷ ("rows", arr (map row_json rows)) ∷ [])) (nums (batch by_tokens rows))
+
+pub max32 : ℕ
+max32 = 0xffffffff
+
+pub max64 : ℕ
+max64 = 0xffff_ffff_ffff_ffff
+
+pub sampler : String
+sampler = arr (
+    pcase (0, 0, 0, 0) (0, 0) ∷
+    pcase (max32, max32, max32, max32) (max32, max32) ∷
+    pcase (0x243f6a88, 0x85a308d3, 0x13198a2e, 0x03707344) (0xa4093822, 0x299f31d0) ∷
+    pcase (1, 0, 0, 0) (0, 0) ∷
+    pcase (0, 0, 0, 0) (1, 0) ∷
+    pcase (0, 0, 0, max32) (0, max32) ∷
+    pcase (0x80000000, 0, 0x80000000, 0) (0x12345678, 0x9abcdef0) ∷
+    ucase 0 0 ∷
+    ucase 0 1 ∷
+    ucase 1 0 ∷
+    ucase 42 7 ∷
+    ucase 42 8 ∷
+    ucase max32 max32 ∷
+    ucase 0x1_0000_0000 0x1_0000_0000 ∷
+    ucase max64 max64 ∷
+    ucase 0x0123_4567_89ab_cdef 1000000 ∷
+    bcase [] ∷
+    bcase ((42, 0) ∷ []) ∷
+    bcase ((7, 3) ∷ (42, 0) ∷ []) ∷
+    bcase ((42, 0) ∷ (42, 0) ∷ (42, 1) ∷ (9, 5) ∷ []) ∷
+    [])

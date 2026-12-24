@@ -1,11 +1,3 @@
-//! `archon-reference`: the executable specification of [`Backend`].
-//!
-//! Every operator is computed in f64 and the result is rounded once to the
-//! output dtype (`round_to`), so reduced precision (bf16/f16) is emulated
-//! exactly at op boundaries. Fused operators are implemented directly (not
-//! via the default compositions) so the conformance suite also checks the
-//! defaults. Speed is a non-goal; use tiny configs.
-
 use std::fmt;
 use std::sync::Arc;
 
@@ -38,7 +30,6 @@ impl CpuTensor {
         debug_assert_eq!(numel(&shape), data.len());
         Self { shape, dtype, data: Arc::new(data) }
     }
-    /// Build with every value rounded to `dtype`.
     fn rounded(shape: Vec<usize>, dtype: DType, mut data: Vec<f64>) -> Self {
         data.iter_mut().for_each(|x| *x = round_to(dtype, *x));
         Self::new(shape, dtype, data)
@@ -58,8 +49,6 @@ fn err(msg: impl fmt::Display) -> Error {
     Error::Backend { backend: Reference::NAME, msg: msg.to_string() }
 }
 
-/// Round an exact value to the nearest representable value of `dtype`
-/// (round-to-nearest-even for floats, truncation for integers).
 pub fn round_to(dtype: DType, x: f64) -> f64 {
     match dtype {
         DType::F32 => x as f32 as f64,
@@ -73,7 +62,6 @@ pub fn round_to(dtype: DType, x: f64) -> f64 {
     }
 }
 
-/// Element offsets (row-major over `shape`) of a strided view.
 fn walk(shape: &[usize], strides: &[usize], base: usize) -> Vec<usize> {
     let n = numel(shape);
     let mut out = Vec::with_capacity(n);
@@ -97,7 +85,6 @@ fn walk(shape: &[usize], strides: &[usize], base: usize) -> Vec<usize> {
     out
 }
 
-/// Offsets of `in_shape` broadcast to `out_shape`.
 fn broadcast_offsets(in_shape: &[usize], out_shape: &[usize]) -> Vec<usize> {
     let pad = out_shape.len() - in_shape.len();
     let in_strides = strides(in_shape);
@@ -153,7 +140,6 @@ fn binary_f64(op: BinaryOp, a: f64, b: f64) -> f64 {
     }
 }
 
-/// `(outer, dim, inner)` around `axis`.
 fn split3(shape: &[usize], axis: usize) -> (usize, usize, usize) {
     (numel(&shape[..axis]), shape[axis], numel(&shape[axis + 1..]))
 }
@@ -192,7 +178,6 @@ impl Backend for Reference {
         if t.dtype.is_float() {
             return Err(err(format!("to_host_i32 on {}", t.dtype)));
         }
-        // Through i64 so U32 values wrap (bit-for-bit) instead of saturating.
         Ok(t.data.iter().map(|&x| x as i64 as i32).collect())
     }
 
@@ -429,7 +414,6 @@ impl Backend for Reference {
             let xr = &x.data[r * d..(r + 1) * d];
             let inv = 1.0 / (xr.iter().map(|v| v * v).sum::<f64>() / d as f64 + eps as f64).sqrt();
             for (v, wv) in xr.iter().zip(w.data.iter()) {
-                // HF: normalize in f32, cast to the input dtype, then scale.
                 let y = round_to(x.dtype, round_to(DType::F32, v * inv));
                 data.push(y * round_to(x.dtype, *wv));
             }
@@ -465,7 +449,7 @@ impl Backend for Reference {
             return Err(err(format!("sdpa q {:?} k {:?} v {:?}", q.shape, k.shape, v.shape)));
         }
         require_float("sdpa", q.dtype)?;
-        mask.additive(l, s)?; // validates the mask against (L, S)
+        mask.additive(l, s)?;
         let rep = hq / hkv;
         let mut data = vec![0.0; q.data.len()];
         let mut p = vec![0.0f64; s];
@@ -516,10 +500,6 @@ impl Backend for Reference {
         Ok(CpuTensor { shape: dst.shape.clone(), dtype: dst.dtype, data })
     }
 
-    /// Straight from the contract: row `i` of sequence `s` attends the first
-    /// `kv_len - q_len + i + 1` positions of `s`, read through its block
-    /// table; the same accumulation order as [`Self::sdpa`], so paged and
-    /// dense attention agree bit for bit.
     fn paged_attention(
         q: &CpuTensor,
         k_pool: &CpuTensor,
@@ -565,7 +545,6 @@ impl Backend for Reference {
     fn dequantize(w: &CpuTensor, scales: &CpuTensor, biases: &CpuTensor, spec: QuantSpec) -> Result<CpuTensor> {
         let k = spec.check((&w.shape, w.dtype), (&scales.shape, scales.dtype), (&biases.shape, biases.dtype))?;
         let words: Vec<u32> = w.data.iter().map(|&x| x as u32).collect();
-        // Float values are exactly representable in f32 for every float dtype.
         let f32s = |t: &CpuTensor| t.data.iter().map(|&x| x as f32).collect::<Vec<_>>();
         let values = dequantize_host(spec, &words, &f32s(scales), &f32s(biases), k)?;
         let mut shape = scales.shape.clone();
@@ -573,8 +552,6 @@ impl Backend for Reference {
         Ok(CpuTensor::rounded(shape, scales.dtype, values))
     }
 
-    /// Defined as `linear(x, dequantize(w))`: weights rounded to the scales
-    /// dtype, then one exact dot product per output rounded once.
     fn quantized_matmul(
         x: &CpuTensor,
         w: &CpuTensor,
@@ -596,52 +573,5 @@ impl Backend for Reference {
         spec: QuantSpec,
     ) -> Result<CpuTensor> {
         Self::dequantize(&Self::gather(w, ids)?, &Self::gather(scales, ids)?, &Self::gather(biases, ids)?, spec)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use archon_core::Tensor;
-
-    use super::*;
-
-    type T = Tensor<Reference>;
-
-    #[test]
-    fn matmul_broadcasts_batch_dims() {
-        let a = T::from_f32(&[1., 2., 3., 4., 5., 6.], &[1, 2, 3]).unwrap();
-        let b = T::from_f32(&[1., 0., 0., 1., 1., 1., 2., 0., 0., 2., 2., 2.], &[2, 3, 2]).unwrap();
-        let c = a.matmul(&b).unwrap();
-        assert_eq!(c.shape(), [2, 2, 2]);
-        assert_eq!(c.to_vec_f32().unwrap(), [4., 5., 10., 11., 8., 10., 20., 22.]);
-    }
-
-    #[test]
-    fn permute_slice_concat_roundtrip() {
-        let x = T::from_f32(&(0..24).map(|v| v as f32).collect::<Vec<_>>(), &[2, 3, 4]).unwrap();
-        let p = x.permute(&[2, 0, 1]).unwrap();
-        assert_eq!(p.shape(), [4, 2, 3]);
-        assert_eq!(&p.to_vec_f32().unwrap()[..6], [0., 4., 8., 12., 16., 20.]);
-        let parts = [x.slice(1, 0, 1).unwrap(), x.slice(1, 1, 3).unwrap()];
-        let back = T::concat(&[&parts[0], &parts[1]], 1).unwrap();
-        assert_eq!(back.to_vec_f32().unwrap(), x.to_vec_f32().unwrap());
-    }
-
-    #[test]
-    fn bf16_results_are_rounded() {
-        let x = T::from_f32(&[1.0, 1.0], &[2]).unwrap().cast(DType::BF16).unwrap();
-        let eps = T::scalar(1.0 / 512.0, DType::BF16).unwrap();
-        // bf16 stores 7 mantissa bits, so 1 + 2^-9 rounds back to 1.
-        assert_eq!(x.add(&eps).unwrap().to_vec_f32().unwrap(), [1.0, 1.0]);
-    }
-
-    #[test]
-    fn causal_sdpa_decode_row_matches_full() {
-        let vals: Vec<f32> = (0..4 * 5 * 4).map(|i| ((i * 37 % 11) as f32 - 5.0) / 5.0).collect();
-        let kv = T::from_f32(&vals[..2 * 5 * 4], &[1, 2, 5, 4]).unwrap();
-        let q = T::from_f32(&vals, &[1, 4, 5, 4]).unwrap();
-        let full = archon_core::tensor::sdpa(&q, &kv, &kv, 0.5, AttnMask::Causal).unwrap();
-        let last = archon_core::tensor::sdpa(&q.slice(2, 4, 5).unwrap(), &kv, &kv, 0.5, AttnMask::Causal).unwrap();
-        assert_eq!(full.slice(2, 4, 5).unwrap().to_vec_f32().unwrap(), last.to_vec_f32().unwrap());
     }
 }

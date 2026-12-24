@@ -1,16 +1,3 @@
-"""Supabase PostgREST telemetry client + local SQLite WAL persistence.
-
-Matches the 5-table contract shared with `personal-site`:
-  - bg_agent_status
-  - bg_matches
-  - bg_turns
-  - bg_training_steps
-  - bg_playbook_rules
-
-Safely persists everything locally in SQLite WAL mode and no-ops remote HTTP
-pushes whenever `SUPABASE_URL` or `SUPABASE_SERVICE_ROLE_KEY` are unset.
-"""
-
 from __future__ import annotations
 
 import ipaddress
@@ -29,7 +16,6 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-# Authoritative column contracts for all 5 Supabase tables
 TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     "bg_agent_status": (
         "id",
@@ -111,7 +97,6 @@ TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-# Supabase CHECK constraint allow-lists (20261218093000_add_bg_rl_dashboard.sql)
 VALID_AGENT_PHASES: frozenset[str] = frozenset(
     {"offline", "matching", "recruiting", "combat", "training"}
 )
@@ -142,7 +127,6 @@ _TRAINING_ALGORITHM_ALIASES: dict[str, str] = {
 
 
 def normalize_agent_phase(phase: str, *, is_live: bool = False) -> str:
-    """Normalize agent status phase to Supabase bg_agent_status CHECK values."""
     key = str(phase).strip().lower()
     if key in VALID_AGENT_PHASES:
         return key
@@ -156,7 +140,6 @@ def normalize_agent_phase(phase: str, *, is_live: bool = False) -> str:
 
 
 def normalize_telemetry_algorithm(algorithm: str) -> str:
-    """Normalize RL algorithm to match Supabase bg_training_steps CHECK constraint."""
     key = str(algorithm).strip().lower()
     normalized = _TRAINING_ALGORITHM_ALIASES.get(key)
     if normalized is None:
@@ -184,10 +167,6 @@ _LIVE_STREAM_URL_CACHE: dict[str, tuple[int, int, int, str | None]] = {}
 
 
 def validate_live_stream_url(url: str | None) -> str | None:
-    """Validate a public HTTPS live-view URL (trycloudflare, cormick.tech, MJPEG/JPEG).
-
-    Returns the trimmed URL if valid, or ``None`` if empty or invalid.
-    """
     if not isinstance(url, str):
         return None
     cleaned = url.strip()
@@ -237,12 +216,6 @@ def read_live_stream_url(
     url_file: Path | str | None = None,
     static_url: str | None = None,
 ) -> str | None:
-    """Read and validate the active live stream HTTPS URL with mtime caching.
-
-    Checks ``url_file`` first (caching by ``(st_mtime_ns, st_size, st_ino)``) and
-    falls back to ``static_url`` when ``url_file`` is unset, missing, empty, or
-    invalid. Returns ``None`` when neither yields a valid HTTPS URL.
-    """
     if url_file is not None and str(url_file).strip():
         path = Path(url_file).expanduser()
         cache_key = str(path)
@@ -274,8 +247,6 @@ def read_live_stream_url(
 
 
 class SupabaseTelemetryClient:
-    """Async telemetry client for local SQLite WAL + optional Supabase PostgREST."""
-
     def __init__(
         self,
         db_path: Path | str,
@@ -468,9 +439,6 @@ class SupabaseTelemetryClient:
             logger.warning(msg)
             return False
 
-    # ------------------------------------------------------------------
-    # Rolling stats helpers (for bg_agent_status)
-    # ------------------------------------------------------------------
 
     def recent_match_stats(self, window: int = 20) -> dict[str, Any]:
         with self._connect() as conn:
@@ -504,12 +472,6 @@ class SupabaseTelemetryClient:
         }
 
     def latest_mmr(self) -> int | None:
-        """Return the latest known Battlegrounds rating from local SQLite.
-
-        Checks `bg_agent_status.mmr` (positive) first, then the most recent
-        `bg_matches` row with a non-null `mmr_after` or `mmr_before`. Returns
-        `None` when no rating has been recorded yet.
-        """
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT mmr FROM bg_agent_status WHERE id = 'primary' AND mmr > 0"
@@ -530,7 +492,6 @@ class SupabaseTelemetryClient:
         return None
 
     async def fetch_latest_mmr(self) -> int | None:
-        """Return latest known MMR from SQLite, falling back to Supabase if empty."""
         local = self.latest_mmr()
         if local is not None:
             return local
@@ -578,9 +539,6 @@ class SupabaseTelemetryClient:
                 continue
         return None
 
-    # ------------------------------------------------------------------
-    # 5-Table Write Methods
-    # ------------------------------------------------------------------
 
     async def upsert_agent_status(
         self,
@@ -918,7 +876,6 @@ class SupabaseTelemetryClient:
         mmr_after: int | None = None,
         mmr_delta: int | None = None,
     ) -> dict[str, Any]:
-        """Backfill `mmr_before`, `mmr_after`, and `mmr_delta` on `bg_matches`."""
         existing_before: int | None = None
         existing_after: int | None = None
         with self._connect() as conn:
@@ -1058,7 +1015,6 @@ class SupabaseTelemetryClient:
         combat_hp_delta: int,
         step_reward: float,
     ) -> dict[str, Any]:
-        """Patch combat delta and final reward onto an already-persisted live turn."""
         patch = {
             "match_id": match_id,
             "combat_hp_delta": int(combat_hp_delta),
@@ -1191,7 +1147,6 @@ class SupabaseTelemetryClient:
         return payload
 
     def read_table(self, table: str) -> list[dict[str, Any]]:
-        """Read all rows from a local SQLite telemetry table."""
         if table not in TABLE_COLUMNS:
             raise ValueError(f"Unknown table: {table!r}")
         with self._connect() as conn:

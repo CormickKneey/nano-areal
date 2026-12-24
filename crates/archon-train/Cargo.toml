@@ -18,5 +18,4 @@ rayon.workspace = true
 archon-reference.workspace = true
 
 [features]
-# Deliberately broken backward rules (tests/flaws: the gradient checks must catch them).
 flaws = []

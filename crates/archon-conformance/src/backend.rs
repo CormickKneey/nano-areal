@@ -1,10 +1,3 @@
-//! Operator conformance: every `Backend` method against `archon-reference`.
-//!
-//! Cases are data ([`Case`] = [`Op`] + host inputs + tolerance), generated from
-//! a seed, so the same list runs on the oracle and on the backend under test.
-//! Inputs may be uploaded as permuted (non-contiguous) views to exercise
-//! stride handling.
-
 use archon_core::{
     AttnMask, Backend, BinaryOp, DType, HostData, PagedMeta, PagedSeq, QuantSpec, ReduceOp, Result, UnaryOp,
 };
@@ -15,8 +8,6 @@ use crate::{Composed, Report, Rng, Tol};
 pub const EXACT: Tol = Tol::new(0.0, 0.0);
 const FLOATS: [DType; 3] = [DType::F32, DType::BF16, DType::F16];
 
-/// Elementwise tolerance for results in `dtype`: about two ulps, plus an
-/// absolute floor for cancellation in composed ops.
 pub fn tol_for(dtype: DType) -> Tol {
     match dtype {
         DType::F32 => Tol::new(2e-5, 2e-5),
@@ -45,19 +36,11 @@ impl Mask {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
-    Full {
-        shape: Vec<usize>,
-        value: f64,
-        dtype: DType,
-    },
+    Full { shape: Vec<usize>, value: f64, dtype: DType },
     Cast(DType),
     Reshape(Vec<usize>),
     Permute(Vec<usize>),
-    Slice {
-        axis: usize,
-        start: usize,
-        end: usize,
-    },
+    Slice { axis: usize, start: usize, end: usize },
     Concat(usize),
     BroadcastTo(Vec<usize>),
     Unary(UnaryOp),
@@ -66,56 +49,24 @@ pub enum Op {
     Matmul,
     Gather,
     Softmax(usize),
-    /// Inputs `x, w[, b]`.
     Linear,
     RmsNorm(f32),
-    /// Inputs `x, r, w`; the output stacks `(x + r, rms_norm(x + r))` on a
-    /// new leading axis.
     AddRmsNorm(f32),
-    /// Inputs `x, w, cos, sin`.
     RmsNormRope(f32),
-    /// Inputs `x[, w][, b]`.
-    LayerNorm {
-        eps: f32,
-        weight: bool,
-        bias: bool,
-    },
+    LayerNorm { eps: f32, weight: bool, bias: bool },
     Rope,
-    /// Inputs `gate, up`.
     Glu(UnaryOp),
-    Sdpa {
-        scale: f32,
-        mask: Mask,
-    },
-    /// Inputs `q, k, v, g`: `o = sdpa(q, k, v)` on the backend under test,
-    /// then `sdpa_backward(q, k, v, o, g)`; the output stacks the flattened
-    /// `(dq, dk, dv)`.
-    SdpaBackward {
-        scale: f32,
-        mask: Mask,
-    },
-    /// Inputs `w, scales, biases`.
+    Sdpa { scale: f32, mask: Mask },
+    SdpaBackward { scale: f32, mask: Mask, view: bool },
     Dequantize(QuantSpec),
-    /// Inputs `x, w, scales, biases`.
     QuantizedMatmul(QuantSpec),
-    /// Inputs `g, w, scales, biases`.
     QuantizedMatmulRev(QuantSpec),
-    /// Inputs `w, scales, biases, ids`.
     QuantizedGather(QuantSpec),
-    /// Inputs `dst, idx (i32), src`.
     ScatterRows,
-    /// Inputs `q, k_pool, v_pool`; the step's [`PagedMeta`] is built from
-    /// these fields on the backend under test.
-    PagedAttention {
-        scale: f32,
-        block_size: usize,
-        num_blocks: usize,
-        seqs: Vec<PagedSeq>,
-    },
+    PagedAttention { scale: f32, block_size: usize, num_blocks: usize, seqs: Vec<PagedSeq> },
 }
 
 impl Op {
-    /// Operators with a default composition in `archon_core::Backend`.
     pub fn is_fused(&self) -> bool {
         matches!(
             self,
@@ -139,14 +90,11 @@ impl Op {
     }
 }
 
-/// A host tensor uploaded as `dtype`; integers (including full-range u32
-/// words) are carried exactly in `values`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Input {
     pub shape: Vec<usize>,
     pub values: Vec<f64>,
     pub dtype: DType,
-    /// Permutation applied on device after upload (non-contiguous view).
     pub view: Option<Vec<usize>>,
 }
 
@@ -155,13 +103,11 @@ impl Input {
         Self { shape: shape.to_vec(), values, dtype, view: None }
     }
 
-    /// Uniformly random u32 words (packed quantization codes).
     pub fn words(rng: &mut Rng, shape: &[usize]) -> Self {
         let n = shape.iter().product();
         Self::new(shape, (0..n).map(|_| (rng.next_u64() >> 32) as f64).collect(), DType::U32)
     }
 
-    /// Random values in `[lo, hi)`, rounded to integers for integer dtypes.
     pub fn random(rng: &mut Rng, shape: &[usize], dtype: DType, lo: f32, hi: f32) -> Self {
         let n = shape.iter().product();
         let mut values: Vec<f64> = rng.vec(n, lo, hi).into_iter().map(f64::from).collect();
@@ -171,8 +117,6 @@ impl Input {
         Self::new(shape, values, dtype)
     }
 
-    /// Store transposed by `perm` and permute back on device: the logical
-    /// tensor is `shape`, but the backend sees a strided view.
     pub fn strided(mut self, perm: &[usize]) -> Self {
         let rank = self.shape.len();
         let mut inv = vec![0; rank];
@@ -200,7 +144,6 @@ impl Input {
         self
     }
 
-    /// The logical tensor as a contiguous input (a strided view undone).
     pub fn contiguous(&self) -> Result<Self> {
         if self.view.is_none() {
             return Ok(self.clone());
@@ -214,7 +157,6 @@ impl Input {
         Ok(Self::new(&Reference::shape(&t), values, self.dtype))
     }
 
-    /// The input on backend `X` (in its dtype, as a strided view if set).
     pub fn upload<X: Backend>(&self) -> Result<X::Tensor> {
         let t = match self.dtype {
             DType::I32 => {
@@ -243,7 +185,6 @@ pub struct Case {
     pub tol: Tol,
 }
 
-/// Run one operator on backend `X`.
 pub fn apply<X: Backend>(op: &Op, ins: &[X::Tensor]) -> Result<X::Tensor> {
     match op {
         Op::Full { shape, value, dtype } => X::full(shape, *value, *dtype),
@@ -275,7 +216,11 @@ pub fn apply<X: Backend>(op: &Op, ins: &[X::Tensor]) -> Result<X::Tensor> {
         Op::Rope => X::rope(&ins[0], &ins[1], &ins[2]),
         Op::Glu(act) => X::glu(*act, &ins[0], &ins[1]),
         Op::Sdpa { scale, mask } => X::sdpa(&ins[0], &ins[1], &ins[2], *scale, mask.as_mask()),
-        Op::SdpaBackward { scale, mask } => {
+        Op::SdpaBackward { scale, mask, view } => {
+            let ins = match view {
+                true => ins.iter().map(|t| X::slice(t, 0, 1, X::shape(t)[0])).collect::<Result<Vec<_>>>()?,
+                false => ins.to_vec(),
+            };
             let (q, k, v, g) = (&ins[0], &ins[1], &ins[2], &ins[3]);
             let o = X::sdpa(q, k, v, *scale, mask.as_mask())?;
             let grads = X::sdpa_backward(q, k, v, &o, g, *scale, mask.as_mask())?;
@@ -295,7 +240,6 @@ pub fn apply<X: Backend>(op: &Op, ins: &[X::Tensor]) -> Result<X::Tensor> {
     }
 }
 
-/// Output of a case on backend `X`: shape, dtype and values as f32.
 pub fn run<X: Backend>(case: &Case) -> Result<(Vec<usize>, DType, Vec<f32>)> {
     let ins = case.inputs.iter().map(Input::upload::<X>).collect::<Result<Vec<_>>>()?;
     let out = apply::<X>(&case.op, &ins)?;
@@ -309,7 +253,6 @@ pub fn run<X: Backend>(case: &Case) -> Result<(Vec<usize>, DType, Vec<f32>)> {
     Ok((X::shape(&out), dt, values))
 }
 
-/// Compare `X` against the reference on `cases`.
 pub fn check_cases<X: Backend>(subject: &str, cases: &[Case]) -> Report {
     let mut report = Report::new(subject);
     for case in cases {
@@ -334,8 +277,6 @@ pub fn check_cases<X: Backend>(subject: &str, cases: &[Case]) -> Report {
     report
 }
 
-/// The full operator suite for backend `B`: every case on `B`, and the fused
-/// cases again on [`Composed<B>`] (the default compositions over `B`'s primitives).
 pub fn check_all<B: Backend>() -> Report {
     check_all_seeded::<B>(0x00A2_C0DE)
 }
@@ -372,20 +313,17 @@ fn random_perm(rng: &mut Rng, rank: usize) -> Vec<usize> {
     p
 }
 
-/// The seeded case list (small shapes; the reference is a naive f64 CPU loop).
 pub fn cases(seed: u64) -> Vec<Case> {
     let mut rng = Rng::new(seed);
     let r = &mut rng;
     let mut out = Vec::new();
 
-    // ---- creation / layout (exact) ------------------------------------------
     for (shape, value, dt) in [
         (vec![], 1.5, DType::F32),
         (vec![2, 3], -0.25, DType::BF16),
         (vec![3, 1, 2], 3.0, DType::F16),
         (vec![4], 7.0, DType::I32),
         (vec![2, 2], 5.0, DType::U32),
-        // Above i32::MAX: readback must wrap bit-for-bit, not saturate.
         (vec![3], 4_000_000_000.0, DType::U32),
     ] {
         out.push(case(format!("full {dt} {shape:?}"), Op::Full { shape, value, dtype: dt }, vec![], EXACT));
@@ -472,7 +410,6 @@ pub fn cases(seed: u64) -> Vec<Case> {
         }
     }
 
-    // ---- elementwise ----------------------------------------------------------
     for dt in FLOATS {
         for op in UnaryOp::ALL {
             let (lo, hi) = domain(op);
@@ -534,7 +471,6 @@ pub fn cases(seed: u64) -> Vec<Case> {
         out.push(case(format!("{op:?} i32 {shape:?}"), Op::Binary(op), ins, EXACT));
     }
 
-    // ---- linear algebra / lookup ---------------------------------------------------
     for dt in FLOATS {
         let t = tol_for(dt);
         let (m, k, n) = (r.range(1, 7), r.range(1, 33), r.range(1, 9));
@@ -556,7 +492,6 @@ pub fn cases(seed: u64) -> Vec<Case> {
         }
     }
 
-    // ---- fused ----------------------------------------------------------------
     for dt in FLOATS {
         let t = tol_for(dt);
         let shape = r.shape(3, 7);
@@ -596,7 +531,6 @@ pub fn cases(seed: u64) -> Vec<Case> {
             out.push(case(format!("add_rms_norm {dt} d {d}"), Op::AddRmsNorm(1e-6), ins, t));
         }
         for (hd, tables) in [(2 * r.range(1, 9), dt), (128, dt), (64, DType::F32)] {
-            // q/k heads `(L, H, D)` read as a strided view, tables `(L, 1, D)`.
             let (l, h) = (r.range(1, 6), r.range(1, 5));
             let ins = vec![
                 Input::random(r, &[l, h, hd], dt, -3.0, 3.0).strided(&[1, 0, 2]),
@@ -628,7 +562,6 @@ pub fn cases(seed: u64) -> Vec<Case> {
         let ins = vec![Input::random(r, &[l, h, hd], dt, -2.0, 2.0), cs(r, &[l, 1, hd]), cs(r, &[l, 1, hd])];
         out.push(case(format!("rope {dt} (L,H,D) x (L,1,D)"), Op::Rope, ins, t));
         if dt != DType::F32 {
-            // f32 tables: rotate in f32, round once (HF's vision rotary).
             let f = |r: &mut Rng, s: &[usize]| Input::random(r, s, DType::F32, -1.0, 1.0);
             let ins = vec![Input::random(r, &[l, h, hd], dt, -2.0, 2.0), f(r, &[l, 1, hd]), f(r, &[l, 1, hd])];
             out.push(case(format!("rope {dt} x f32 tables"), Op::Rope, ins, t));
@@ -678,12 +611,10 @@ pub fn cases(seed: u64) -> Vec<Case> {
         }
     }
 
-    // ---- quantized (affine; packed u32 words, groups along the last axis) ----------
     for dt in FLOATS {
         let t = tol_for(dt);
         for (bits, group) in [(4, 64), (4, 32), (8, 64), (2, 128)] {
             let spec = QuantSpec::affine(bits, group).expect("supported spec");
-            // Keep dequantized magnitudes comparable across bit widths.
             let span = 15.0 / spec.max_code() as f32;
             let packed = |r: &mut Rng, lead: &[usize], k: usize| {
                 let words = Input::words(r, &[lead, &[spec.packed_cols(k).expect("whole groups")]].concat());
@@ -707,7 +638,6 @@ pub fn cases(seed: u64) -> Vec<Case> {
                 out.push(case(format!("quantized_matmul {tag} {xs:?}x{k} -> {n}"), Op::QuantizedMatmul(spec), ins, t));
             }
 
-            // The last shape crosses backends' many-row strategies (MLX dequantizes).
             for gs in [vec![r.range(1, 5)], vec![2, r.range(1, 4)], vec![2, 300]] {
                 let n = [r.range(1, 9), 8 * r.range(1, 3)][r.range(0, 2)];
                 let k = group * r.range(1, 3);
@@ -730,7 +660,6 @@ pub fn cases(seed: u64) -> Vec<Case> {
         }
     }
 
-    // ---- paged KV --------------------------------------------------------------
     for dt in FLOATS {
         for row in [vec![r.range(1, 3), [4, 8, 16][r.range(0, 3)]], vec![r.range(1, 20)]] {
             let n = r.range(2, 12);
@@ -765,10 +694,6 @@ pub fn cases(seed: u64) -> Vec<Case> {
     out
 }
 
-/// Tolerance of [`Op::SdpaBackward`]: fused kernels may keep the
-/// probabilities and `dS` in the input dtype for the matmuls (as
-/// FlashAttention-2 does), so half-precision cases get a few more ulps of the
-/// gradient's scale than an elementwise op.
 pub fn tol_sdpa_backward(dtype: DType) -> Tol {
     match dtype {
         DType::F32 => Tol::new(1e-4, 1e-4),
@@ -778,25 +703,30 @@ pub fn tol_sdpa_backward(dtype: DType) -> Tol {
     }
 }
 
-/// SDPA backward: small shapes of every mask (where fused kernels fall back),
-/// and fused-kernel shapes (head dims 64/128, more than 8 query rows, GQA,
-/// causal with fewer queries than keys).
 fn sdpa_backward_cases(r: &mut Rng) -> Vec<Case> {
     let mut out = Vec::new();
     for dt in FLOATS {
-        for (mask, batch, hkv, rep, l, s, d) in [
-            (Mask::None, 2, 1, 2, 5, 7, 8),
-            (Mask::Causal, 1, 2, 2, 6, 9, 4),
-            (Mask::Segments(vec![0, 4, 9]), 1, 1, 2, 9, 9, 8),
-            (Mask::Causal, 1, 2, 2, 24, 24, 64),
-            (Mask::Causal, 1, 1, 4, 16, 40, 128),
-            (Mask::None, 2, 2, 1, 12, 20, 64),
+        for (mask, batch, hkv, rep, l, s, d, view) in [
+            (Mask::None, 2, 1, 2, 5, 7, 8, false),
+            (Mask::Causal, 1, 2, 2, 6, 9, 4, false),
+            (Mask::Segments(vec![0, 4, 9]), 1, 1, 2, 9, 9, 8, false),
+            (Mask::Causal, 1, 2, 2, 24, 24, 64, false),
+            (Mask::Causal, 1, 1, 4, 16, 40, 128, false),
+            (Mask::None, 2, 2, 1, 12, 20, 64, false),
+            (Mask::Causal, 1, 1, 2, 5, 12, 64, false),
+            (Mask::None, 1, 2, 2, 8, 20, 128, false),
+            (Mask::Causal, 2, 1, 1, 1, 9, 64, false),
+            (Mask::Causal, 2, 2, 2, 24, 24, 64, true),
+            (Mask::None, 1, 1, 4, 16, 40, 128, true),
+            (Mask::Causal, 1, 1, 2, 5, 12, 64, true),
         ] {
-            let x = |r: &mut Rng, h: usize, n: usize| Input::random(r, &[batch, h, n, d], dt, -2.0, 2.0);
+            let rows = batch + view as usize;
+            let x = |r: &mut Rng, h: usize, n: usize| Input::random(r, &[rows, h, n, d], dt, -2.0, 2.0);
             let ins = vec![x(r, hkv * rep, l), x(r, hkv, s), x(r, hkv, s), x(r, hkv * rep, l)];
+            let tag = if view { " view" } else { "" };
             out.push(case(
-                format!("sdpa_backward {dt} b{batch} hq{} hkv{hkv} L{l} S{s} D{d} {mask:?}", hkv * rep),
-                Op::SdpaBackward { scale: (d as f32).powf(-0.5), mask },
+                format!("sdpa_backward {dt} b{batch} hq{} hkv{hkv} L{l} S{s} D{d} {mask:?}{tag}", hkv * rep),
+                Op::SdpaBackward { scale: (d as f32).powf(-0.5), mask, view },
                 ins,
                 tol_sdpa_backward(dt),
             ));
@@ -805,23 +735,15 @@ fn sdpa_backward_cases(r: &mut Rng) -> Vec<Case> {
     out
 }
 
-/// Sequence mixes of a paged attention case.
 #[derive(Copy, Clone, Debug)]
 enum Mix {
-    /// One query row per sequence.
     Decode,
-    /// Decode rows, short chunks and prefills together.
     Mixed,
-    /// Hundreds of cached keys.
     Long,
-    /// Prefill chunks after a short cached prefix.
     Prefill,
-    /// Sequences sharing full prefix blocks (prefix cache).
     Shared,
 }
 
-/// A paged attention step over a pool whose unused rows hold random values
-/// and whose block tables are shuffled (any misaddressed read shows).
 fn paged_case(r: &mut Rng, dt: DType, mix: Mix, d: usize, rep: usize, hkv: usize, bs: usize) -> Case {
     let n_seqs = match mix {
         Mix::Decode | Mix::Mixed => r.range(2, 6),
@@ -854,7 +776,6 @@ fn paged_case(r: &mut Rng, dt: DType, mix: Mix, d: usize, rep: usize, hkv: usize
     let seqs: Vec<PagedSeq> = lens
         .iter()
         .map(|&(q_len, kv_len)| {
-            // Sometimes one block more than needed: kernels must stop at kv_len.
             let own = kv_len.div_ceil(bs) - shared + (r.unit() < 0.25) as usize;
             let blocks = prefix.iter().copied().chain(free.drain(..own)).collect();
             PagedSeq { q_len, kv_len, blocks }

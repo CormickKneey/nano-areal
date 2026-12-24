@@ -1,16 +1,3 @@
-//! The gradient suite: [`Grad<B>`]'s backward rules, and whole-model LoRA
-//! gradients, against central finite differences of the reference forward.
-//!
-//! * [`check_ops`] — every f32 case of the operator suite: the vector-Jacobian
-//!   product of `Grad<B>` for a random cotangent `r`, projected on random
-//!   directions per input, against the Richardson-extrapolated central
-//!   difference of `sum(op(x) * r)` on `archon-reference` (f64 sums).
-//!   Operators without a gradient must refuse a tracked input.
-//! * [`check_model`] — a fixture model with a non-trivial LoRA adapter:
-//!   [`Trainer::loss_and_grads`] projected on random directions against
-//!   finite differences of the trainer's own loss, per media kind; and the
-//!   gradients must not depend on micro-batching or head chunking.
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -24,12 +11,9 @@ use crate::backend::{Case, Input, Op, apply, cases, run};
 use crate::model::{Manifest, load_fixture, read_f32, read_i32};
 use crate::{Report, Rng, Tol};
 
-/// Directions per input.
 const DIRECTIONS: usize = 2;
-/// Finite-difference step (Richardson pairs `h`, `h/2`).
 const STEP: f64 = 1e-2;
 
-/// The operator gradient suite for `Grad<B>`.
 pub fn check_ops<B: Backend>() -> Report {
     check_ops_seeded::<B>(0x6EAD_C0DE)
 }
@@ -50,7 +34,6 @@ pub fn check_ops_seeded<B: Backend>(seed: u64) -> Report {
     report
 }
 
-/// Square and small cases that the random operator list may miss.
 fn extra_cases(r: &mut Rng) -> Vec<Case> {
     let f = |r: &mut Rng, s: &[usize]| Input::random(r, s, DType::F32, -1.0, 1.0);
     let tol = Tol::new(0.0, 0.0);
@@ -67,15 +50,12 @@ fn extra_cases(r: &mut Rng) -> Vec<Case> {
             inputs: vec![f(r, &[1, 4, 5, 4]), f(r, &[1, 2, 5, 4]), f(r, &[1, 2, 5, 4])],
             tol,
         },
-        // More query rows than one backward block, keys beyond the queries:
-        // the causal block trimming and its zero padding.
         Case {
             name: "sdpa causal blocks (300 rows, 310 keys)".into(),
             op: Op::Sdpa { scale: 0.5, mask: crate::backend::Mask::Causal },
             inputs: vec![f(r, &[1, 2, 300, 4]), f(r, &[1, 1, 310, 4]), f(r, &[1, 1, 310, 4])],
             tol,
         },
-        // Head dim 64 and more than 8 query rows: fused backends' kernels.
         Case {
             name: "sdpa causal gqa d64".into(),
             op: Op::Sdpa { scale: 0.125, mask: crate::backend::Mask::Causal },
@@ -96,11 +76,9 @@ fn all_f32(case: &Case) -> bool {
         && case.inputs.iter().all(|i| !i.dtype.is_float() || i.dtype == DType::F32)
 }
 
-/// Inputs with a gradient (`None`: `Grad` must refuse tracked inputs).
 fn differentiable(op: &Op, n: usize) -> Option<Vec<usize>> {
     use archon_core::{BinaryOp, ReduceOp, UnaryOp};
     Some(match op {
-        // Backward kernels are checked against the reference, not differentiated.
         Op::Full { .. } | Op::SdpaBackward { .. } => vec![],
         Op::Cast(_)
         | Op::Reshape(_)
@@ -151,7 +129,6 @@ fn host_f32<B: Backend>(t: &B::Tensor) -> Result<Vec<f32>> {
     if B::dtype(t) == DType::F32 { B::to_host_f32(t) } else { B::to_host_f32(&B::cast(t, DType::F32)?) }
 }
 
-/// `sum(op(inputs) * r)` on the reference, in f64.
 fn objective(case: &Case, r: &[f32]) -> Result<(f64, f64)> {
     let (_, _, out) = run::<Reference>(case)?;
     let dot = out.iter().zip(r).map(|(&o, &r)| f64::from(o) * f64::from(r)).sum();
@@ -159,7 +136,6 @@ fn objective(case: &Case, r: &[f32]) -> Result<(f64, f64)> {
     Ok((dot, mag))
 }
 
-/// The output cotangent and each input's gradient (`None`: untracked).
 type Analytic = (Vec<f32>, Vec<Option<Vec<f32>>>);
 
 fn check_case<B: Backend>(report: &mut Report, rng: &mut Rng, case: &Case, track: &[usize]) {
@@ -212,7 +188,6 @@ fn check_case<B: Backend>(report: &mut Report, rng: &mut Rng, case: &Case, track
                 diff(STEP).and_then(|(d1, m1)| diff(STEP / 2.0).map(|(d2, m2)| ((4.0 * d2 - d1) / 3.0, m1.max(m2))));
             match num {
                 Ok((n, mag)) => {
-                    // f32 rounding of the outputs bounds the difference quotient's precision.
                     let noise = 4.0 * f64::from(f32::EPSILON) * mag / STEP;
                     let err = (a - n).abs();
                     let ok = err <= 2e-3 * scale + noise + 1e-6;
@@ -233,11 +208,6 @@ fn check_case<B: Backend>(report: &mut Report, rng: &mut Rng, case: &Case, track
     }
 }
 
-// ---- whole-model gradients --------------------------------------------------------------
-
-/// The fixture's cases (named) as training samples: the prompt, its media,
-/// and the recorded continuation as the completion (its first token
-/// unscored), one advantage group.
 pub fn fixture_samples(dir: &Path, manifest: &Manifest) -> Result<Vec<(String, Sample)>> {
     manifest
         .cases
@@ -272,7 +242,6 @@ pub fn fixture_samples(dir: &Path, manifest: &Manifest) -> Result<Vec<(String, S
         .collect()
 }
 
-/// Every adapter site of the model, rank 4.
 pub fn test_lora_config() -> LoraConfig {
     LoraConfig {
         rank: 4,
@@ -291,9 +260,6 @@ fn perturbed<B: Backend>(lora: &Lora<B>, dirs: &[Vec<f32>], h: f64) -> Result<Lo
     })
 }
 
-/// LoRA gradients of a fixture model on `B` (f32) against finite
-/// differences, per sample and for the whole batch; micro-batch and head
-/// chunk invariance.
 pub fn check_model<B: Backend>(dir: impl AsRef<Path>) -> Result<Report> {
     let dir = dir.as_ref();
     let (manifest, model) = load_fixture::<Grad<B>>(dir)?;
@@ -307,14 +273,12 @@ pub fn check_model<B: Backend>(dir: impl AsRef<Path>) -> Result<Report> {
     };
     let mut report = Report::new(format!("grad({}) model {} LoRA vs finite differences", B::NAME, manifest.family));
     let trainer = Trainer::new(model.clone(), lora.clone(), cfg.clone())?;
-    // Fixed behavior logprobs make the loss a function of the adapter alone.
     let lp = trainer.logprobs(&samples)?;
     for (s, lp) in samples.iter_mut().zip(lp) {
         s.behavior = Some(lp);
     }
 
     let mut rng = Rng::new(0x10FA);
-    // Alone, a sample's advantage is given (a group of one has none).
     let mut groups: Vec<(String, Vec<Sample>)> = names
         .iter()
         .zip(&samples)
@@ -367,11 +331,8 @@ pub fn check_model<B: Backend>(dir: impl AsRef<Path>) -> Result<Report> {
         }
     }
 
-    // The packing of a step must not change its gradients.
     let base = trainer.loss_and_grads(&samples)?;
     let want: Vec<f32> = base.grads.iter().map(Tensor::to_vec_f32).collect::<Result<Vec<_>>>()?.concat();
-    // Reassociation noise relative to the largest entry (backends pick kernels
-    // by shape); a packing bug is off by O(|g|).
     let gmax = want.iter().fold(0f32, |m, x| m.max(x.abs()));
     for (name, mb, rows) in [("one sequence per micro-batch", 1, 512), ("head chunks of 3 rows", 4096, 3)] {
         let cfg = TrainConfig { micro_batch_tokens: mb, head_rows: rows, ..cfg.clone() };

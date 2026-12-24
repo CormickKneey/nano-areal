@@ -1,29 +1,3 @@
-//! The agent API: online RL for an agent in any language that speaks the
-//! OpenAI/Anthropic endpoints (docs/CONTRACTS.md §2j).
-//!
-//! The agent plays episodes against the server, whose [`EpisodeRecorder`]
-//! turns each episode's requests into trajectories (tagged with
-//! [`archon_server::EPISODE_HEADER`], or untagged and named by their response
-//! ids), then rewards them here:
-//!
-//! * `POST /v1/rl/groups` `{task?, episodes: [{id, reward, group?, advantage?}]}`
-//!   closes the episodes and queues their trajectories as one buffer group;
-//!   it waits for room in the queue (backpressure: a long-lived agent client
-//!   needs a long timeout). Each `group` string is an advantage group within
-//!   a step (default: one per submission). Answers `{trajectories, missing,
-//!   version}`; unknown, base-weight, opted-out and other-temperature
-//!   requests are `missing`. `advantage` is all or none, fixed for the run by
-//!   its first submission (a step trains on precomputed advantages or on
-//!   group-normalized rewards, never both).
-//! * `POST /v1/rl/discard` `{ids}` drops open episodes.
-//! * `GET /v1/rl/status`: policy version, steps, the last step's metrics,
-//!   recorder and queue counters.
-//!
-//! [`AgentApi`] is the runner's [`Environment`]: each rollout is the next
-//! submitted group, so staleness gating and the off-policy filter work as for
-//! in-process environments. Once [`closed`](AgentApi::close) (the run is
-//! over), submissions fail with 503.
-
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -43,16 +17,12 @@ use crate::episode::{EpisodeRecorder, RecorderStats};
 use crate::runner::{Hooks, StepMetrics};
 use crate::trajectory::Trajectory;
 
-/// One rewarded episode.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EpisodeReward {
-    /// The episode tag, or the response id of an untagged request.
     pub id: String,
     pub reward: f64,
-    /// Advantage group within the step (default: the submission's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// Use this advantage instead of the group-normalized reward.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advantage: Option<f64>,
 }
@@ -66,11 +36,8 @@ pub struct SubmitGroup {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Submitted {
-    /// Trajectories queued (an episode yields one per prompt rebase).
     pub trajectories: usize,
-    /// Ids with nothing recorded.
     pub missing: Vec<String>,
-    /// Policy version when queued.
     pub version: u64,
 }
 
@@ -86,21 +53,16 @@ pub struct Discarded {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitStats {
-    /// Groups queued.
     pub groups: u64,
     pub trajectories: u64,
-    /// Episode ids with nothing recorded.
     pub missing: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentStatus {
-    /// The engine's policy version.
     pub version: u64,
-    /// Policy updates so far.
     pub steps: u64,
     pub last_step: Option<StepMetrics>,
-    /// Submitted groups not yet taken by a rollout.
     pub queued: usize,
     pub open_episodes: usize,
     pub recorder: RecorderStats,
@@ -113,12 +75,9 @@ struct Progress {
     last: Option<StepMetrics>,
     submitted: SubmitStats,
     submissions: u64,
-    /// Whether this run's episodes carry advantages (fixed by the first
-    /// submission: a step trains on all or none).
     advantages: Option<bool>,
 }
 
-/// The agent-facing RL API and its [`Environment`] (see the module docs).
 pub struct AgentApi {
     engine: EngineHandle,
     recorder: Arc<EpisodeRecorder>,
@@ -129,8 +88,6 @@ pub struct AgentApi {
 }
 
 impl AgentApi {
-    /// `queue`: submitted groups waiting for a rollout before submissions
-    /// block. Serve `recorder` as the server's interaction sink.
     pub fn new(engine: EngineHandle, recorder: Arc<EpisodeRecorder>, queue: usize) -> Arc<Self> {
         let (tx, rx) = mpsc::channel(queue.max(1));
         Arc::new(Self {
@@ -143,8 +100,6 @@ impl AgentApi {
         })
     }
 
-    /// Stop taking submissions (pending ones fail too): nothing trains on
-    /// them any more.
     pub fn close(&self) {
         self.closed.send_replace(true);
     }
@@ -153,8 +108,6 @@ impl AgentApi {
         self.progress.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The routes, to mount with [`archon_server::router_with`] (which
-    /// applies the server's auth).
     pub fn router(self: &Arc<Self>) -> Router {
         Router::new()
             .route("/v1/rl/groups", post(submit))
@@ -163,8 +116,6 @@ impl AgentApi {
             .with_state(self.clone())
     }
 
-    /// Runner hooks that keep [`status`](Self::status) current; `stop` as in
-    /// [`Hooks::stop`].
     pub fn hooks(self: &Arc<Self>, stop: Option<BoxFuture<'static, ()>>) -> Hooks {
         let api = self.clone();
         Hooks {
@@ -177,8 +128,6 @@ impl AgentApi {
         }
     }
 
-    /// Close the episodes and queue their trajectories as one group (waits
-    /// for room in the queue).
     pub async fn submit(&self, req: SubmitGroup) -> ApiResult<Submitted> {
         let closed = || ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "training is over");
         let mut stop = self.closed.subscribe();
@@ -262,10 +211,7 @@ impl AgentApi {
 
 impl Environment for AgentApi {
     fn rollout(&self, _ctx: RolloutCtx) -> BoxFuture<'_, Result<Option<Vec<Trajectory>>>> {
-        Box::pin(async move {
-            // `self` holds a sender: the channel never closes.
-            Ok(self.rx.lock().await.recv().await)
-        })
+        Box::pin(async move { Ok(self.rx.lock().await.recv().await) })
     }
 }
 
