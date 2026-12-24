@@ -1,0 +1,1354 @@
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌*◌, ◌/◌, ◌%◌
+from native.Nat use
+    div-add-mod, div-add-mod', mod-lt, le-div_iff_mul-le, div-lt_iff_lt-mul, div-mul-le_self, mul-le-mul_right, suc-mul,
+    mul-add-div_right, div-eq_of_lt
+from native.Bool use eqb, ltb, eqb-eq-true_iff, eqb-eq-false_iff, ltb-eq-true_iff, ltb-eq-false_iff
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, subst
+from std.Logic use ◌≢◌
+from archon.Kv use
+    upd-same, upd-other, Alloc, Inv, alloc, retain, release, cnt, upd, OnSome, length, sum_below, find_below, find_below-none,
+    find_below-some, cnt-append, length-append, sum-upd, sum-ext, inv_alloc,
+    new, inv_new, retain_at, release_at, park, park-refs, inv_retain_at, inv_release_at
+
+pub nth : List ℕ → ℕ → ℕ
+nth [] i = 0
+nth (x ∷ l) zero = x
+nth (x ∷ l) (suc i) = nth l i
+
+pub take : ℕ → List ℕ → List ℕ
+take zero l = []
+take (suc k) [] = []
+take (suc k) (x ∷ l) = x ∷ take k l
+
+pub drop : ℕ → List ℕ → List ℕ
+drop zero l = l
+drop (suc k) [] = []
+drop (suc k) (x ∷ l) = drop k l
+
+pub rev : List ℕ → List ℕ
+rev [] = []
+rev (x ∷ l) = rev l ++ [ x ]
+
+cnt-rev : (c : ℕ) (l : List ℕ) → cnt c (rev l) ≡ cnt c l
+unfolding rev cnt
+cnt-rev c [] = refl
+cnt-rev c (x ∷ l) = grind_qf (cnt-rev c l, cnt-append c (rev l) [ x ], eqb-eq-true_iff c x, eqb-eq-false_iff c x)
+
+cnt-take-drop : (c k : ℕ) (l : List ℕ) → cnt c (take k l) + cnt c (drop k l) ≡ cnt c l
+unfolding take drop cnt
+cnt-take-drop c zero l = omega
+cnt-take-drop c (suc k) [] = refl
+cnt-take-drop c (suc k) (x ∷ l) = grind_qf (cnt-take-drop c k l)
+
+take-append : (l m : List ℕ) → take (length l) (l ++ m) ≡ l
+unfolding take length
+take-append [] m = refl
+take-append (x ∷ l) m = grind_qf (take-append l m)
+
+drop-append : (l m : List ℕ) → drop (length l) (l ++ m) ≡ m
+unfolding drop length
+drop-append [] m = refl
+drop-append (x ∷ l) m = drop-append l m
+
+length-take : (k : ℕ) (l : List ℕ) → k ≤ length l → length (take k l) ≡ k
+unfolding take length
+length-take zero l h = refl
+length-take (suc k) [] h = omega
+length-take (suc k) (x ∷ l) h = grind_qf (length-take k l (grind_qf h))
+
+nth-append : (l m : List ℕ) (i : ℕ) → i < length l → nth (l ++ m) i ≡ nth l i
+unfolding nth length
+nth-append [] m i h = omega
+nth-append (x ∷ l) m zero h = refl
+nth-append (x ∷ l) m (suc i) h = nth-append l m i (grind_qf h)
+
+nth-take : (k : ℕ) (l : List ℕ) (i : ℕ) → i < k → nth (take k l) i ≡ nth l i
+unfolding nth take
+nth-take zero l i h = omega
+nth-take (suc k) [] i h = refl
+nth-take (suc k) (x ∷ l) zero h = refl
+nth-take (suc k) (x ∷ l) (suc i) h = nth-take k l i (grind_qf h)
+
+cnt-nth : (l : List ℕ) (i : ℕ) → i < length l → 0 < cnt (nth l i) l
+unfolding nth length cnt
+cnt-nth [] i h = omega
+cnt-nth (x ∷ l) zero h = grind_qf (eqb-eq-true_iff x x)
+cnt-nth (x ∷ l) (suc i) h = grind_qf (cnt-nth l i (grind_qf h), eqb-eq-true_iff (nth l i) x, eqb-eq-false_iff (nth l i) x)
+
+nth-unique : (l : List ℕ) (i j : ℕ) → i < length l → j < length l → nth l i ≡ nth l j → cnt (nth l i) l ≡ 1 → i ≡ j
+unfolding nth length cnt
+nth-unique [] i j hi hj e c = omega
+nth-unique (x ∷ l) zero zero hi hj e c = refl
+nth-unique (x ∷ l) zero (suc j) hi hj e c =
+    grind_qf (cnt-nth l j (grind_qf hj), eqb-eq-true_iff x x)
+nth-unique (x ∷ l) (suc i) zero hi hj e c =
+    grind_qf (cnt-nth l i (grind_qf hi), eqb-eq-true_iff (nth l i) (nth l i))
+nth-unique (x ∷ l) (suc i) (suc j) hi hj e c =
+    grind_qf (nth-unique l i j (grind_qf hi) (grind_qf hj) e
+        (grind_qf (cnt-nth l i (grind_qf hi), eqb-eq-true_iff (nth l i) x, eqb-eq-false_iff (nth l i) x)))
+
+pub blocks_for : ℕ → ℕ → ℕ
+blocks_for bs x = (x + bs - 1) / bs
+
+bf-bounds : (bs x : ℕ) → 0 < bs → (x ≤ blocks_for bs x * bs) × (blocks_for bs x * bs < x + bs)
+unfolding blocks_for
+bf-bounds bs x h = grind_qf (div-add-mod' (x + bs - 1) bs, mod-lt (x + bs - 1) h)
+
+div-mono : (bs a c : ℕ) → 0 < bs → a ≤ c → a / bs ≤ c / bs
+div-mono bs a c h e = (le-div_iff_mul-le h).1 (grind_qf (div-mul-le_self a bs))
+
+bf-mono : (bs x y : ℕ) → 0 < bs → x ≤ y → blocks_for bs x ≤ blocks_for bs y
+unfolding blocks_for
+bf-mono bs x y h e = div-mono bs (x + bs - 1) (y + bs - 1) h (grind_qf e)
+
+below : (bs q l : ℕ) → 0 < bs → q < l * bs → q / bs < l
+below bs q l h e = (div-lt_iff_lt-mul h).1 e
+
+same-pos : (bs q1 q2 : ℕ) → q1 / bs ≡ q2 / bs → q1 % bs ≡ q2 % bs → q1 ≡ q2
+same-pos bs q1 q2 e f = grind_qf (div-add-mod q1 bs, div-add-mod q2 bs)
+
+tail-only : (bs len l i : ℕ) → 0 < bs → l ≡ blocks_for bs len → len / bs ≤ i → i < l → i ≡ len / bs
+tail-only bs len l i h e lo hi =
+    let up = bf-bounds bs len h in
+    let si : suc i ≤ l = grind_qf hi in
+    let m = mul-le-mul_right bs si in
+    let ib : i * bs ≤ len = grind_qf (up, m, suc-mul i bs, e) in
+    let le = (le-div_iff_mul-le h).1 ib in
+    grind_qf (lo, le)
+
+bf-mul : (bs k : ℕ) → 0 < bs → blocks_for bs (k * bs) ≡ k
+unfolding blocks_for
+bf-mul bs k h =
+    let lt : bs - 1 < bs = grind_qf h in
+    grind_qf (mul-add-div_right h k (bs - 1), div-eq_of_lt lt)
+
+pub record Seq : Type 0 where
+  pub blocks : List ℕ
+  pub len : ℕ
+
+pub empty : Seq
+empty = record { blocks = []; len = 0 }
+
+pub record Paged (R : Type 0) : Type 0 where
+  pub bs : ℕ
+  pub al : Alloc
+  pub next : ℕ
+  pub live : ℕ → Bool
+  pub seq : ℕ → Seq
+  pub pool : ℕ → ℕ → R
+
+pub record Dense (R : Type 0) : Type 0 where
+  pub next : ℕ
+  pub live : ℕ → Bool
+  pub len : ℕ → ℕ
+  pub hist : ℕ → ℕ → R
+
+pub inb : List (ℕ × ℕ) → ℕ → Bool
+inb [] t = false
+inb (e ∷ b) t = cond (eqb e.0 t) true (inb b t)
+
+pub pend : List (ℕ × ℕ) → ℕ → ℕ
+pend [] t = 0
+pend (e ∷ b) t = cond (eqb e.0 t) e.1 (pend b t)
+
+pub valid : (ℕ → Bool) → List (ℕ × ℕ) → Bool
+valid live [] = true
+valid live (e ∷ b) = cond (live e.0) (cond (ltb 0 e.1) (cond (inb b e.0) false (valid live b)) false) false
+
+pub accepts : (ℕ → Bool) → List (ℕ × ℕ) → Bool
+accepts live [] = false
+accepts live (e ∷ b) = valid live (e ∷ b)
+
+pub tail_ok : Alloc → ℕ → Bool
+tail_ok a x = cond (eqb (a.refs x) 1) (elim (a.hash x) [ none ↦ true | some k ↦ false ]) false
+
+pub release_all : List ℕ → Alloc → Option Alloc
+release_all [] a = some a
+release_all (x ∷ l) a = elim (release x a) [ none ↦ none | some a' ↦ release_all l a' ]
+
+mod _ {R : Type 0} where
+  pub new_paged : ℕ → ℕ → R → Paged R
+  new_paged bs n z = record { bs = bs; al = new n; next = 0; live = λ _. false; seq = λ _. empty; pool = λ _ _. z }
+
+  pub new_dense : R → Dense R
+  new_dense z = record { next = 0; live = λ _. false; len = λ _. 0; hist = λ _ _. z }
+
+  pub occ : Paged R → ℕ → ℕ
+  occ p x = sum_below p.next (λ t. cond (p.live t) (cnt x (p.seq t).blocks) 0)
+
+  pub read : Paged R → ℕ → ℕ → R
+  read p t q = p.pool (nth (p.seq t).blocks (q / p.bs)) (q % p.bs)
+
+  pub attach : Paged R → ℕ → ℕ → Alloc → Paged R
+  attach p s x a = record p { al = a; seq = upd p.seq s (record { blocks = (p.seq s).blocks ++ [ x ]; len = (p.seq s).len }) }
+
+  pub add_seq : Paged R → ℕ × Paged R
+  add_seq p = (p.next, record p { next = suc p.next; live = upd p.live p.next true; seq = upd p.seq p.next empty })
+
+  pub grow : ℕ → ℕ → Paged R → Option (Paged R)
+  grow s zero p = some p
+  grow s (suc g) p = elim (alloc p.al) [ none ↦ none | some r ↦ grow s g (attach p s r.0 r.1) ]
+
+  pub adopt : ℕ → List ℕ → Paged R → Option (Paged R)
+  adopt s [] p = some p
+  adopt s (x ∷ l) p = elim (retain x p.al) [ none ↦ none | some a ↦ adopt s l (attach p s x a) ]
+
+  pub release_tail : ℕ → ℕ → Paged R → Option (Paged R)
+  release_tail s keep p = elim (release_all (rev (drop keep (p.seq s).blocks)) p.al) [
+      none ↦ none
+    | some a ↦ some (record p { al = a; seq = upd p.seq s (record { blocks = take keep (p.seq s).blocks; len = (p.seq s).len }) }) ]
+
+  pub remove_seq : ℕ → Paged R → Option (Paged R)
+  remove_seq s p = cond (p.live s)
+      (elim (release_tail s 0 p) [ none ↦ none | some p1 ↦ some (record p1 { live = upd p1.live s false; seq = upd p1.seq s empty }) ])
+      none
+
+  pub set_len : Paged R → ℕ → ℕ → Paged R
+  set_len p t m = record p { seq = upd p.seq t (record { blocks = (p.seq t).blocks; len = m }) }
+
+  pub fork : ℕ → ℕ → Paged R → Option (ℕ × Paged R)
+  fork src m p = cond (p.live src)
+      (cond (ltb (p.seq src).len m) none
+        (cond (eqb (m % p.bs) 0)
+          (elim (adopt p.next (take (m / p.bs) (p.seq src).blocks) (add_seq p).1) [
+              none ↦ none
+            | some p1 ↦ some (p.next, set_len p1 p.next m) ])
+          none))
+      none
+
+  pub grown : Paged R → ℕ → ℕ → ℕ
+  grown p s n = blocks_for p.bs ((p.seq s).len + n) - length (p.seq s).blocks
+
+  pub guard : Paged R → ℕ → Bool
+  guard p s = cond (ltb ((p.seq s).len / p.bs) (length (p.seq s).blocks))
+      (tail_ok p.al (nth (p.seq s).blocks ((p.seq s).len / p.bs))) true
+
+  pub hit : Paged R → ℕ → ℕ → ℕ → ℕ → Bool
+  hit p s q x o = cond (eqb (nth (p.seq s).blocks (q / p.bs)) x) (eqb (q % p.bs) o) false
+
+  pub write : ℕ → ℕ → (ℕ → R) → Paged R → Paged R
+  write s n r p = record p { pool = λ x o.
+      elim (find_below n (λ j. hit p s ((p.seq s).len + j) x o)) [ none ↦ p.pool x o | some j ↦ r j ] }
+
+  pub begin1 : ℕ → ℕ → (ℕ → R) → Paged R → Option (Paged R)
+  begin1 s n r p = cond (guard p s) (elim (grow s (grown p s n) p) [ none ↦ none | some p1 ↦ some (write s n r p1) ]) none
+
+  pub begin_all : List (ℕ × ℕ) → (ℕ → ℕ → R) → Paged R → Option (Paged R)
+  begin_all [] rows p = some p
+  begin_all (e ∷ b) rows p = elim (begin1 e.0 e.1 (rows e.0) p) [ none ↦ none | some p1 ↦ begin_all b rows p1 ]
+
+  pub commit : List (ℕ × ℕ) → Paged R → Paged R
+  commit b p = record p { seq = λ t. record { blocks = (p.seq t).blocks; len = (p.seq t).len + pend b t } }
+
+  pub unwind : List (ℕ × ℕ) → Paged R → Paged R → Option (Paged R)
+  unwind [] p0 p = some p
+  unwind (e ∷ b) p0 p =
+      elim (release_tail e.0 (length (p.seq e.0).blocks - grown p0 e.0 e.1) p) [ none ↦ none | some p1 ↦ unwind b p0 p1 ]
+
+  pub step : List (ℕ × ℕ) → (ℕ → ℕ → R) → Bool → Paged R → Option (Paged R)
+  step b rows c p = cond (accepts p.live b)
+      (elim (begin_all b rows p) [ none ↦ none | some p1 ↦ cond c (some (commit b p1)) (unwind b p p1) ])
+      none
+
+  pub dadd : Dense R → ℕ × Dense R
+  dadd d = (d.next, record d { next = suc d.next; live = upd d.live d.next true; len = upd d.len d.next 0 })
+
+  pub dremove : ℕ → Dense R → Option (Dense R)
+  dremove s d = cond (d.live s) (some (record d { live = upd d.live s false; len = upd d.len s 0 })) none
+
+  pub dfork : ℕ → ℕ → Dense R → Option (ℕ × Dense R)
+  dfork src m d = cond (d.live src) (cond (ltb (d.len src) m) none
+      (some (d.next, record d { next = suc d.next; live = upd d.live d.next true; len = upd d.len d.next m;
+          hist = upd d.hist d.next (d.hist src) }))) none
+
+  pub dcommit : List (ℕ × ℕ) → (ℕ → ℕ → R) → Dense R → Dense R
+  dcommit b rows d = record d {
+      len = λ t. d.len t + pend b t;
+      hist = λ t q. cond (inb b t) (cond (ltb q (d.len t)) (d.hist t q) (rows t (q - d.len t))) (d.hist t q) }
+
+  pub dstep : List (ℕ × ℕ) → (ℕ → ℕ → R) → Bool → Dense R → Option (Dense R)
+  dstep b rows c d = cond (accepts d.live b) (some (cond c (dcommit b rows d) d)) none
+
+  pub record Core (p : Paged R) : Type 0 where
+    pub bs_pos : 0 < p.bs
+    pub alloc_inv : Inv p.al
+    pub refs : (x : ℕ) → p.al.refs x ≡ occ p x
+    pub dead : (t : ℕ) → p.next ≤ t → p.live t ≡ false
+    pub fits : (t : ℕ) → p.live t ≡ true → (p.seq t).len ≤ length (p.seq t).blocks * p.bs
+
+  pub record PInv (p : Paged R) : Type 0 where
+    pub core : Core p
+    pub shape : (t : ℕ) → p.live t ≡ true → length (p.seq t).blocks ≡ blocks_for p.bs (p.seq t).len
+
+  pub record Rel (d : Dense R) (p : Paged R) : Type 0 where
+    pub next : d.next ≡ p.next
+    pub live : (t : ℕ) → d.live t ≡ p.live t
+    pub len : (t : ℕ) → d.len t ≡ (p.seq t).len
+    pub rows : (t q : ℕ) → p.live t ≡ true → q < (p.seq t).len → read p t q ≡ d.hist t q
+
+sum-le : (n t : ℕ) (f : ℕ → ℕ) → t < n → f t ≤ sum_below n f
+unfolding sum_below
+sum-le zero t f h = omega
+sum-le (suc n) t f h = grind_qf (sum-le n t f)
+
+sum-two : (n s t : ℕ) (f : ℕ → ℕ) → s < n → t < n → s ≢ t → f s + f t ≤ sum_below n f
+unfolding sum_below
+sum-two zero s t f hs ht ne = omega
+sum-two (suc n) s t f hs ht ne = grind_qf (sum-two n s t f, sum-le n s f, sum-le n t f)
+
+mod _ {R : Type 0} where
+  live-below : (p : Paged R) → Core p → (t : ℕ) → p.live t ≡ true → t < p.next
+  live-below p c t h = grind_qf (c.dead t)
+
+  pub occ-upd : (p : Paged R) (s : ℕ) (v : Seq) (x : ℕ) → p.live s ≡ true → s < p.next
+      → occ (record p { seq = upd p.seq s v }) x + cnt x (p.seq s).blocks ≡ occ p x + cnt x v.blocks
+  unfolding occ upd
+  occ-upd p s v x hl hs =
+      let f : ℕ → ℕ = λ t. cond (p.live t) (cnt x (p.seq t).blocks) 0 in
+      let e = sum-ext p.next (λ t. cond (p.live t) (cnt x ((upd p.seq s v) t).blocks) 0) (upd f s (cnt x v.blocks))
+          (λ t ht. grind_qf (eqb-eq-true_iff t s, eqb-eq-false_iff t s)) in
+      grind_qf (e, sum-upd p.next s (cnt x v.blocks) f hs)
+
+  pub excl : (p : Paged R) → Core p → (s x : ℕ) → p.live s ≡ true → p.al.refs x ≡ 1 → 0 < cnt x (p.seq s).blocks
+      → (cnt x (p.seq s).blocks ≡ 1) × ((t : ℕ) → t ≢ s → p.live t ≡ true → cnt x (p.seq t).blocks ≡ 0)
+  unfolding occ
+  excl p c s x hs hr hc =
+      let f : ℕ → ℕ = λ t. cond (p.live t) (cnt x (p.seq t).blocks) 0 in
+      (grind_qf (c.refs x, sum-le p.next s f (live-below p c s hs)),
+       λ t ne ht. grind_qf (c.refs x, sum-two p.next s t f (live-below p c s hs) (live-below p c t ht) (λ q. ne (sym q))))
+
+pub alloc_refs : (a : Alloc) → Inv a
+    → OnSome (λ r. (a.refs r.0 ≡ 0) × ((c : ℕ) → r.1.refs c ≡ a.refs c + cond (eqb c r.0) 1 0) × Inv r.1) (alloc a)
+unfolding alloc OnSome upd cnt
+alloc_refs (record { size = n; free = x ∷ xs; refs = r; hash = h; evict = e }) i =
+    (grind_qf (i.part x, i.outside x, eqb-eq-true_iff x x),
+     λ c. grind_qf (eqb-eq-true_iff c x, eqb-eq-false_iff c x, i.part x, i.outside x),
+     inv_alloc (record { size = n; free = x ∷ xs; refs = r; hash = h; evict = e }) i)
+alloc_refs (record { size = n; free = []; refs = r; hash = h; evict = y ∷ ys }) i =
+    (grind_qf (i.part y, i.outside y, eqb-eq-true_iff y y),
+     λ c. grind_qf (eqb-eq-true_iff c y, eqb-eq-false_iff c y, i.part y, i.outside y),
+     inv_alloc (record { size = n; free = []; refs = r; hash = h; evict = y ∷ ys }) i)
+alloc_refs (record { size = n; free = []; refs = r; hash = h; evict = [] }) i = record {}
+
+pub retain_refs : (a : Alloc) → Inv a → (x : ℕ) → 0 < a.refs x
+    → (a' : Alloc) × (retain x a ≡ some a') × ((c : ℕ) → a'.refs c ≡ a.refs c + cond (eqb c x) 1 0) × Inv a'
+unfolding retain retain_at upd OnSome
+retain_refs a i x h = go (a.refs x) refl
+  where
+    go : (r : ℕ) → a.refs x ≡ r
+        → (a' : Alloc) × (retain_at x a r (cnt x a.evict) ≡ some a')
+          × ((c : ℕ) → a'.refs c ≡ a.refs c + cond (eqb c x) 1 0) × Inv a'
+    go zero e = absurd (grind_qf (h, e))
+    go (suc r) e =
+        let a' = record a { refs = upd a.refs x (suc (suc r)) } in
+        (a', refl, λ c. grind_qf (e, eqb-eq-true_iff c x, eqb-eq-false_iff c x),
+            inv_retain_at x a i (suc r) (cnt x a.evict) e refl)
+
+pub release_refs : (a : Alloc) → Inv a → (x : ℕ) → 0 < a.refs x
+    → (a' : Alloc) × (release x a ≡ some a') × ((c : ℕ) → a'.refs c + cond (eqb c x) 1 0 ≡ a.refs c) × Inv a'
+unfolding release release_at upd OnSome
+release_refs a i x h = go (a.refs x) refl
+  where
+    go : (r : ℕ) → a.refs x ≡ r
+        → (a' : Alloc) × (release_at x a r ≡ some a')
+          × ((c : ℕ) → a'.refs c + cond (eqb c x) 1 0 ≡ a.refs c) × Inv a'
+    go zero e = absurd (grind_qf (h, e))
+    go (suc zero) e =
+        let a0 = record a { refs = upd a.refs x 0 } in
+        (park x a0 (a.hash x), refl,
+            λ c. grind_qf (e, park-refs x a0 (a.hash x), eqb-eq-true_iff c x, eqb-eq-false_iff c x),
+            inv_release_at x a i (suc zero) e)
+    go (suc (suc r)) e =
+        (record a { refs = upd a.refs x (suc r) }, refl,
+            λ c. grind_qf (e, eqb-eq-true_iff c x, eqb-eq-false_iff c x),
+            inv_release_at x a i (suc (suc r)) e)
+
+pub release_all_refs : (l : List ℕ) (a : Alloc) → Inv a → ((c : ℕ) → cnt c l ≤ a.refs c)
+    → (a' : Alloc) × (release_all l a ≡ some a') × ((c : ℕ) → a'.refs c + cnt c l ≡ a.refs c) × Inv a'
+unfolding release_all cnt
+release_all_refs [] a i h = (a, refl, λ c. omega, i)
+release_all_refs (x ∷ l) a i h =
+    let r = release_refs a i x (grind_qf (h x, eqb-eq-true_iff x x)) in
+    let k = release_all_refs l r.0 r.3 (λ c. grind_qf (h c, r.2 c, eqb-eq-true_iff c x, eqb-eq-false_iff c x)) in
+    (k.0, rw r.1 k.1, λ c. grind_qf (k.2 c, r.2 c, eqb-eq-true_iff c x, eqb-eq-false_iff c x), k.3)
+
+pub onsome-map : {A : Type 0} {P Q : A → Type 0} (o : Option A) → ((a : A) → P a → Q a) → OnSome P o → OnSome Q o
+unfolding OnSome
+onsome-map none f h = record {}
+onsome-map (some a) f h = f a h
+
+mod _ {R : Type 0} where
+  pub record Grew (s : ℕ) (p p' : Paged R) (nw : List ℕ) : Type 0 where
+    pub blocks : (p'.seq s).blocks ≡ (p.seq s).blocks ++ nw
+    pub len : (p'.seq s).len ≡ (p.seq s).len
+    pub other : (t : ℕ) → t ≢ s → p'.seq t ≡ p.seq t
+    pub next : p'.next ≡ p.next
+    pub live : (t : ℕ) → p'.live t ≡ p.live t
+    pub pool : (x o : ℕ) → p'.pool x o ≡ p.pool x o
+    pub bs : p'.bs ≡ p.bs
+    pub refs : (c : ℕ) → p'.al.refs c ≡ p.al.refs c + cnt c nw
+    pub core : Core p'
+
+  pub core-attach : (p : Paged R) → Core p → (s x : ℕ) (a : Alloc) → p.live s ≡ true → Inv a
+      → ((c : ℕ) → a.refs c ≡ p.al.refs c + cond (eqb c x) 1 0) → Core (attach p s x a)
+  unfolding attach upd cnt occ
+  core-attach p c s x a hs ia ha =
+      let v : Seq = record { blocks = (p.seq s).blocks ++ [ x ]; len = (p.seq s).len } in
+      let lb = length-append (p.seq s).blocks [ x ] in
+      let le : length (p.seq s).blocks ≤ length ((p.seq s).blocks ++ [ x ]) = grind_qf lb in
+      let m = mul-le-mul_right p.bs le in
+      record {
+      bs_pos = c.bs_pos;
+      alloc_inv = ia;
+      refs = λ y. grind_qf (ha y, c.refs y, occ-upd p s v y hs (live-below p c s hs), cnt-append y (p.seq s).blocks [ x ],
+          eqb-eq-true_iff y x, eqb-eq-false_iff y x);
+      dead = c.dead;
+      fits = λ t ht. grind_qf (c.fits t ht, c.fits s hs, m, eqb-eq-true_iff t s, eqb-eq-false_iff t s) }
+
+  pub grew-attach : (p : Paged R) → Core p → (s x : ℕ) (a : Alloc) → p.live s ≡ true → Inv a
+      → ((c : ℕ) → a.refs c ≡ p.al.refs c + cond (eqb c x) 1 0) → Grew s p (attach p s x a) [ x ]
+  unfolding attach upd cnt
+  grew-attach p c s x a hs ia ha = record {
+      blocks = grind_qf (eqb-eq-true_iff s s);
+      len = grind_qf (eqb-eq-true_iff s s);
+      other = λ t ne. grind_qf (eqb-eq-false_iff t s);
+      next = refl;
+      live = λ t. refl;
+      pool = λ y o. refl;
+      bs = refl;
+      refs = λ y. grind_qf (ha y, eqb-eq-true_iff y x, eqb-eq-false_iff y x);
+      core = core-attach p c s x a hs ia ha }
+
+app-nil : (l : List ℕ) → l ++ [] ≡ l
+app-nil [] = refl
+app-nil (x ∷ l) = grind_qf (app-nil l)
+
+app-assoc : (l m k : List ℕ) → (l ++ m) ++ k ≡ l ++ (m ++ k)
+app-assoc [] m k = refl
+app-assoc (x ∷ l) m k = grind_qf (app-assoc l m k)
+
+mod _ {R : Type 0} where
+  pub grew-trans : (s : ℕ) (p p1 p2 : Paged R) (n1 n2 : List ℕ) → Grew s p p1 n1 → Grew s p1 p2 n2 → Grew s p p2 (n1 ++ n2)
+  grew-trans s p p1 p2 n1 n2 g h = record {
+      blocks = grind_qf (g.blocks, h.blocks, app-assoc (p.seq s).blocks n1 n2);
+      len = grind_qf (g.len, h.len);
+      other = λ t ne. grind_qf (g.other t ne, h.other t ne);
+      next = grind_qf (g.next, h.next);
+      live = λ t. grind_qf (g.live t, h.live t);
+      pool = λ y o. grind_qf (g.pool y o, h.pool y o);
+      bs = grind_qf (g.bs, h.bs);
+      refs = λ c. grind_qf (g.refs c, h.refs c, cnt-append c n1 n2);
+      core = h.core }
+
+  pub grew-refl : (s : ℕ) (p : Paged R) → Core p → Grew s p p []
+  unfolding cnt
+  grew-refl s p c = record {
+      blocks = sym (app-nil (p.seq s).blocks);
+      len = refl;
+      other = λ t ne. refl;
+      next = refl;
+      live = λ t. refl;
+      pool = λ y o. refl;
+      bs = refl;
+      refs = λ y. omega;
+      core = c }
+
+  pub grow_spec : (s g : ℕ) (p : Paged R) → Core p → p.live s ≡ true
+      → OnSome (λ p'. (nw : List ℕ) × Grew s p p' nw × (length nw ≡ g)
+          × ((c : ℕ) → 0 < cnt c nw → (p.al.refs c ≡ 0) × (p'.al.refs c ≡ 1))) (grow s g p)
+  unfolding grow OnSome length cnt
+  grow_spec s zero p c hs = ([], grew-refl s p c, refl, λ y h. absurd (grind_qf h))
+  grow_spec s (suc g) p c hs = go (alloc p.al) refl (λ q cq hq. grow_spec s g q cq hq)
+    where
+      go : (o : Option (ℕ × Alloc)) → alloc p.al ≡ o
+          → ((q : Paged R) → Core q → q.live s ≡ true → OnSome (λ p'. (nw : List ℕ) × Grew s q p' nw × (length nw ≡ g)
+              × ((c' : ℕ) → 0 < cnt c' nw → (q.al.refs c' ≡ 0) × (p'.al.refs c' ≡ 1))) (grow s g q))
+          → OnSome (λ p'. (nw : List ℕ) × Grew s p p' nw × (length nw ≡ suc g)
+              × ((c' : ℕ) → 0 < cnt c' nw → (p.al.refs c' ≡ 0) × (p'.al.refs c' ≡ 1)))
+            (elim o [ none ↦ none | some r ↦ grow s g (attach p s r.0 r.1) ])
+      go none e ih = record {}
+      go (some r) e ih =
+          let a = subst (λ o. OnSome (λ r'. (p.al.refs r'.0 ≡ 0) × ((c' : ℕ) → r'.1.refs c' ≡ p.al.refs c' + cond (eqb c' r'.0) 1 0)
+              × Inv r'.1) o) e (alloc_refs p.al c.alloc_inv) in
+          let g1 = grew-attach p c s r.0 r.1 hs a.2 a.1 in
+          onsome-map (grow s g (attach p s r.0 r.1))
+            (λ p' h. (r.0 ∷ h.0, grew-trans s p (attach p s r.0 r.1) p' [ r.0 ] h.0 g1 h.1, grind_qf h.2,
+                λ y hy. grind_qf (a.0, a.1 y, h.3 y, h.1.refs y, g1.refs y, eqb-eq-true_iff y r.0, eqb-eq-false_iff y r.0)))
+            (ih (attach p s r.0 r.1) g1.core (grind_qf (g1.live s, hs)))
+
+fb-none : (n : ℕ) (f : ℕ → Bool) → ((j : ℕ) → j < n → f j ≡ false) → find_below n f ≡ none
+unfolding find_below
+fb-none zero f h = refl
+fb-none (suc n) f h = grind_qf (fb-none n f (λ j hj. h j (grind_qf hj)), h n (grind_qf))
+
+fb-unique : (n : ℕ) (f : ℕ → Bool) (j0 : ℕ) → j0 < n → f j0 ≡ true → ((j : ℕ) → j < n → f j ≡ true → j ≡ j0)
+    → find_below n f ≡ some j0
+fb-unique n f j0 h0 e0 u = go (find_below n f) refl
+  where
+    go : (o : Option ℕ) → find_below n f ≡ o → find_below n f ≡ some j0
+    go none e = absurd (grind_qf (find_below-none n f e j0 h0, e0))
+    go (some j) e = let k = find_below-some n f j e in grind_qf (e, u j k.1 k.0)
+
+bool-false : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
+bool-false true h = absurd (h refl)
+bool-false false h = refl
+
+mod _ {R : Type 0} where
+  abbrev pub writable : Paged R → ℕ → Type 0
+  writable p s = (i : ℕ) → (p.seq s).len / p.bs ≤ i → i < length (p.seq s).blocks → p.al.refs (nth (p.seq s).blocks i) ≡ 1
+
+  key : (p : Paged R) → Core p → (s n j x o : ℕ) → p.live s ≡ true → writable p s
+      → (p.seq s).len + n ≤ length (p.seq s).blocks * p.bs → j < n → hit p s ((p.seq s).len + j) x o ≡ true
+      → (x ≡ nth (p.seq s).blocks (((p.seq s).len + j) / p.bs)) × (((p.seq s).len + j) % p.bs ≡ o)
+        × (((p.seq s).len + j) / p.bs < length (p.seq s).blocks) × (p.al.refs x ≡ 1)
+  unfolding hit
+  key p c s n j x o hs w hn hj e =
+      let ib = below p.bs ((p.seq s).len + j) (length (p.seq s).blocks) c.bs_pos (grind_qf (hn, hj)) in
+      let lo = div-mono p.bs (p.seq s).len ((p.seq s).len + j) c.bs_pos (grind_qf) in
+      let i = ((p.seq s).len + j) / p.bs in
+      let xe : x ≡ nth (p.seq s).blocks i = grind_qf (e, eqb-eq-true_iff (nth (p.seq s).blocks i) x,
+          eqb-eq-false_iff (nth (p.seq s).blocks i) x) in
+      (xe, grind_qf (e, xe, eqb-eq-true_iff (nth (p.seq s).blocks i) x, eqb-eq-true_iff (((p.seq s).len + j) % p.bs) o,
+          eqb-eq-false_iff (((p.seq s).len + j) % p.bs) o), ib, grind_qf (xe, w i lo ib))
+
+  write-target : (p : Paged R) → Core p → (s n q : ℕ) (r : ℕ → R) → p.live s ≡ true → writable p s
+      → (p.seq s).len + n ≤ length (p.seq s).blocks * p.bs → (p.seq s).len ≤ q → q < (p.seq s).len + n
+      → read (write s n r p) s q ≡ r (q - (p.seq s).len)
+  unfolding read write hit
+  write-target p c s n q r hs w hn lo hi =
+      let T = (p.seq s).blocks in
+      let L = (p.seq s).len in
+      let f : ℕ → Bool = λ j. hit p s (L + j) (nth T (q / p.bs)) (q % p.bs) in
+      let iq = below p.bs q (length T) c.bs_pos (grind_qf (hn, hi)) in
+      let e0 : f (q - L) ≡ true = grind_qf (lo, eqb-eq-true_iff (nth T (q / p.bs)) (nth T (q / p.bs)),
+          eqb-eq-true_iff (q % p.bs) (q % p.bs)) in
+      let u : (j : ℕ) → j < n → f j ≡ true → j ≡ q - L = λ j hj e.
+          let k = key p c s n j (nth T (q / p.bs)) (q % p.bs) hs w hn hj e in
+          let cx = excl p c s (nth T (q / p.bs)) hs k.3 (cnt-nth T (q / p.bs) iq) in
+          let ii = nth-unique T (q / p.bs) ((L + j) / p.bs) iq k.2 k.0 cx.0 in
+          grind_qf (same-pos p.bs q (L + j) ii (sym k.1)) in
+      grind_qf (fb-unique n f (q - L) (grind_qf (lo, hi)) e0 u)
+
+  write-own : (p : Paged R) → Core p → (s n q : ℕ) (r : ℕ → R) → p.live s ≡ true → writable p s
+      → (p.seq s).len + n ≤ length (p.seq s).blocks * p.bs → q < (p.seq s).len
+      → read (write s n r p) s q ≡ read p s q
+  unfolding read write
+  write-own p c s n q r hs w hn hq =
+      let T = (p.seq s).blocks in
+      let L = (p.seq s).len in
+      let f : ℕ → Bool = λ j. hit p s (L + j) (nth T (q / p.bs)) (q % p.bs) in
+      let iq = below p.bs q (length T) c.bs_pos (grind_qf (c.fits s hs, hq)) in
+      let no : (j : ℕ) → j < n → f j ≡ false = λ j hj. bool-false (f j) (λ e.
+          let k = key p c s n j (nth T (q / p.bs)) (q % p.bs) hs w hn hj e in
+          let cx = excl p c s (nth T (q / p.bs)) hs k.3 (cnt-nth T (q / p.bs) iq) in
+          let ii = nth-unique T (q / p.bs) ((L + j) / p.bs) iq k.2 k.0 cx.0 in
+          absurd (grind_qf (same-pos p.bs q (L + j) ii (sym k.1), hq))) in
+      grind_qf (fb-none n f no)
+
+  write-other : (p : Paged R) → Core p → (s n t q : ℕ) (r : ℕ → R) → p.live s ≡ true → writable p s
+      → (p.seq s).len + n ≤ length (p.seq s).blocks * p.bs → t ≢ s → p.live t ≡ true
+      → q / p.bs < length (p.seq t).blocks
+      → read (write s n r p) t q ≡ read p t q
+  unfolding read write
+  write-other p c s n t q r hs w hn ne ht iq =
+      let T = (p.seq s).blocks in
+      let L = (p.seq s).len in
+      let x = nth (p.seq t).blocks (q / p.bs) in
+      let f : ℕ → Bool = λ j. hit p s (L + j) x (q % p.bs) in
+      let no : (j : ℕ) → j < n → f j ≡ false = λ j hj. bool-false (f j) (λ e.
+          let k = key p c s n j x (q % p.bs) hs w hn hj e in
+          let cs = cnt-nth T ((L + j) / p.bs) k.2 in
+          let cx = excl p c s x hs k.3 (grind_qf (cs, k.0)) in
+          absurd (grind_qf (cx.1 t ne ht, cnt-nth (p.seq t).blocks (q / p.bs) iq))) in
+      grind_qf (fb-none n f no)
+
+by-eq : {P : Type 0} (t s : ℕ) → (t ≡ s → P) → (t ≢ s → P) → P
+by-eq {P} t s f g = go (eqb t s) refl
+  where
+    go : (b : Bool) → eqb t s ≡ b → P
+    go true e = f (grind_qf (e, eqb-eq-true_iff t s))
+    go false e = g (λ q. grind_qf (e, q, eqb-eq-true_iff t s, eqb-eq-false_iff t s))
+
+by-eq-lt : {P : Type 0} (i k : ℕ) → (i < k → P) → (k ≤ i → P) → P
+by-eq-lt {P} i k f g = go (ltb i k) refl
+  where
+    go : (b : Bool) → ltb i k ≡ b → P
+    go true e = f (grind_qf (e, ltb-eq-true_iff i k))
+    go false e = g (grind_qf (e, ltb-eq-false_iff i k))
+
+zero-or : (k : ℕ) → (0 < k → ⊥) → k ≡ 0
+zero-or zero h = refl
+zero-or (suc k) h = absurd (h (grind_qf))
+
+nth-append-right : (l m : List ℕ) (i : ℕ) → length l ≤ i → nth (l ++ m) i ≡ nth m (i - length l)
+unfolding nth length
+nth-append-right [] m i h = grind_qf
+nth-append-right (x ∷ l) m zero h = absurd (grind_qf h)
+nth-append-right (x ∷ l) m (suc i) h = grind_qf (nth-append-right l m i (grind_qf h))
+
+pend-out : (D : List (ℕ × ℕ)) (t : ℕ) → inb D t ≡ false → pend D t ≡ 0
+unfolding inb pend
+pend-out [] t h = refl
+pend-out (e ∷ D) t h = grind_qf (pend-out D t (grind_qf h), eqb-eq-true_iff e.0 t, eqb-eq-false_iff e.0 t)
+
+inb-snoc : (D : List (ℕ × ℕ)) (s n t : ℕ) → inb (D ++ [ (s, n) ]) t ≡ cond (eqb s t) true (inb D t)
+unfolding inb
+inb-snoc [] s n t = grind_qf
+inb-snoc (e ∷ D) s n t = grind_qf (inb-snoc D s n t)
+
+pend-snoc : (D : List (ℕ × ℕ)) (s n t : ℕ) → inb D s ≡ false → pend (D ++ [ (s, n) ]) t ≡ cond (eqb s t) n (pend D t)
+unfolding inb pend
+pend-snoc [] s n t h = grind_qf
+pend-snoc (e ∷ D) s n t h =
+    grind_qf (pend-snoc D s n t (grind_qf h), eqb-eq-true_iff e.0 t, eqb-eq-false_iff e.0 t, eqb-eq-true_iff e.0 s,
+        eqb-eq-true_iff s t)
+
+bapp-assoc : (l m k : List (ℕ × ℕ)) → (l ++ m) ++ k ≡ l ++ (m ++ k)
+bapp-assoc [] m k = refl
+bapp-assoc (x ∷ l) m k = grind_qf (bapp-assoc l m k)
+
+bapp-nil : (l : List (ℕ × ℕ)) → l ++ [] ≡ l
+bapp-nil [] = refl
+bapp-nil (x ∷ l) = grind_qf (bapp-nil l)
+
+mod _ {R : Type 0} where
+  core-write : (p : Paged R) (s n : ℕ) (r : ℕ → R) → Core p → Core (write s n r p)
+  unfolding write occ
+  core-write p s n r c = record { bs_pos = c.bs_pos; alloc_inv = c.alloc_inv; refs = c.refs; dead = c.dead; fits = c.fits }
+
+  grew-len : (s : ℕ) (p p' : Paged R) (nw : List ℕ) → Grew s p p' nw → (t : ℕ) → (p'.seq t).len ≡ (p.seq t).len
+  grew-len s p p' nw g t = by-eq t s (λ e. grind_qf (e, g.len)) (λ ne. grind_qf (g.other t ne))
+
+  grew-read : (s : ℕ) (p p' : Paged R) (nw : List ℕ) → Grew s p p' nw → (t q : ℕ)
+      → q / p.bs < length (p.seq t).blocks → read p' t q ≡ read p t q
+  unfolding read
+  grew-read s p p' nw g t q h = by-eq t s
+      (λ e. grind_qf (e, g.blocks, g.bs, g.pool (nth (p.seq t).blocks (q / p.bs)) (q % p.bs),
+          nth-append (p.seq s).blocks nw (q / p.bs) (grind_qf (e, h))))
+      (λ ne. grind_qf (g.other t ne, g.bs, g.pool (nth (p.seq t).blocks (q / p.bs)) (q % p.bs)))
+
+  writable-grow : (p p2 : Paged R) (s n : ℕ) (nw : List ℕ) → Core p → p.live s ≡ true → guard p s ≡ true
+      → length (p.seq s).blocks ≡ blocks_for p.bs (p.seq s).len → Grew s p p2 nw
+      → ((c : ℕ) → 0 < cnt c nw → (p.al.refs c ≡ 0) × (p2.al.refs c ≡ 1)) → writable p2 s
+  unfolding guard tail_ok
+  writable-grow p p2 s n nw c hs hg sh g fr i lo hi =
+      let T = (p.seq s).blocks in
+      let L = (p.seq s).len in
+      by-eq-lt i (length T)
+        (λ lt.
+          let ti = tail-only p.bs L (length T) i c.bs_pos sh (grind_qf (lo, g.len, g.bs)) lt in
+          let x = nth T i in
+          let r1 : p.al.refs x ≡ 1 = grind_qf (hg, ti, eqb-eq-true_iff (p.al.refs x) 1, eqb-eq-false_iff (p.al.refs x) 1,
+              ltb-eq-true_iff (L / p.bs) (length T), ltb-eq-false_iff (L / p.bs) (length T)) in
+          let z = zero-or (cnt x nw) (λ hc. grind_qf ((fr x hc).0, r1)) in
+          grind_qf (g.blocks, nth-append T nw i lt, g.refs x, z, r1))
+        (λ ge.
+          let j = i - length T in
+          let lj : j < length nw = grind_qf (hi, g.blocks, length-append T nw, ge) in
+          grind_qf (g.blocks, nth-append-right T nw i ge, (fr (nth nw j) (cnt-nth nw j lj)).1))
+
+  pub record Mid (d : Dense R) (rows : ℕ → ℕ → R) (p0 p : Paged R) (D : List (ℕ × ℕ)) : Type 0 where
+    pub core : Core p
+    pub next : p.next ≡ p0.next
+    pub live : (t : ℕ) → p.live t ≡ p0.live t
+    pub bs : p.bs ≡ p0.bs
+    pub len : (t : ℕ) → (p.seq t).len ≡ (p0.seq t).len
+    pub dlen : (t : ℕ) → d.len t ≡ (p0.seq t).len
+    pub same : (t : ℕ) → inb D t ≡ false → (p.seq t).blocks ≡ (p0.seq t).blocks
+    pub prefix : (t : ℕ) → take (length (p0.seq t).blocks) (p.seq t).blocks ≡ (p0.seq t).blocks
+    pub shape : (t : ℕ) → p.live t ≡ true → length (p.seq t).blocks ≡ blocks_for p.bs ((p.seq t).len + pend D t)
+    pub reads : (t q : ℕ) → p.live t ≡ true → q < (p.seq t).len + pend D t → read p t q ≡ (dcommit D rows d).hist t q
+
+  mid-step : (d : Dense R) (rows : ℕ → ℕ → R) (p0 p p2 : Paged R) (D : List (ℕ × ℕ)) (s n : ℕ) (nw : List ℕ)
+      → Mid d rows p0 p D → p.live s ≡ true → inb D s ≡ false → guard p s ≡ true
+      → Grew s p p2 nw → length nw ≡ grown p s n
+      → ((c : ℕ) → 0 < cnt c nw → (p.al.refs c ≡ 0) × (p2.al.refs c ≡ 1))
+      → Mid d rows p0 (write s n (rows s) p2) (D ++ [ (s, n) ])
+  unfolding grown dcommit write
+  mid-step d rows p0 p p2 D s n nw m hs hD hg g ln fr =
+      let c = m.core in
+      let T = (p.seq s).blocks in
+      let L = (p.seq s).len in
+      let p1 = write s n (rows s) p2 in
+      let pd0 = pend-out D s hD in
+      let shT : length T ≡ blocks_for p.bs L = grind_qf (m.shape s hs, pd0) in
+      let mono = bf-mono p.bs L (L + n) c.bs_pos (grind_qf) in
+      let lT2 : length (p2.seq s).blocks ≡ blocks_for p.bs (L + n) =
+          grind_qf (g.blocks, length-append T nw, ln, shT, mono) in
+      let bb = bf-bounds p.bs (L + n) c.bs_pos in
+      let hn : (p2.seq s).len + n ≤ length (p2.seq s).blocks * p2.bs = grind_qf (g.len, g.bs, lT2, bb) in
+      let hs2 : p2.live s ≡ true = grind_qf (g.live s, hs) in
+      let w = writable-grow p p2 s n nw c hs hg shT g fr in
+      let c2 = g.core in
+      let snd : (t : ℕ) → pend (D ++ [ (s, n) ]) t ≡ cond (eqb s t) n (pend D t) = λ t. pend-snoc D s n t hD in
+      let isn : (t : ℕ) → inb (D ++ [ (s, n) ]) t ≡ cond (eqb s t) true (inb D t) = λ t. inb-snoc D s n t in
+      record {
+      core = core-write p2 s n (rows s) c2;
+      next = grind_qf (g.next, m.next);
+      live = λ t. grind_qf (g.live t, m.live t);
+      bs = grind_qf (g.bs, m.bs);
+      len = λ t. grind_qf (grew-len s p p2 nw g t, m.len t);
+      dlen = m.dlen;
+      same = λ t h. by-eq t s
+          (λ e. absurd (grind_qf (e, h, isn t, eqb-eq-true_iff s t)))
+          (λ ne. grind_qf (g.other t ne, m.same t (grind_qf (h, isn t)), isn t));
+      prefix = λ t. by-eq t s
+          (λ e. grind_qf (e, g.blocks, m.same s hD, take-append (p0.seq s).blocks nw))
+          (λ ne. grind_qf (g.other t ne, m.prefix t));
+      shape = λ t ht. by-eq t s
+          (λ e. grind_qf (e, lT2, g.len, g.bs, snd t, eqb-eq-true_iff s t))
+          (λ ne. grind_qf (g.other t ne, g.bs, m.shape t (grind_qf (ht, g.live t)), snd t, eqb-eq-false_iff s t, ne));
+      reads = λ t q ht hq.
+          let htp : p.live t ≡ true = grind_qf (ht, g.live t) in
+          let dl : d.len t ≡ (p.seq t).len = grind_qf (m.dlen t, m.len t) in
+          by-eq t s
+          (λ e. by-eq-lt q L
+            (λ lt.
+              let iq = below p.bs q (length T) c.bs_pos (grind_qf (c.fits s hs, lt)) in
+              let w1 = write-own p2 c2 s n q (rows s) hs2 w hn (grind_qf (lt, g.len)) in
+              let w2 = grew-read s p p2 nw g s q iq in
+              let w3 = m.reads s q hs (grind_qf (lt, pd0)) in
+              grind_qf (e, w1, w2, w3, isn t, hD, eqb-eq-true_iff s t, ltb-eq-true_iff q (d.len t), dl,
+                  m.dlen s, m.len s))
+            (λ ge.
+              let w1 = write-target p2 c2 s n q (rows s) hs2 w hn (grind_qf (ge, g.len))
+                  (grind_qf (e, hq, g.len, snd t, eqb-eq-true_iff s t)) in
+              grind_qf (e, w1, isn t, g.len, eqb-eq-true_iff s t, ltb-eq-false_iff q (d.len t), dl, m.dlen s, m.len s)))
+          (λ ne.
+            let pe : pend (D ++ [ (s, n) ]) t ≡ pend D t = grind_qf (snd t, eqb-eq-false_iff s t, ne) in
+            let sh = m.shape t htp in
+            let bb2 = bf-bounds p.bs ((p.seq t).len + pend D t) c.bs_pos in
+            let iq = below p.bs q (length (p.seq t).blocks) c.bs_pos (grind_qf (sh, bb2, hq, pe, grew-len s p p2 nw g t)) in
+            let w1 = write-other p2 c2 s n t q (rows s) hs2 w hn ne (grind_qf (ht, g.live t))
+                (grind_qf (iq, g.other t ne, g.bs)) in
+            let w2 = grew-read s p p2 nw g t q iq in
+            let w3 = m.reads t q htp (grind_qf (hq, pe, grew-len s p p2 nw g t)) in
+            grind_qf (w1, w2, w3, isn t, eqb-eq-false_iff s t, ne)) }
+
+  mid-begin1 : (d : Dense R) (rows : ℕ → ℕ → R) (p0 p : Paged R) (D : List (ℕ × ℕ)) (s n : ℕ)
+      → Mid d rows p0 p D → p.live s ≡ true → inb D s ≡ false
+      → OnSome (λ p1. Mid d rows p0 p1 (D ++ [ (s, n) ])) (begin1 s n (rows s) p)
+  unfolding begin1 OnSome
+  mid-begin1 d rows p0 p D s n m hs hD = go (guard p s) refl
+    where
+      go2 : (o : Option (Paged R)) → grow s (grown p s n) p ≡ o → guard p s ≡ true
+          → OnSome (λ p1. Mid d rows p0 p1 (D ++ [ (s, n) ])) (elim o [ none ↦ none | some p2 ↦ some (write s n (rows s) p2) ])
+      go2 none e hg = record {}
+      go2 (some p2) e hg =
+          let h = subst (λ o. OnSome (λ p'. (nw : List ℕ) × Grew s p p' nw × (length nw ≡ grown p s n)
+              × ((c : ℕ) → 0 < cnt c nw → (p.al.refs c ≡ 0) × (p'.al.refs c ≡ 1))) o) e
+              (grow_spec s (grown p s n) p m.core hs) in
+          mid-step d rows p0 p p2 D s n h.0 m hs hD hg h.1 h.2 h.3
+      go : (b : Bool) → guard p s ≡ b
+          → OnSome (λ p1. Mid d rows p0 p1 (D ++ [ (s, n) ]))
+            (cond b (elim (grow s (grown p s n) p) [ none ↦ none | some p2 ↦ some (write s n (rows s) p2) ]) none)
+      go false e = record {}
+      go true e = go2 (grow s (grown p s n) p) refl e
+
+valid-live : (live : ℕ → Bool) (b : List (ℕ × ℕ)) (t : ℕ) → valid live b ≡ true → inb b t ≡ true → live t ≡ true
+unfolding valid inb
+valid-live live [] t v h = absurd (grind_qf h)
+valid-live live (e ∷ b) t v h =
+    grind_qf (valid-live live b t (grind_qf v) , eqb-eq-true_iff e.0 t, eqb-eq-false_iff e.0 t, v, h,
+        ltb-eq-true_iff 0 e.1, ltb-eq-false_iff 0 e.1)
+
+mod _ {R : Type 0} where
+  mid-begin_all : (d : Dense R) (rows : ℕ → ℕ → R) (p0 : Paged R) (b : List (ℕ × ℕ)) (p : Paged R) (D : List (ℕ × ℕ))
+      → Mid d rows p0 p D → valid p0.live b ≡ true → ((t : ℕ) → inb b t ≡ true → inb D t ≡ false)
+      → OnSome (λ p'. Mid d rows p0 p' (D ++ b)) (begin_all b rows p)
+  unfolding begin_all OnSome inb valid
+  mid-begin_all d rows p0 [] p D m v dj = subst (λ L. Mid d rows p0 p L) (sym (bapp-nil D)) m
+  mid-begin_all d rows p0 (e ∷ b) p D m v dj =
+      go (begin1 e.0 e.1 (rows e.0) p) refl (λ q mq vb djb. mid-begin_all d rows p0 b q (D ++ [ e ]) mq vb djb)
+    where
+      go : (o : Option (Paged R)) → begin1 e.0 e.1 (rows e.0) p ≡ o
+          → ((q : Paged R) → Mid d rows p0 q (D ++ [ e ]) → valid p0.live b ≡ true
+              → ((t : ℕ) → inb b t ≡ true → inb (D ++ [ e ]) t ≡ false)
+              → OnSome (λ p'. Mid d rows p0 p' ((D ++ [ e ]) ++ b)) (begin_all b rows q))
+          → OnSome (λ p'. Mid d rows p0 p' (D ++ (e ∷ b))) (elim o [ none ↦ none | some p1 ↦ begin_all b rows p1 ])
+      go none eo ih = record {}
+      go (some p1) eo ih =
+          let hs : p.live e.0 ≡ true = grind_qf (m.live e.0, valid-live p0.live (e ∷ b) e.0 v (grind_qf (eqb-eq-true_iff e.0 e.0))) in
+          let m1 = subst (λ o. OnSome (λ p1'. Mid d rows p0 p1' (D ++ [ (e.0, e.1) ])) o) eo
+              (mid-begin1 d rows p0 p D e.0 e.1 m hs (dj e.0 (grind_qf (eqb-eq-true_iff e.0 e.0)))) in
+          let vb : valid p0.live b ≡ true = grind_qf (v, ltb-eq-true_iff 0 e.1, ltb-eq-false_iff 0 e.1) in
+          let nb : inb b e.0 ≡ false = grind_qf (v, ltb-eq-true_iff 0 e.1, ltb-eq-false_iff 0 e.1) in
+          let djb : (t : ℕ) → inb b t ≡ true → inb (D ++ [ e ]) t ≡ false = λ t h.
+              grind_qf (inb-snoc D e.0 e.1 t, dj t (grind_qf (h, eqb-eq-true_iff e.0 t)), eqb-eq-true_iff e.0 t,
+                  eqb-eq-false_iff e.0 t, nb, h) in
+          onsome-map (begin_all b rows p1) (λ p' h. subst (λ L. Mid d rows p0 p' L) (bapp-assoc D [ e ] b) h)
+            (ih p1 m1 vb djb)
+
+take-length : (l : List ℕ) → take (length l) l ≡ l
+take-length l = grind_qf (take-append l [], app-nil l)
+
+mod _ {R : Type 0} where
+  mid-init : (d : Dense R) (rows : ℕ → ℕ → R) (p : Paged R) → PInv p → Rel d p → Mid d rows p p []
+  unfolding pend dcommit inb
+  mid-init d rows p i r = record {
+      core = i.core;
+      next = refl;
+      live = λ t. refl;
+      bs = refl;
+      len = λ t. refl;
+      dlen = r.len;
+      same = λ t h. refl;
+      prefix = λ t. take-length (p.seq t).blocks;
+      shape = λ t ht. grind_qf (i.shape t ht);
+      reads = λ t q ht hq. r.rows t q ht (grind_qf hq) }
+
+  commit-sim : (d : Dense R) (rows : ℕ → ℕ → R) (p0 p : Paged R) (b : List (ℕ × ℕ)) → Rel d p0 → Mid d rows p0 p b
+      → PInv (commit b p) × Rel (dcommit b rows d) (commit b p)
+  unfolding commit dcommit read occ
+  commit-sim d rows p0 p b r m =
+      let c = m.core in
+      (record {
+          core = record {
+              bs_pos = c.bs_pos;
+              alloc_inv = c.alloc_inv;
+              refs = c.refs;
+              dead = c.dead;
+              fits = λ t ht. grind_qf (m.shape t ht, bf-bounds p.bs ((p.seq t).len + pend b t) c.bs_pos) };
+          shape = m.shape },
+       record {
+          next = grind_qf (r.next, m.next);
+          live = λ t. grind_qf (r.live t, m.live t);
+          len = λ t. grind_qf (m.dlen t, m.len t);
+          rows = m.reads })
+
+  pub record Undo (p0 p : Paged R) (b : List (ℕ × ℕ)) : Type 0 where
+    pub core : Core p
+    pub next : p.next ≡ p0.next
+    pub live : (t : ℕ) → p.live t ≡ p0.live t
+    pub bs : p.bs ≡ p0.bs
+    pub len : (t : ℕ) → (p.seq t).len ≡ (p0.seq t).len
+    pub same : (t : ℕ) → inb b t ≡ false → (p.seq t).blocks ≡ (p0.seq t).blocks
+    pub prefix : (t : ℕ) → take (length (p0.seq t).blocks) (p.seq t).blocks ≡ (p0.seq t).blocks
+    pub shape : (t : ℕ) → inb b t ≡ true → length (p.seq t).blocks ≡ blocks_for p.bs ((p.seq t).len + pend b t)
+    pub reads : (t q : ℕ) → p0.live t ≡ true → q < (p0.seq t).len → read p t q ≡ read p0 t q
+
+  undo-from-mid : (d : Dense R) (rows : ℕ → ℕ → R) (p0 p : Paged R) (b : List (ℕ × ℕ)) → Rel d p0
+      → valid p0.live b ≡ true → Mid d rows p0 p b → Undo p0 p b
+  unfolding dcommit
+  undo-from-mid d rows p0 p b r v m = record {
+      core = m.core;
+      next = m.next;
+      live = m.live;
+      bs = m.bs;
+      len = m.len;
+      same = m.same;
+      prefix = m.prefix;
+      shape = λ t h. m.shape t (grind_qf (m.live t, valid-live p0.live b t v h));
+      reads = λ t q ht hq. grind_qf (m.reads t q (grind_qf (m.live t, ht)) (grind_qf (hq, m.len t)), r.rows t q ht hq,
+          m.dlen t, ltb-eq-true_iff q (d.len t)) }
+
+  occ-ge : (p : Paged R) → Core p → (s c : ℕ) → p.live s ≡ true → cnt c (p.seq s).blocks ≤ p.al.refs c
+  unfolding occ
+  occ-ge p k s c hs = grind_qf (k.refs c,
+      sum-le p.next s (λ t. cond (p.live t) (cnt c (p.seq t).blocks) 0) (live-below p k s hs))
+
+  undo-step : (p0 p : Paged R) (e : ℕ × ℕ) (b : List (ℕ × ℕ)) → PInv p0 → Undo p0 p (e ∷ b)
+      → valid p0.live (e ∷ b) ≡ true
+      → (p1 : Paged R) × (release_tail e.0 (length (p.seq e.0).blocks - grown p0 e.0 e.1) p ≡ some p1) × Undo p0 p1 b
+  unfolding release_tail grown upd read inb pend valid occ
+  undo-step p0 p e b i u v =
+      let s = e.0 in
+      let n = e.1 in
+      let c = u.core in
+      let T = (p.seq s).blocks in
+      let T0 = (p0.seq s).blocks in
+      let L = (p.seq s).len in
+      let hs0 : p0.live s ≡ true = valid-live p0.live (e ∷ b) s v (grind_qf (eqb-eq-true_iff s s)) in
+      let hs : p.live s ≡ true = grind_qf (u.live s, hs0) in
+      let nb : inb b s ≡ false = grind_qf (v, ltb-eq-true_iff 0 n, ltb-eq-false_iff 0 n) in
+      let sh0 = i.shape s hs0 in
+      let shs = u.shape s (grind_qf (eqb-eq-true_iff s s)) in
+      let mono = bf-mono p0.bs (p0.seq s).len ((p0.seq s).len + n) i.core.bs_pos (grind_qf) in
+      let keq : length T - grown p0 s n ≡ length T0 =
+          grind_qf (sh0, shs, mono, u.len s, u.bs, eqb-eq-true_iff s s) in
+      let kle : length T0 ≤ length T = grind_qf (sh0, shs, mono, u.len s, u.bs, eqb-eq-true_iff s s) in
+      let keep = length T - grown p0 s n in
+      let tk : take keep T ≡ T0 = grind_qf (keq, u.prefix s) in
+      let k = release_all_refs (rev (drop keep T)) p.al c.alloc_inv
+          (λ y. grind_qf (cnt-rev y (drop keep T), cnt-take-drop y keep T, occ-ge p c s y hs)) in
+      let v1 : Seq = record { blocks = take keep T; len = L } in
+      let p1 : Paged R = record p { al = k.0; seq = upd p.seq s v1 } in
+      let oc : (y : ℕ) → occ p1 y + cnt y T ≡ occ p y + cnt y (take keep T) =
+          λ y. occ-upd p s v1 y hs (live-below p c s hs) in
+      let c1 : Core p1 = record {
+          bs_pos = c.bs_pos;
+          alloc_inv = k.3;
+          refs = λ y. grind_qf (oc y, k.2 y, c.refs y, cnt-rev y (drop keep T), cnt-take-drop y keep T);
+          dead = c.dead;
+          fits = λ t ht. by-eq t s
+              (λ et. grind_qf (et, tk, i.core.fits s hs0, u.len s, u.bs, eqb-eq-true_iff t s))
+              (λ ne. grind_qf (c.fits t ht, eqb-eq-false_iff t s, ne)) } in
+      (p1, rw k.1 refl, record {
+          core = c1;
+          next = u.next;
+          live = u.live;
+          bs = u.bs;
+          len = λ t. grind_qf (u.len t, u.len s, eqb-eq-true_iff t s, eqb-eq-false_iff t s);
+          same = λ t h. by-eq t s
+              (λ et. grind_qf (et, tk, eqb-eq-true_iff t s))
+              (λ ne. grind_qf (u.same t (grind_qf (h, eqb-eq-false_iff s t, ne)), eqb-eq-false_iff t s, ne));
+          prefix = λ t. by-eq t s
+              (λ et. grind_qf (et, tk, take-length T0, eqb-eq-true_iff t s))
+              (λ ne. grind_qf (u.prefix t, eqb-eq-false_iff t s, ne));
+          shape = λ t h. by-eq t s
+              (λ et. absurd (grind_qf (et, h, nb)))
+              (λ ne. grind_qf (u.shape t (grind_qf (h, eqb-eq-false_iff s t, ne)), eqb-eq-false_iff t s,
+                  eqb-eq-false_iff s t, ne));
+          reads = λ t q ht hq. by-eq t s
+              (λ et.
+                  let iq = below p0.bs q (length T0) i.core.bs_pos (grind_qf (et, hq, i.core.fits s hs0)) in
+                  grind_qf (et, u.reads s q hs0 (grind_qf (et, hq)), nth-take keep T (q / p.bs) (grind_qf (iq, keq, u.bs)),
+                      eqb-eq-true_iff t s))
+              (λ ne. grind_qf (u.reads t q ht hq, eqb-eq-false_iff t s, ne)) })
+
+  unwind-spec : (p0 : Paged R) → PInv p0 → (b : List (ℕ × ℕ)) (p : Paged R) → Undo p0 p b → valid p0.live b ≡ true
+      → (p2 : Paged R) × (unwind b p0 p ≡ some p2) × Undo p0 p2 []
+  unfolding unwind valid
+  unwind-spec p0 i [] p u v = (p, refl, u)
+  unwind-spec p0 i (e ∷ b) p u v =
+      let st = undo-step p0 p e b i u v in
+      let ih = unwind-spec p0 i b st.0 st.2 (grind_qf (v, ltb-eq-true_iff 0 e.1, ltb-eq-false_iff 0 e.1)) in
+      (ih.0, rw st.1 ih.1, ih.2)
+
+  pub record Restored (p p' : Paged R) : Type 0 where
+    pub next : p'.next ≡ p.next
+    pub live : (t : ℕ) → p'.live t ≡ p.live t
+    pub blocks : (t : ℕ) → (p'.seq t).blocks ≡ (p.seq t).blocks
+    pub len : (t : ℕ) → (p'.seq t).len ≡ (p.seq t).len
+    pub refs : (c : ℕ) → p'.al.refs c ≡ p.al.refs c
+    pub reads : (t q : ℕ) → p.live t ≡ true → q < (p.seq t).len → read p' t q ≡ read p t q
+
+  restored : (d : Dense R) (p p2 : Paged R) → PInv p → Rel d p → Undo p p2 [] → Restored p p2 × PInv p2 × Rel d p2
+  unfolding inb occ pend
+  restored d p p2 i r u =
+      let oc : (c : ℕ) → occ p2 c ≡ occ p c = λ c. grind_qf (u.next, sum-ext p.next
+          (λ t. cond (p2.live t) (cnt c (p2.seq t).blocks) 0) (λ t. cond (p.live t) (cnt c (p.seq t).blocks) 0)
+          (λ t ht. grind_qf (u.live t, u.same t refl))) in
+      (record {
+          next = u.next;
+          live = u.live;
+          blocks = λ t. u.same t refl;
+          len = u.len;
+          refs = λ c. grind_qf (u.core.refs c, oc c, i.core.refs c);
+          reads = u.reads },
+       record {
+          core = u.core;
+          shape = λ t ht. grind_qf (i.shape t (grind_qf (ht, u.live t)), u.same t refl, u.len t, u.bs) },
+       record {
+          next = grind_qf (r.next, u.next);
+          live = λ t. grind_qf (r.live t, u.live t);
+          len = λ t. grind_qf (r.len t, u.len t);
+          rows = λ t q ht hq. grind_qf (u.reads t q (grind_qf (ht, u.live t)) (grind_qf (hq, u.len t)),
+              r.rows t q (grind_qf (ht, u.live t)) (grind_qf (hq, u.len t))) })
+
+valid-ext : (f g : ℕ → Bool) (b : List (ℕ × ℕ)) → ((t : ℕ) → f t ≡ g t) → valid f b ≡ valid g b
+unfolding valid
+valid-ext f g [] h = refl
+valid-ext f g (e ∷ b) h = grind_qf (h e.0, valid-ext f g b h)
+
+accepts-ext : (f g : ℕ → Bool) (b : List (ℕ × ℕ)) → ((t : ℕ) → f t ≡ g t) → accepts f b ≡ accepts g b
+unfolding accepts
+accepts-ext f g [] h = refl
+accepts-ext f g (e ∷ b) h = valid-ext f g (e ∷ b) h
+
+accepts-valid : (f : ℕ → Bool) (b : List (ℕ × ℕ)) → accepts f b ≡ true → valid f b ≡ true
+unfolding accepts
+accepts-valid f [] h = absurd (grind_qf h)
+accepts-valid f (e ∷ b) h = h
+
+mod _ {R : Type 0} where
+  pub Sim : (Paged R → Dense R → Type 0) → Option (Paged R) → Option (Dense R) → Type 0
+  Sim P o od = OnSome (λ p'. (d' : Dense R) × (od ≡ some d') × P p' d') o
+
+  dstep-eq : (b : List (ℕ × ℕ)) (rows : ℕ → ℕ → R) (c : Bool) (d : Dense R) → accepts d.live b ≡ true
+      → dstep b rows c d ≡ some (cond c (dcommit b rows d) d)
+  unfolding dstep
+  dstep-eq b rows c d h = grind_qf h
+
+  pub sim_step : (b : List (ℕ × ℕ)) (rows : ℕ → ℕ → R) (c : Bool) (p : Paged R) (d : Dense R) → PInv p → Rel d p
+      → Sim (λ q e. PInv q × Rel e q) (step b rows c p) (dstep b rows c d)
+  unfolding step Sim OnSome inb
+  sim_step b rows c p d i r = go (accepts p.live b) refl
+    where
+      ad : accepts d.live b ≡ accepts p.live b
+      ad = accepts-ext d.live p.live b r.live
+      go2 : (o : Option (Paged R)) → begin_all b rows p ≡ o → accepts p.live b ≡ true → (c' : Bool)
+          → OnSome (λ p'. (d' : Dense R) × (dstep b rows c' d ≡ some d') × (PInv p' × Rel d' p'))
+            (elim o [ none ↦ none | some p1 ↦ cond c' (some (commit b p1)) (unwind b p p1) ])
+      go2 none e ha c' = record {}
+      go2 (some p1) e ha true =
+          let v = accepts-valid p.live b ha in
+          let m = subst (λ o. OnSome (λ q. Mid d rows p q b) o) e
+              (mid-begin_all d rows p b p [] (mid-init d rows p i r) v (λ t h. refl)) in
+          let cs = commit-sim d rows p p1 b r m in
+          (dcommit b rows d, dstep-eq b rows true d (grind_qf (ad, ha)), (cs.0, cs.1))
+      go2 (some p1) e ha false =
+          let v = accepts-valid p.live b ha in
+          let m = subst (λ o. OnSome (λ q. Mid d rows p q b) o) e
+              (mid-begin_all d rows p b p [] (mid-init d rows p i r) v (λ t h. refl)) in
+          let un = unwind-spec p i b p1 (undo-from-mid d rows p p1 b r v m) v in
+          let rs = restored d p un.0 i r un.2 in
+          rw un.1 (d, dstep-eq b rows false d (grind_qf (ad, ha)), (rs.1, rs.2))
+      go : (a : Bool) → accepts p.live b ≡ a
+          → OnSome (λ p'. (d' : Dense R) × (dstep b rows c d ≡ some d') × (PInv p' × Rel d' p'))
+            (cond a (elim (begin_all b rows p) [ none ↦ none | some p1 ↦ cond c (some (commit b p1)) (unwind b p p1) ]) none)
+      go false e = record {}
+      go true e = go2 (begin_all b rows p) refl e c
+
+  pub abort_restores : (b : List (ℕ × ℕ)) (rows : ℕ → ℕ → R) (p : Paged R) (d : Dense R) → PInv p → Rel d p
+      → OnSome (λ p'. Restored p p' × PInv p') (step b rows false p)
+  unfolding step OnSome inb
+  abort_restores b rows p d i r = go (accepts p.live b) refl
+    where
+      go2 : (o : Option (Paged R)) → begin_all b rows p ≡ o → accepts p.live b ≡ true
+          → OnSome (λ p'. Restored p p' × PInv p') (elim o [ none ↦ none | some p1 ↦ cond false (some (commit b p1)) (unwind b p p1) ])
+      go2 none e ha = record {}
+      go2 (some p1) e ha =
+          let v = accepts-valid p.live b ha in
+          let m = subst (λ o. OnSome (λ q. Mid d rows p q b) o) e
+              (mid-begin_all d rows p b p [] (mid-init d rows p i r) v (λ t h. refl)) in
+          let un = unwind-spec p i b p1 (undo-from-mid d rows p p1 b r v m) v in
+          let rs = restored d p un.0 i r un.2 in
+          rw un.1 (rs.0, rs.1)
+      go : (a : Bool) → accepts p.live b ≡ a
+          → OnSome (λ p'. Restored p p' × PInv p')
+            (cond a (elim (begin_all b rows p) [ none ↦ none | some p1 ↦ cond false (some (commit b p1)) (unwind b p p1) ]) none)
+      go false e = record {}
+      go true e = go2 (begin_all b rows p) refl e
+
+  pub dense_abort : (b : List (ℕ × ℕ)) (rows : ℕ → ℕ → R) (d : Dense R) → accepts d.live b ≡ true → dstep b rows false d ≡ some d
+  unfolding dstep
+  dense_abort b rows d h = grind_qf h
+
+bf-zero : (bs : ℕ) → 0 < bs → blocks_for bs 0 ≡ 0
+unfolding blocks_for
+bf-zero bs h = let lt : bs - 1 < bs = grind_qf h in grind_qf (div-eq_of_lt lt)
+
+mod _ {R : Type 0} where
+  pub sim_add : (p : Paged R) (d : Dense R) → PInv p → Rel d p
+      → ((add_seq p).0 ≡ (dadd d).0) × PInv (add_seq p).1 × Rel (dadd d).1 (add_seq p).1
+  unfolding add_seq dadd occ read cnt length sum_below empty
+  sim_add p d i r =
+      let c = i.core in
+      let n = p.next in
+      let p1 : Paged R = record p { next = suc n; live = upd p.live n true; seq = upd p.seq n empty } in
+      let d1 : Dense R = record d { next = suc d.next; live = upd d.live d.next true; len = upd d.len d.next 0 } in
+      let ls = upd-same p.live n true in
+      let ss = upd-same p.seq n empty in
+      let lo : (t : ℕ) → t ≢ n → upd p.live n true t ≡ p.live t = λ t ne. upd-other p.live n true t ne in
+      let so : (t : ℕ) → t ≢ n → upd p.seq n empty t ≡ p.seq t = λ t ne. upd-other p.seq n empty t ne in
+      let oc : (x : ℕ) → occ p1 x ≡ occ p x = λ x. grind_qf (sum-ext n
+          (λ t. cond (upd p.live n true t) (cnt x ((upd p.seq n empty) t).blocks) 0)
+          (λ t. cond (p.live t) (cnt x (p.seq t).blocks) 0)
+          (λ t ht. grind_qf (lo t (λ e. grind_qf (e, ht)), so t (λ e. grind_qf (e, ht)))), ls, ss) in
+      let pi : PInv p1 = record {
+          core = record {
+              bs_pos = c.bs_pos;
+              alloc_inv = c.alloc_inv;
+              refs = λ x. grind_qf (c.refs x, oc x);
+              dead = λ t ht. grind_qf (c.dead t (grind_qf ht), lo t (λ e. grind_qf (e, ht)));
+              fits = λ t ht. by-eq t n (λ e. grind_qf (e, ss)) (λ ne. grind_qf (c.fits t (grind_qf (ht, lo t ne)), so t ne)) };
+          shape = λ t ht. by-eq t n (λ e. grind_qf (e, ss, bf-zero p.bs c.bs_pos))
+              (λ ne. grind_qf (i.shape t (grind_qf (ht, lo t ne)), so t ne)) } in
+      let rl : Rel d1 p1 = record {
+          next = grind_qf r.next;
+          live = λ t. by-eq t n (λ e. grind_qf (e, ls, r.next, upd-same d.live d.next true))
+              (λ ne. grind_qf (lo t ne, r.live t, r.next, upd-other d.live d.next true t (λ e. ne (grind_qf (e, r.next)))));
+          len = λ t. by-eq t n (λ e. grind_qf (e, ss, r.next, upd-same d.len d.next 0))
+              (λ ne. grind_qf (so t ne, r.len t, r.next, upd-other d.len d.next 0 t (λ e. ne (grind_qf (e, r.next)))));
+          rows = λ t q ht hq. by-eq t n (λ e. absurd (grind_qf (e, ss, hq)))
+              (λ ne. grind_qf (r.rows t q (grind_qf (ht, lo t ne)) (grind_qf (hq, so t ne)), so t ne)) } in
+      (sym r.next, pi, rl)
+
+  pub sim_remove : (s : ℕ) (p : Paged R) (d : Dense R) → PInv p → Rel d p
+      → Sim (λ q e. PInv q × Rel e q) (remove_seq s p) (dremove s d)
+  unfolding remove_seq dremove release_tail Sim OnSome occ read drop take cnt empty
+  sim_remove s p d i r = go (p.live s) refl
+    where
+      go : (b : Bool) → p.live s ≡ b
+          → OnSome (λ q. (e : Dense R) × (dremove s d ≡ some e) × (PInv q × Rel e q))
+            (cond b (elim (release_tail s 0 p) [ none ↦ none
+              | some p1 ↦ some (record p1 { live = upd p1.live s false; seq = upd p1.seq s empty }) ]) none)
+      go false h = record {}
+      go true hs =
+          let c = i.core in
+          let T = (p.seq s).blocks in
+          let k = release_all_refs (rev T) p.al c.alloc_inv (λ y. grind_qf (cnt-rev y T, occ-ge p c s y hs)) in
+          let v0 : Seq = record { blocks = []; len = (p.seq s).len } in
+          let s2 : ℕ → Seq = upd (upd p.seq s v0) s empty in
+          let l2 : ℕ → Bool = upd p.live s false in
+          let p2 : Paged R = record p { al = k.0; live = l2; seq = s2 } in
+          let lo : (t : ℕ) → t ≢ s → l2 t ≡ p.live t = λ t ne. upd-other p.live s false t ne in
+          let so : (t : ℕ) → t ≢ s → s2 t ≡ p.seq t = λ t ne.
+              grind_qf (upd-other (upd p.seq s v0) s empty t ne, upd-other p.seq s v0 t ne) in
+          let ls : l2 s ≡ false = upd-same p.live s false in
+          let ss : s2 s ≡ empty = upd-same (upd p.seq s v0) s empty in
+          let nl : (t : ℕ) → l2 t ≡ true → t ≢ s = λ t ht e. grind_qf (e, ht, ls) in
+          let pe : Paged R = record p { seq = upd p.seq s empty } in
+          let oe : (y : ℕ) → occ pe y + cnt y T ≡ occ p y + 0 = λ y. occ-upd p s empty y hs (live-below p c s hs) in
+          let o2 : (y : ℕ) → occ p2 y ≡ occ pe y = λ y. sum-ext p.next
+              (λ t. cond (l2 t) (cnt y (s2 t).blocks) 0)
+              (λ t. cond (p.live t) (cnt y ((upd p.seq s empty) t).blocks) 0)
+              (λ t ht. by-eq t s (λ e. grind_qf (e, ls, upd-same p.seq s empty, hs))
+                  (λ ne. grind_qf (lo t ne, so t ne, upd-other p.seq s empty t ne))) in
+          let e2 : Dense R = record d { live = upd d.live s false; len = upd d.len s 0 } in
+          let pi : PInv p2 = record {
+              core = record {
+                  bs_pos = c.bs_pos;
+                  alloc_inv = k.3;
+                  refs = λ y. grind_qf (k.2 y, cnt-rev y T, c.refs y, o2 y, oe y);
+                  dead = λ t ht. by-eq t s (λ e. grind_qf (e, ls)) (λ ne. grind_qf (lo t ne, c.dead t ht));
+                  fits = λ t ht. grind_qf (c.fits t (grind_qf (ht, lo t (nl t ht))), so t (nl t ht)) };
+              shape = λ t ht. grind_qf (i.shape t (grind_qf (ht, lo t (nl t ht))), so t (nl t ht)) } in
+          let rl : Rel e2 p2 = record {
+              next = r.next;
+              live = λ t. by-eq t s (λ e. grind_qf (e, ls, upd-same d.live s false))
+                  (λ ne. grind_qf (lo t ne, r.live t, upd-other d.live s false t ne));
+              len = λ t. by-eq t s (λ e. grind_qf (e, ss, upd-same d.len s 0))
+                  (λ ne. grind_qf (so t ne, r.len t, upd-other d.len s 0 t ne));
+              rows = λ t q ht hq. grind_qf (r.rows t q (grind_qf (ht, lo t (nl t ht))) (grind_qf (hq, so t (nl t ht))),
+                  so t (nl t ht)) } in
+          rw k.1 (e2, grind_qf (r.live s, hs), (pi, rl))
+
+  pub adopt_spec : (s : ℕ) (l : List ℕ) (p : Paged R) → Core p → p.live s ≡ true
+      → ((x : ℕ) → 0 < cnt x l → 0 < p.al.refs x)
+      → (p' : Paged R) × (adopt s l p ≡ some p') × Grew s p p' l
+  unfolding adopt cnt
+  adopt_spec s [] p c hs h = (p, refl, grew-refl s p c)
+  adopt_spec s (x ∷ l) p c hs h =
+      let rr = retain_refs p.al c.alloc_inv x (h x (grind_qf (eqb-eq-true_iff x x))) in
+      let g1 = grew-attach p c s x rr.0 hs rr.3 rr.2 in
+      let p1 = attach p s x rr.0 in
+      let ih = adopt_spec s l p1 g1.core (grind_qf (g1.live s, hs))
+          (λ y hy. grind_qf (g1.refs y, h y (grind_qf (hy, eqb-eq-true_iff y x, eqb-eq-false_iff y x)))) in
+      (ih.0, rw rr.1 ih.1, grew-trans s p p1 ih.0 [ x ] l g1 ih.2)
+
+  pub core-set_len : (p : Paged R) → Core p → (t m : ℕ) → m ≤ length (p.seq t).blocks * p.bs → Core (set_len p t m)
+  unfolding set_len occ
+  core-set_len p c t m h = record {
+      bs_pos = c.bs_pos;
+      alloc_inv = c.alloc_inv;
+      refs = λ y. grind_qf (c.refs y, sum-ext p.next
+          (λ u. cond (p.live u) (cnt y ((upd p.seq t (record { blocks = (p.seq t).blocks; len = m })) u).blocks) 0)
+          (λ u. cond (p.live u) (cnt y (p.seq u).blocks) 0)
+          (λ u hu. by-eq u t (λ e. grind_qf (e, upd-same p.seq t (record { blocks = (p.seq t).blocks; len = m })))
+              (λ ne. grind_qf (upd-other p.seq t (record { blocks = (p.seq t).blocks; len = m }) u ne))));
+      dead = c.dead;
+      fits = λ u hu. by-eq u t (λ e. grind_qf (e, h, upd-same p.seq t (record { blocks = (p.seq t).blocks; len = m })))
+          (λ ne. grind_qf (c.fits u hu, upd-other p.seq t (record { blocks = (p.seq t).blocks; len = m }) u ne)) }
+
+  fork-ok : (src m : ℕ) (p : Paged R) (d : Dense R) → PInv p → Rel d p → p.live src ≡ true → m ≤ (p.seq src).len
+      → m % p.bs ≡ 0
+      → (p2 : Paged R) × (adopt p.next (take (m / p.bs) (p.seq src).blocks) (add_seq p).1 ≡ some p2)
+        × (PInv (set_len p2 p.next m) × Rel (record d { next = suc d.next; live = upd d.live d.next true;
+            len = upd d.len d.next m; hist = upd d.hist d.next (d.hist src) }) (set_len p2 p.next m))
+  unfolding add_seq set_len read empty
+  fork-ok src m p d i r hs le mz =
+      let c = i.core in
+      let n = p.next in
+      let T = (p.seq src).blocks in
+      let k = m / p.bs in
+      let l = take k T in
+      let sa = sim_add p d i r in
+      let pa : Paged R = record p { next = suc n; live = upd p.live n true; seq = upd p.seq n empty } in
+      let ia : PInv pa = sa.1 in
+      let hn : pa.live n ≡ true = upd-same p.live n true in
+      let km : k * p.bs ≡ m = grind_qf (div-add-mod' m p.bs, mz) in
+      let mlt : m < suc (length T) * p.bs = grind_qf (le, c.fits src hs, suc-mul (length T) p.bs, c.bs_pos) in
+      let kle : k ≤ length T = grind_qf ((div-lt_iff_lt-mul c.bs_pos).1 mlt) in
+      let ll : length l ≡ k = length-take k T kle in
+      let ad = adopt_spec n l pa ia.core hn (λ x hx. grind_qf (cnt-take-drop x k T, occ-ge p c src x hs, hx)) in
+      let p1 = ad.0 in
+      let g = ad.2 in
+      let e0 : pa.seq n ≡ empty = upd-same p.seq n empty in
+      let b1 : (p1.seq n).blocks ≡ l = grind_qf (g.blocks, e0) in
+      let so : (t : ℕ) → t ≢ n → p1.seq t ≡ p.seq t = λ t ne. grind_qf (g.other t ne, upd-other p.seq n empty t ne) in
+      let lv : (t : ℕ) → p1.live t ≡ upd p.live n true t = λ t. g.live t in
+      let lo : (t : ℕ) → t ≢ n → p1.live t ≡ p.live t = λ t ne. grind_qf (lv t, upd-other p.live n true t ne) in
+      let v2 : Seq = record { blocks = (p1.seq n).blocks; len = m } in
+      let p2 = set_len p1 n m in
+      let s2n : upd p1.seq n v2 n ≡ v2 = upd-same p1.seq n v2 in
+      let s2o : (t : ℕ) → t ≢ n → upd p1.seq n v2 t ≡ p.seq t = λ t ne. grind_qf (upd-other p1.seq n v2 t ne, so t ne) in
+      let fits : m ≤ length (p1.seq n).blocks * p1.bs = grind_qf (b1, ll, km, g.bs) in
+      let pi : PInv p2 = record {
+          core = core-set_len p1 g.core n m fits;
+          shape = λ t ht. by-eq t n
+              (λ e. grind_qf (e, s2n, b1, ll, g.bs, km, bf-mul p.bs k c.bs_pos))
+              (λ ne. grind_qf (s2o t ne, g.bs, i.shape t (grind_qf (ht, lo t ne)))) } in
+      let rl : Rel (record d { next = suc d.next; live = upd d.live d.next true; len = upd d.len d.next m;
+            hist = upd d.hist d.next (d.hist src) }) p2 = record {
+          next = grind_qf (g.next, r.next);
+          live = λ t. by-eq t n (λ e. grind_qf (e, lv t, upd-same p.live n true, upd-same d.live d.next true, r.next))
+              (λ ne. grind_qf (lo t ne, r.live t, upd-other d.live d.next true t (λ e. ne (grind_qf (e, r.next)))));
+          len = λ t. by-eq t n (λ e. grind_qf (e, s2n, upd-same d.len d.next m, r.next))
+              (λ ne. grind_qf (s2o t ne, r.len t, upd-other d.len d.next m t (λ e. ne (grind_qf (e, r.next)))));
+          rows = λ t q ht hq. by-eq t n
+              (λ e.
+                  let qm : q < m = grind_qf (e, hq, s2n) in
+                  let iq = below p.bs q k c.bs_pos (grind_qf (qm, km)) in
+                  grind_qf (e, s2n, b1, g.bs, g.pool (nth l (q / p.bs)) (q % p.bs), nth-take k T (q / p.bs) iq,
+                      r.rows src q hs (grind_qf (qm, le)), upd-same d.hist d.next (d.hist src), r.next))
+              (λ ne. grind_qf (s2o t ne, g.bs, g.pool (nth (p.seq t).blocks (q / p.bs)) (q % p.bs),
+                  r.rows t q (grind_qf (ht, lo t ne)) (grind_qf (hq, s2o t ne)),
+                  upd-other d.hist d.next (d.hist src) t (λ e. ne (grind_qf (e, r.next))))) } in
+      (p1, ad.1, (pi, rl))
+
+  pub sim_fork : (src m : ℕ) (p : Paged R) (d : Dense R) → PInv p → Rel d p
+      → OnSome (λ rp. (e : ℕ × Dense R) × (dfork src m d ≡ some e) × (rp.0 ≡ e.0) × (PInv rp.1 × Rel e.1 rp.1))
+          (fork src m p)
+  unfolding fork dfork OnSome
+  sim_fork src m p d i r = go (p.live src) refl
+    where
+      Q : Option (ℕ × Paged R) → Type 0
+      Q o = OnSome (λ rp. (e : ℕ × Dense R) × (dfork src m d ≡ some e) × (rp.0 ≡ e.0) × (PInv rp.1 × Rel e.1 rp.1)) o
+      go3 : (z : Bool) → eqb (m % p.bs) 0 ≡ z → p.live src ≡ true → ltb (p.seq src).len m ≡ false
+          → Q (cond z (elim (adopt p.next (take (m / p.bs) (p.seq src).blocks) (add_seq p).1) [
+              none ↦ none | some p1 ↦ some (p.next, set_len p1 p.next m) ]) none)
+      go3 false ez hs hl = record {}
+      go3 true ez hs hl =
+          let le : m ≤ (p.seq src).len = grind_qf (hl, ltb-eq-false_iff (p.seq src).len m) in
+          let mz : m % p.bs ≡ 0 = grind_qf (ez, eqb-eq-true_iff (m % p.bs) 0) in
+          let f = fork-ok src m p d i r hs le mz in
+          let d2 : Dense R = record d { next = suc d.next; live = upd d.live d.next true; len = upd d.len d.next m;
+              hist = upd d.hist d.next (d.hist src) } in
+          rw f.1 ((d.next, d2), grind_qf (r.live src, hs, r.len src, le, ltb-eq-false_iff (d.len src) m,
+              ltb-eq-true_iff (d.len src) m), sym r.next, f.2)
+      go2 : (z : Bool) → ltb (p.seq src).len m ≡ z → p.live src ≡ true
+          → Q (cond z none (cond (eqb (m % p.bs) 0) (elim (adopt p.next (take (m / p.bs) (p.seq src).blocks) (add_seq p).1) [
+              none ↦ none | some p1 ↦ some (p.next, set_len p1 p.next m) ]) none))
+      go2 true el hs = record {}
+      go2 false el hs = go3 (eqb (m % p.bs) 0) refl hs el
+      go : (z : Bool) → p.live src ≡ z
+          → Q (cond z (cond (ltb (p.seq src).len m) none (cond (eqb (m % p.bs) 0)
+              (elim (adopt p.next (take (m / p.bs) (p.seq src).blocks) (add_seq p).1) [
+                none ↦ none | some p1 ↦ some (p.next, set_len p1 p.next m) ]) none)) none)
+      go false e = record {}
+      go true e = go2 (ltb (p.seq src).len m) refl e
+
+pub data Op (R : Type 0) : Type 0 where
+  Add : Op R
+  Remove : ℕ → Op R
+  Fork : ℕ → ℕ → Op R
+  Step : List (ℕ × ℕ) → (ℕ → ℕ → R) → Bool → Op R
+
+mod _ {A : Type 0} where
+  pub tag : List ℕ → Option A → Option (List ℕ × A)
+  tag ids none = none
+  tag ids (some a) = some (ids, a)
+
+  pub tag1 : Option (ℕ × A) → Option (List ℕ × A)
+  tag1 none = none
+  tag1 (some r) = some ([ r.0 ], r.1)
+
+  pub tagapp : List ℕ → Option (List ℕ × A) → Option (List ℕ × A)
+  tagapp l none = none
+  tagapp l (some s) = some (l ++ s.0, s.1)
+
+  pub chain : Option (List ℕ × A) → (A → Option (List ℕ × A)) → Option (List ℕ × A)
+  chain none k = none
+  chain (some r) k = tagapp r.0 (k r.1)
+
+mod _ {R : Type 0} where
+  pub apply : Op R → Paged R → Option (List ℕ × Paged R)
+  apply Add p = some ([ (add_seq p).0 ], (add_seq p).1)
+  apply (Remove s) p = tag [] (remove_seq s p)
+  apply (Fork src m) p = tag1 (fork src m p)
+  apply (Step b rows c) p = tag [] (step b rows c p)
+
+  pub run : List (Op R) → Paged R → Option (List ℕ × Paged R)
+  run [] p = some ([], p)
+  run (o ∷ os) p = chain (apply o p) (run os)
+
+  pub dapply : Op R → Dense R → Option (List ℕ × Dense R)
+  dapply Add d = some ([ (dadd d).0 ], (dadd d).1)
+  dapply (Remove s) d = tag [] (dremove s d)
+  dapply (Fork src m) d = tag1 (dfork src m d)
+  dapply (Step b rows c) d = tag [] (dstep b rows c d)
+
+  pub drun : List (Op R) → Dense R → Option (List ℕ × Dense R)
+  drun [] d = some ([], d)
+  drun (o ∷ os) d = chain (dapply o d) (drun os)
+
+  pub SimL : Option (List ℕ × Paged R) → Option (List ℕ × Dense R) → Type 0
+  SimL o od = OnSome (λ r. (e : List ℕ × Dense R) × (od ≡ some e) × (r.0 ≡ e.0) × (PInv r.1 × Rel e.1 r.1)) o
+
+  tag-sim : (ids : List ℕ) (o : Option (Paged R)) (od : Option (Dense R)) → Sim (λ q e. PInv q × Rel e q) o od
+      → SimL (tag ids o) (tag ids od)
+  unfolding SimL Sim OnSome tag
+  tag-sim ids none od h = record {}
+  tag-sim ids (some q) od h = rw h.1 ((ids, h.0), refl, refl, h.2)
+
+  tag1-sim : (o : Option (ℕ × Paged R)) (od : Option (ℕ × Dense R))
+      → OnSome (λ rp. (e : ℕ × Dense R) × (od ≡ some e) × (rp.0 ≡ e.0) × (PInv rp.1 × Rel e.1 rp.1)) o
+      → SimL (tag1 o) (tag1 od)
+  unfolding SimL OnSome tag1
+  tag1-sim none od h = record {}
+  tag1-sim (some r) od h = rw h.1 (([ h.0.0 ], h.0.1), refl, grind_qf (h.2), h.3)
+
+  tagapp-sim : (l l' : List ℕ) (o : Option (List ℕ × Paged R)) (od : Option (List ℕ × Dense R)) → l ≡ l'
+      → SimL o od → SimL (tagapp l o) (tagapp l' od)
+  unfolding SimL OnSome tagapp
+  tagapp-sim l l' none od el h = record {}
+  tagapp-sim l l' (some s) od el h = rw h.1 ((l' ++ h.0.0, h.0.1), refl, grind_qf (el, h.2), h.3)
+
+  chain-sim : (o : Option (List ℕ × Paged R)) (od : Option (List ℕ × Dense R))
+      (k : Paged R → Option (List ℕ × Paged R)) (kd : Dense R → Option (List ℕ × Dense R))
+      → SimL o od → ((q : Paged R) (e : Dense R) → PInv q → Rel e q → SimL (k q) (kd e))
+      → SimL (chain o k) (chain od kd)
+  unfolding SimL OnSome chain
+  chain-sim none od k kd h f = record {}
+  chain-sim (some r) od k kd h f =
+      rw h.1 (tagapp-sim r.0 h.0.0 (k r.1) (kd h.0.1) h.2 (f r.1 h.0.1 h.3.0 h.3.1))
+
+  pub apply_refines : (o : Op R) (p : Paged R) (d : Dense R) → PInv p → Rel d p → SimL (apply o p) (dapply o d)
+  unfolding apply dapply SimL OnSome
+  apply_refines Add p d i r =
+      let s = sim_add p d i r in (([ (dadd d).0 ], (dadd d).1), refl, grind_qf (s.0), (s.1, s.2))
+  apply_refines (Remove s) p d i r = tag-sim [] (remove_seq s p) (dremove s d) (sim_remove s p d i r)
+  apply_refines (Fork src m) p d i r = tag1-sim (fork src m p) (dfork src m d) (sim_fork src m p d i r)
+  apply_refines (Step b rows c) p d i r = tag-sim [] (step b rows c p) (dstep b rows c d) (sim_step b rows c p d i r)
+
+  pub run_refines : (os : List (Op R)) (p : Paged R) (d : Dense R) → PInv p → Rel d p → SimL (run os p) (drun os d)
+  unfolding run drun SimL OnSome
+  run_refines [] p d i r = (([], d), refl, refl, (i, r))
+  run_refines (o ∷ os) p d i r =
+      chain-sim (apply o p) (dapply o d) (run os) (drun os) (apply_refines o p d i r)
+          (λ q e iq rq. run_refines os q e iq rq)
+
+  pub pinv_new : (bs n : ℕ) (z : R) → 0 < bs → PInv (new_paged bs n z)
+  unfolding new_paged new occ sum_below empty
+  pinv_new bs n z h = record {
+      core = record {
+          bs_pos = h;
+          alloc_inv = inv_new n;
+          refs = λ x. refl;
+          dead = λ t ht. refl;
+          fits = λ t ht. absurd (grind_qf (ht)) };
+      shape = λ t ht. absurd (grind_qf (ht)) }
+
+  pub rel_new : (bs n : ℕ) (z : R) → Rel (new_dense z) (new_paged bs n z)
+  unfolding new_paged new_dense empty
+  rel_new bs n z = record {
+      next = refl;
+      live = λ t. refl;
+      len = λ t. refl;
+      rows = λ t q ht hq. absurd (grind_qf (ht)) }
+
+  pub reads_match_dense : (bs n : ℕ) (z : R) (os : List (Op R)) → 0 < bs
+      → OnSome (λ r. (e : List ℕ × Dense R) × (drun os (new_dense z) ≡ some e) × (r.0 ≡ e.0)
+          × (Inv r.1.al × ((t q : ℕ) → e.1.live t ≡ true → q < e.1.len t → read r.1 t q ≡ e.1.hist t q)))
+        (run os (new_paged bs n z))
+  unfolding SimL
+  reads_match_dense bs n z os h =
+      onsome-map (run os (new_paged bs n z))
+          (λ r s. (s.0, s.1, s.2, (s.3.0.core.alloc_inv,
+              λ t q ht hq. s.3.1.rows t q (grind_qf (ht, s.3.1.live t)) (grind_qf (hq, s.3.1.len t)))))
+          (run_refines os (new_paged bs n z) (new_dense z) (pinv_new bs n z h) (rel_new bs n z))

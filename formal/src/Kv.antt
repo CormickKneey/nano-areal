@@ -1,0 +1,506 @@
+from Prim.Native.Nat use ℕ, zero, suc, min, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb, eqb-eq-true_iff, eqb-eq-false_iff, ltb-eq-true_iff, ltb-eq-false_iff
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl
+from std.Logic use ◌≢◌, ◌↔◌
+
+unfoldable pub upd : {A : Type 0} → (ℕ → A) → ℕ → A → ℕ → A
+upd f k v x = cond (eqb x k) v (f x)
+
+pub upd-same : {A : Type 0} (f : ℕ → A) (k : ℕ) (v : A) → upd f k v k ≡ v
+unfolding upd
+upd-same f k v = grind_qf (eqb-eq-true_iff k k)
+
+pub upd-other : {A : Type 0} (f : ℕ → A) (k : ℕ) (v : A) (x : ℕ) → x ≢ k → upd f k v x ≡ f x
+unfolding upd
+upd-other f k v x h = grind_qf (eqb-eq-false_iff x k)
+
+unfoldable pub cnt : ℕ → List ℕ → ℕ
+cnt b [] = 0
+cnt b (x ∷ l) = cond (eqb b x) (suc (cnt b l)) (cnt b l)
+
+unfoldable pub length : List ℕ → ℕ
+length [] = 0
+length (x ∷ l) = suc (length l)
+
+unfoldable pub range : ℕ → ℕ → List ℕ
+range k zero = []
+range k (suc n) = k ∷ range (suc k) n
+
+pub record Alloc : Type 0 where
+  pub size : ℕ
+  pub free : List ℕ
+  pub refs : ℕ → ℕ
+  pub hash : ℕ → Option ℕ
+  pub evict : List ℕ
+
+unfoldable pub new : ℕ → Alloc
+new n = record { size = n; free = range 0 n; refs = λ _. 0; hash = λ _. none; evict = [] }
+
+unfoldable pub alloc : Alloc → Option (ℕ × Alloc)
+alloc (record { size = n; free = x ∷ xs; refs = r; hash = h; evict = e }) =
+    some (x, record { size = n; free = xs; refs = upd r x 1; hash = h; evict = e })
+alloc (record { size = n; free = []; refs = r; hash = h; evict = y ∷ ys }) =
+    some (y, record { size = n; free = []; refs = upd r y 1; hash = upd h y none; evict = ys })
+alloc (record { size = n; free = []; refs = r; hash = h; evict = [] }) = none
+
+unfoldable pub OnSome : {A : Type 0} → (A → Type 0) → Option A → Type 0
+OnSome P none = record {}
+OnSome P (some a) = P a
+
+pub record Inv (s : Alloc) : Type 0 where
+  pub part : (b : ℕ) → b < s.size → cnt b s.free + cnt b s.evict + min (s.refs b) 1 ≡ 1
+  pub outside : (b : ℕ) → s.size ≤ b → cnt b s.free + cnt b s.evict + s.refs b ≡ 0
+  pub hash_outside : (b : ℕ) → s.size ≤ b → s.hash b ≡ none
+  pub evict_hashed : (b : ℕ) → 0 < cnt b s.evict → s.hash b ≢ none
+  pub hash_inj : (b c k : ℕ) → s.hash b ≡ some k → s.hash c ≡ some k → b ≡ c
+
+cnt-range : (b k n : ℕ) → cnt b (range k n) ≡ cond (ltb b k) 0 (cond (ltb b (k + n)) 1 0)
+unfolding cnt range
+cnt-range b k zero = grind_qf (ltb-eq-true_iff b k, ltb-eq-false_iff b k, ltb-eq-true_iff b (k + 0), ltb-eq-false_iff b (k + 0))
+cnt-range b k (suc n) =
+    grind_qf (cnt-range b (suc k) n, eqb-eq-true_iff b k, eqb-eq-false_iff b k,
+        ltb-eq-true_iff b k, ltb-eq-false_iff b k, ltb-eq-true_iff b (suc k), ltb-eq-false_iff b (suc k),
+        ltb-eq-true_iff b (k + suc n), ltb-eq-false_iff b (k + suc n),
+        ltb-eq-true_iff b (suc k + n), ltb-eq-false_iff b (suc k + n))
+
+pub inv_new : (n : ℕ) → Inv (new n)
+unfolding new cnt
+inv_new n = record {
+    part = λ b hb. grind_qf (cnt-range b 0 n, ltb-eq-false_iff b 0, ltb-eq-true_iff b (0 + n));
+    outside = λ b hb. grind_qf (cnt-range b 0 n, ltb-eq-true_iff b 0, ltb-eq-false_iff b 0, ltb-eq-false_iff b (0 + n));
+    hash_outside = λ b hb. refl;
+    evict_hashed = λ b hb. grind_qf;
+    hash_inj = λ b c k p q. grind_qf }
+
+pub inv_alloc : (s : Alloc) → Inv s → OnSome (λ r. Inv r.1) (alloc s)
+unfolding alloc OnSome cnt upd
+inv_alloc (record { size = n; free = x ∷ xs; refs = r; hash = h; evict = e }) i = record {
+    part = λ b hb. grind_qf (i.part b hb, eqb-eq-true_iff b x, eqb-eq-false_iff b x);
+    outside = λ b hb. grind_qf (i.outside b hb, eqb-eq-true_iff b x, eqb-eq-false_iff b x);
+    hash_outside = i.hash_outside;
+    evict_hashed = i.evict_hashed;
+    hash_inj = i.hash_inj }
+inv_alloc (record { size = n; free = []; refs = r; hash = h; evict = y ∷ ys }) i = record {
+    part = λ b hb. grind_qf (i.part b hb, eqb-eq-true_iff b y, eqb-eq-false_iff b y);
+    outside = λ b hb. grind_qf (i.outside b hb, eqb-eq-true_iff b y, eqb-eq-false_iff b y);
+    hash_outside = λ b hb. grind_qf (i.hash_outside b hb);
+    evict_hashed = λ b hb. grind_qf (i.evict_hashed b, i.part b, i.outside b, eqb-eq-true_iff b y, eqb-eq-false_iff b y);
+    hash_inj = λ b c k p q. grind_qf (i.hash_inj b c k, eqb-eq-true_iff b y, eqb-eq-false_iff b y,
+        eqb-eq-true_iff c y, eqb-eq-false_iff c y) }
+inv_alloc (record { size = n; free = []; refs = r; hash = h; evict = [] }) i = record {}
+
+unfoldable pub remove : ℕ → List ℕ → List ℕ
+remove b [] = []
+remove b (x ∷ l) = cond (eqb x b) (remove b l) (x ∷ remove b l)
+
+pub cnt-remove : (c b : ℕ) (l : List ℕ) → cnt c (remove b l) ≡ cond (eqb c b) 0 (cnt c l)
+unfolding cnt remove
+cnt-remove c b [] = grind_qf (eqb-eq-true_iff c b, eqb-eq-false_iff c b)
+cnt-remove c b (x ∷ l) =
+    grind_qf (cnt-remove c b l, eqb-eq-true_iff c b, eqb-eq-false_iff c b, eqb-eq-true_iff x b,
+        eqb-eq-false_iff x b, eqb-eq-true_iff c x, eqb-eq-false_iff c x)
+
+pub cnt-append : (c : ℕ) (l m : List ℕ) → cnt c (l ++ m) ≡ cnt c l + cnt c m
+unfolding cnt
+cnt-append c [] m = omega
+cnt-append c (x ∷ l) m = grind_qf (cnt-append c l m)
+
+unfoldable pub retain_at : ℕ → Alloc → ℕ → ℕ → Option Alloc
+retain_at b s (suc r) c = some (record s { refs = upd s.refs b (suc (suc r)) })
+retain_at b s zero (suc c) = some (record s { refs = upd s.refs b 1; evict = remove b s.evict })
+retain_at b s zero zero = none
+
+unfoldable pub retain : ℕ → Alloc → Option Alloc
+retain b s = retain_at b s (s.refs b) (cnt b s.evict)
+
+unfoldable pub park : ℕ → Alloc → Option ℕ → Alloc
+park b s none = record s { free = b ∷ s.free }
+park b s (some k) = record s { evict = s.evict ++ [ b ] }
+
+unfoldable pub release_at : ℕ → Alloc → ℕ → Option Alloc
+release_at b s zero = none
+release_at b s (suc zero) = some (park b (record s { refs = upd s.refs b 0 }) (s.hash b))
+release_at b s (suc (suc r)) = some (record s { refs = upd s.refs b (suc r) })
+
+unfoldable pub release : ℕ → Alloc → Option Alloc
+release b s = release_at b s (s.refs b)
+
+unfoldable pub is_key : Option ℕ → ℕ → Bool
+is_key none k = false
+is_key (some j) k = eqb j k
+
+unfoldable pub find_below : ℕ → (ℕ → Bool) → Option ℕ
+find_below zero p = none
+find_below (suc n) p = elim (find_below n p) [ some x ↦ some x | none ↦ cond (p n) (some n) none ]
+
+unfoldable pub lookup : Alloc → ℕ → Option ℕ
+lookup s k = find_below s.size (λ b. is_key (s.hash b) k)
+
+unfoldable pub register_at : ℕ → ℕ → Alloc → Option ℕ → Option ℕ → Option (Bool × Alloc)
+register_at b k s (some j) l = none
+register_at b k s none (some c) = some (false, s)
+register_at b k s none none = some (true, record s { hash = upd s.hash b (some k) })
+
+unfoldable pub register_with : ℕ → ℕ → Alloc → ℕ → Option (Bool × Alloc)
+register_with b k s zero = none
+register_with b k s (suc r) = register_at b k s (s.hash b) (lookup s k)
+
+unfoldable pub register : ℕ → ℕ → Alloc → Option (Bool × Alloc)
+register b k s = register_with b k s (s.refs b)
+
+unfoldable pub unregister_with : ℕ → Alloc → ℕ → Option Alloc
+unregister_with b s zero = none
+unregister_with b s (suc r) = some (record s { hash = upd s.hash b none })
+
+unfoldable pub unregister : ℕ → Alloc → Option Alloc
+unregister b s = unregister_with b s (s.refs b)
+
+unfoldable pub reset_cache : Alloc → Alloc
+reset_cache s = record s { free = s.evict ++ s.free; hash = λ _. none; evict = [] }
+
+unfoldable pub count_below : ℕ → (ℕ → Bool) → ℕ
+count_below zero p = 0
+count_below (suc n) p = cond (p n) (suc (count_below n p)) (count_below n p)
+
+unfoldable pub sum_below : ℕ → (ℕ → ℕ) → ℕ
+sum_below zero f = 0
+sum_below (suc n) f = sum_below n f + f n
+
+unfoldable pub is_some : Option ℕ → Bool
+is_some none = false
+is_some (some k) = true
+
+unfoldable pub num_free : Alloc → ℕ
+num_free s = length s.free
+
+unfoldable pub num_evictable : Alloc → ℕ
+num_evictable s = length s.evict
+
+unfoldable pub num_available : Alloc → ℕ
+num_available s = length s.free + length s.evict
+
+unfoldable pub num_cached : Alloc → ℕ
+num_cached s = count_below s.size (λ b. is_some (s.hash b))
+
+unfoldable pub held : Alloc → ℕ
+held s = sum_below s.size (λ b. min (s.refs b) 1)
+
+unfoldable pub total_refs : Alloc → ℕ
+total_refs s = sum_below s.size s.refs
+
+pub inv_retain_at : (b : ℕ) (s : Alloc) → Inv s → (r c : ℕ) → s.refs b ≡ r → cnt b s.evict ≡ c
+    → OnSome Inv (retain_at b s r c)
+unfolding retain_at OnSome upd
+inv_retain_at b s i (suc r) c er ec = record {
+    part = λ x hx. grind_qf (i.part x hx, eqb-eq-true_iff x b, eqb-eq-false_iff x b);
+    outside = λ x hx. grind_qf (i.outside x hx, eqb-eq-true_iff x b, eqb-eq-false_iff x b);
+    hash_outside = i.hash_outside;
+    evict_hashed = i.evict_hashed;
+    hash_inj = i.hash_inj }
+inv_retain_at b s i zero (suc c) er ec = record {
+    part = λ x hx. grind_qf (i.part x hx, i.part b, i.outside b, cnt-remove x b s.evict, eqb-eq-true_iff x b,
+        eqb-eq-false_iff x b);
+    outside = λ x hx. grind_qf (i.outside x hx, i.outside b, cnt-remove x b s.evict, eqb-eq-true_iff x b,
+        eqb-eq-false_iff x b);
+    hash_outside = i.hash_outside;
+    evict_hashed = λ x hx. grind_qf (i.evict_hashed x, cnt-remove x b s.evict, eqb-eq-true_iff x b,
+        eqb-eq-false_iff x b);
+    hash_inj = i.hash_inj }
+inv_retain_at b s i zero zero er ec = record {}
+
+pub inv_retain : (b : ℕ) (s : Alloc) → Inv s → OnSome Inv (retain b s)
+unfolding retain
+inv_retain b s i = inv_retain_at b s i (s.refs b) (cnt b s.evict) refl refl
+
+inv_park : (b : ℕ) (s : Alloc) → Inv s → s.refs b ≡ 1 → (o : Option ℕ) → s.hash b ≡ o
+    → Inv (park b (record s { refs = upd s.refs b 0 }) o)
+unfolding park upd cnt
+inv_park b s i er none eh = record {
+    part = λ x hx. grind_qf (i.part x hx, eqb-eq-true_iff x b, eqb-eq-false_iff x b);
+    outside = λ x hx. grind_qf (i.outside x hx, i.outside b, eqb-eq-true_iff x b, eqb-eq-false_iff x b);
+    hash_outside = i.hash_outside;
+    evict_hashed = i.evict_hashed;
+    hash_inj = i.hash_inj }
+inv_park b s i er (some k) eh = record {
+    part = λ x hx. grind_qf (i.part x hx, cnt-append x s.evict [ b ], eqb-eq-true_iff x b, eqb-eq-false_iff x b);
+    outside = λ x hx. grind_qf (i.outside x hx, i.outside b, cnt-append x s.evict [ b ], eqb-eq-true_iff x b,
+        eqb-eq-false_iff x b);
+    hash_outside = i.hash_outside;
+    evict_hashed = λ x hx. grind_qf (i.evict_hashed x, cnt-append x s.evict [ b ], eqb-eq-true_iff x b,
+        eqb-eq-false_iff x b);
+    hash_inj = i.hash_inj }
+
+pub inv_release_at : (b : ℕ) (s : Alloc) → Inv s → (r : ℕ) → s.refs b ≡ r → OnSome Inv (release_at b s r)
+unfolding release_at OnSome upd
+inv_release_at b s i zero er = record {}
+inv_release_at b s i (suc zero) er = inv_park b s i er (s.hash b) refl
+inv_release_at b s i (suc (suc r)) er = record {
+    part = λ x hx. grind_qf (i.part x hx, eqb-eq-true_iff x b, eqb-eq-false_iff x b);
+    outside = λ x hx. grind_qf (i.outside x hx, i.outside b, eqb-eq-true_iff x b, eqb-eq-false_iff x b);
+    hash_outside = i.hash_outside;
+    evict_hashed = i.evict_hashed;
+    hash_inj = i.hash_inj }
+
+pub inv_release : (b : ℕ) (s : Alloc) → Inv s → OnSome Inv (release b s)
+unfolding release
+inv_release b s i = inv_release_at b s i (s.refs b) refl
+
+pub find_below-none : (n : ℕ) (p : ℕ → Bool) → find_below n p ≡ none → (b : ℕ) → b < n → p b ≡ false
+unfolding find_below
+find_below-none zero p e b hb = grind_qf
+find_below-none (suc n) p e b hb = go (find_below n p) refl (find_below-none n p)
+  where
+    go : (o : Option ℕ) → find_below n p ≡ o → (find_below n p ≡ none → (c : ℕ) → c < n → p c ≡ false)
+        → p b ≡ false
+    go (some x) eo ih = grind_qf
+    go none eo ih = grind_qf (ih eo b)
+
+pub find_below-some : (n : ℕ) (p : ℕ → Bool) (b : ℕ) → find_below n p ≡ some b → (p b ≡ true) × (b < n)
+unfolding find_below
+find_below-some zero p b e = grind_qf
+find_below-some (suc n) p b e = go (find_below n p) refl (find_below-some n p)
+  where
+    go : (o : Option ℕ) → find_below n p ≡ o → ((c : ℕ) → find_below n p ≡ some c → (p c ≡ true) × (c < n))
+        → (p b ≡ true) × (b < suc n)
+    go (some x) eo ih = grind_qf (ih x eo)
+    go none eo ih = grind_qf
+
+is_key-true : (o : Option ℕ) (k : ℕ) → is_key o k ≡ true → o ≡ some k
+unfolding is_key
+is_key-true none k e = grind_qf
+is_key-true (some j) k e = grind_qf (eqb-eq-true_iff j k)
+
+is_key-false : (o : Option ℕ) (k : ℕ) → is_key o k ≡ false → o ≢ some k
+unfolding is_key
+is_key-false none k e = grind_qf
+is_key-false (some j) k e = grind_qf (eqb-eq-false_iff j k)
+
+pub lookup-none : (s : Alloc) → Inv s → (k : ℕ) → lookup s k ≡ none → (b : ℕ) → s.hash b ≢ some k
+unfolding lookup
+lookup-none s i k e b = grind_qf (find_below-none s.size (λ c. is_key (s.hash c) k) e b,
+    is_key-false (s.hash b) k, i.hash_outside b)
+
+pub lookup-some : (s : Alloc) (k b : ℕ) → lookup s k ≡ some b → s.hash b ≡ some k
+unfolding lookup
+lookup-some s k b e = is_key-true (s.hash b) k (find_below-some s.size (λ c. is_key (s.hash c) k) b e).0
+
+inv_register_at : (b k : ℕ) (s : Alloc) → Inv s → 0 < s.refs b → (o l : Option ℕ) → s.hash b ≡ o → lookup s k ≡ l
+    → OnSome (λ r. Inv r.1) (register_at b k s o l)
+unfolding register_at OnSome upd
+inv_register_at b k s i hr (some j) l eo el = record {}
+inv_register_at b k s i hr none (some c) eo el = i
+inv_register_at b k s i hr none none eo el = record {
+    part = i.part;
+    outside = i.outside;
+    hash_outside = λ x hx. grind_qf (i.hash_outside x hx, i.outside b, eqb-eq-true_iff x b, eqb-eq-false_iff x b);
+    evict_hashed = λ x hx. grind_qf (i.evict_hashed x, i.part b, i.outside b, eqb-eq-true_iff x b,
+        eqb-eq-false_iff x b);
+    hash_inj = λ x y j p q. grind_qf (i.hash_inj x y j, lookup-none s i k el x, lookup-none s i k el y,
+        eqb-eq-true_iff x b, eqb-eq-false_iff x b, eqb-eq-true_iff y b, eqb-eq-false_iff y b) }
+
+pub inv_register : (b k : ℕ) (s : Alloc) → Inv s → OnSome (λ r. Inv r.1) (register b k s)
+unfolding register register_with OnSome
+inv_register b k s i = go (s.refs b) refl
+  where
+    go : (r : ℕ) → s.refs b ≡ r → OnSome (λ r. Inv r.1) (register_with b k s r)
+    go zero e = record {}
+    go (suc r) e = inv_register_at b k s i (grind_qf e) (s.hash b) (lookup s k) refl refl
+
+pub inv_unregister : (b : ℕ) (s : Alloc) → Inv s → OnSome Inv (unregister b s)
+unfolding unregister unregister_with OnSome upd
+inv_unregister b s i = go (s.refs b) refl
+  where
+    go : (r : ℕ) → s.refs b ≡ r → OnSome Inv (unregister_with b s r)
+    go zero e = record {}
+    go (suc r) e = record {
+        part = i.part;
+        outside = i.outside;
+        hash_outside = λ x hx. grind_qf (i.hash_outside x hx);
+        evict_hashed = λ x hx. grind_qf (i.evict_hashed x, i.part b, i.outside b, eqb-eq-true_iff x b,
+            eqb-eq-false_iff x b);
+        hash_inj = λ x y j p q. grind_qf (i.hash_inj x y j, eqb-eq-true_iff x b, eqb-eq-false_iff x b,
+            eqb-eq-true_iff y b, eqb-eq-false_iff y b) }
+
+pub inv_reset_cache : (s : Alloc) → Inv s → Inv (reset_cache s)
+unfolding reset_cache cnt
+inv_reset_cache s i = record {
+    part = λ x hx. grind_qf (i.part x hx, cnt-append x s.evict s.free);
+    outside = λ x hx. grind_qf (i.outside x hx, cnt-append x s.evict s.free);
+    hash_outside = λ x hx. refl;
+    evict_hashed = λ x hx. grind_qf;
+    hash_inj = λ x y j p q. grind_qf }
+
+alloc-at_free : (s : Alloc) → Inv s → (x : ℕ) → 0 < cnt x s.free → (s.refs x ≡ 0) × (x < s.size)
+alloc-at_free s i x h = grind_qf (i.part x, i.outside x)
+
+alloc-at_evict : (s : Alloc) → Inv s → (x : ℕ) → 0 < cnt x s.evict → (s.refs x ≡ 0) × (x < s.size)
+alloc-at_evict s i x h = grind_qf (i.part x, i.outside x)
+
+pub alloc_fresh : (s : Alloc) → Inv s
+    → OnSome (λ r. (s.refs r.0 ≡ 0) × (r.0 < s.size) × (r.1.refs r.0 ≡ 1)) (alloc s)
+unfolding alloc OnSome upd cnt
+alloc_fresh (record { size = n; free = x ∷ xs; refs = r; hash = h; evict = e }) i =
+    grind_qf (i.part x, i.outside x, eqb-eq-true_iff x x)
+alloc_fresh (record { size = n; free = []; refs = r; hash = h; evict = y ∷ ys }) i =
+    grind_qf (i.part y, i.outside y, eqb-eq-true_iff y y)
+alloc_fresh (record { size = n; free = []; refs = r; hash = h; evict = [] }) i = record {}
+
+pub alloc_none_iff : (s : Alloc) → (alloc s ≡ none) ↔ (num_available s ≡ 0)
+unfolding alloc num_available length
+alloc_none_iff (record { size = n; free = x ∷ xs; refs = r; hash = h; evict = e }) = (λ p. grind_qf, λ p. grind_qf)
+alloc_none_iff (record { size = n; free = []; refs = r; hash = h; evict = y ∷ ys }) = (λ p. grind_qf, λ p. grind_qf)
+alloc_none_iff (record { size = n; free = []; refs = r; hash = h; evict = [] }) = (λ p. refl, λ p. refl)
+
+pub sum-upd_out : (n k v : ℕ) (f : ℕ → ℕ) → n ≤ k → sum_below n (upd f k v) ≡ sum_below n f
+unfolding sum_below upd
+sum-upd_out zero k v f h = refl
+sum-upd_out (suc n) k v f h = grind_qf (sum-upd_out n k v f, eqb-eq-true_iff n k, eqb-eq-false_iff n k)
+
+pub sum-upd : (n k v : ℕ) (f : ℕ → ℕ) → k < n → sum_below n (upd f k v) + f k ≡ sum_below n f + v
+unfolding sum_below upd
+sum-upd zero k v f h = omega
+sum-upd (suc n) k v f h =
+    grind_qf (sum-upd n k v f, sum-upd_out n k v f, eqb-eq-true_iff n k, eqb-eq-false_iff n k)
+
+pub alloc_total : (s : Alloc) → Inv s → OnSome (λ r. total_refs r.1 ≡ suc (total_refs s)) (alloc s)
+unfolding alloc OnSome total_refs cnt
+alloc_total (record { size = n; free = x ∷ xs; refs = r; hash = h; evict = e }) i =
+    let a = alloc-at_free (record { size = n; free = x ∷ xs; refs = r; hash = h; evict = e }) i x
+        (grind_qf (eqb-eq-true_iff x x)) in
+    grind_qf (sum-upd n x 1 r a.1)
+alloc_total (record { size = n; free = []; refs = r; hash = h; evict = y ∷ ys }) i =
+    let a = alloc-at_evict (record { size = n; free = []; refs = r; hash = h; evict = y ∷ ys }) i y
+        (grind_qf (eqb-eq-true_iff y y)) in
+    grind_qf (sum-upd n y 1 r a.1)
+alloc_total (record { size = n; free = []; refs = r; hash = h; evict = [] }) i = record {}
+
+retain_at-total : (b : ℕ) (s : Alloc) → Inv s → (r c : ℕ) → s.refs b ≡ r → cnt b s.evict ≡ c
+    → OnSome (λ t. total_refs t ≡ suc (total_refs s)) (retain_at b s r c)
+unfolding retain_at OnSome total_refs
+retain_at-total b s i (suc r) c er ec = grind_qf (sum-upd s.size b (suc (suc r)) s.refs, i.outside b)
+retain_at-total b s i zero (suc c) er ec = grind_qf (sum-upd s.size b 1 s.refs, i.outside b)
+retain_at-total b s i zero zero er ec = record {}
+
+pub retain_total : (b : ℕ) (s : Alloc) → Inv s → OnSome (λ t. total_refs t ≡ suc (total_refs s)) (retain b s)
+unfolding retain
+retain_total b s i = retain_at-total b s i (s.refs b) (cnt b s.evict) refl refl
+
+pub park-refs : (b : ℕ) (s : Alloc) (o : Option ℕ) → (park b s o).refs ≡ s.refs
+unfolding park
+park-refs b s none = refl
+park-refs b s (some k) = refl
+
+pub park-size : (b : ℕ) (s : Alloc) (o : Option ℕ) → (park b s o).size ≡ s.size
+unfolding park
+park-size b s none = refl
+park-size b s (some k) = refl
+
+release_at-total : (b : ℕ) (s : Alloc) → Inv s → (r : ℕ) → s.refs b ≡ r
+    → OnSome (λ t. suc (total_refs t) ≡ total_refs s) (release_at b s r)
+unfolding release_at OnSome total_refs
+release_at-total b s i zero er = record {}
+release_at-total b s i (suc zero) er =
+    grind_qf (sum-upd s.size b 0 s.refs, i.outside b, park-refs b (record s { refs = upd s.refs b 0 }) (s.hash b),
+        park-size b (record s { refs = upd s.refs b 0 }) (s.hash b))
+release_at-total b s i (suc (suc r)) er = grind_qf (sum-upd s.size b (suc r) s.refs, i.outside b)
+
+pub release_total : (b : ℕ) (s : Alloc) → Inv s → OnSome (λ t. suc (total_refs t) ≡ total_refs s) (release b s)
+unfolding release
+release_total b s i = release_at-total b s i (s.refs b) refl
+
+unfoldable pub cnt_below : ℕ → List ℕ → ℕ
+cnt_below n [] = 0
+cnt_below n (x ∷ l) = cond (ltb x n) (suc (cnt_below n l)) (cnt_below n l)
+
+pub sum-ext : (n : ℕ) (f g : ℕ → ℕ) → ((b : ℕ) → b < n → f b ≡ g b) → sum_below n f ≡ sum_below n g
+unfolding sum_below
+sum-ext zero f g h = refl
+sum-ext (suc n) f g h = grind_qf (sum-ext n f g (λ b hb. h b (grind_qf hb)), h n)
+
+pub sum-add : (n : ℕ) (f g : ℕ → ℕ) → sum_below n (λ b. f b + g b) ≡ sum_below n f + sum_below n g
+unfolding sum_below
+sum-add zero f g = refl
+sum-add (suc n) f g = grind_qf (sum-add n f g)
+
+pub sum-one : (n : ℕ) → sum_below n (λ b. 1) ≡ n
+unfolding sum_below
+sum-one zero = refl
+sum-one (suc n) = grind_qf (sum-one n)
+
+sum-point : (n x : ℕ) → sum_below n (λ b. cond (eqb b x) 1 0) ≡ cond (ltb x n) 1 0
+unfolding sum_below
+sum-point zero x = grind_qf (ltb-eq-false_iff x 0)
+sum-point (suc n) x = grind_qf (sum-point n x, eqb-eq-true_iff n x, eqb-eq-false_iff n x, ltb-eq-true_iff x n,
+    ltb-eq-false_iff x n, ltb-eq-true_iff x (suc n), ltb-eq-false_iff x (suc n))
+
+sum-cnt : (n : ℕ) (l : List ℕ) → sum_below n (λ b. cnt b l) ≡ cnt_below n l
+unfolding cnt cnt_below
+sum-cnt n [] = grind_qf (sum-one n, sum-ext n (λ b. 0) (λ b. 0) (λ b hb. refl), sum-add n (λ b. 0) (λ b. 0))
+sum-cnt n (x ∷ l) =
+    let split = sum-ext n (λ b. cnt b (x ∷ l)) (λ b. cnt b l + cond (eqb b x) 1 0)
+        (λ b hb. grind_qf (eqb-eq-true_iff b x, eqb-eq-false_iff b x)) in
+    grind_qf (split, sum-add n (λ b. cnt b l) (λ b. cond (eqb b x) 1 0), sum-cnt n l, sum-point n x,
+        ltb-eq-true_iff x n, ltb-eq-false_iff x n)
+
+cnt_below-all : (n : ℕ) (l : List ℕ) → ((b : ℕ) → n ≤ b → cnt b l ≡ 0) → cnt_below n l ≡ length l
+unfolding cnt cnt_below length
+cnt_below-all n [] h = refl
+cnt_below-all n (x ∷ l) h =
+    grind_qf (cnt_below-all n l (λ b hb. grind_qf (h b hb, eqb-eq-true_iff b x, eqb-eq-false_iff b x)), h x,
+        eqb-eq-true_iff x x, ltb-eq-true_iff x n, ltb-eq-false_iff x n)
+
+pub partition_count : (s : Alloc) → Inv s → num_available s + held s ≡ s.size
+unfolding num_available held
+partition_count s i =
+    let whole = sum-ext s.size (λ b. (cnt b s.free + cnt b s.evict) + min (s.refs b) 1) (λ b. 1) (λ b hb. i.part b hb) in
+    grind_qf (whole, sum-one s.size,
+        sum-add s.size (λ b. cnt b s.free + cnt b s.evict) (λ b. min (s.refs b) 1),
+        sum-add s.size (λ b. cnt b s.free) (λ b. cnt b s.evict),
+        sum-cnt s.size s.free, sum-cnt s.size s.evict,
+        cnt_below-all s.size s.free (λ b hb. grind_qf (i.outside b hb)),
+        cnt_below-all s.size s.evict (λ b hb. grind_qf (i.outside b hb)))
+
+unfoldable pub drain : Alloc → ℕ → List ℕ
+drain s zero = []
+drain s (suc k) = elim (alloc s) [ none ↦ [] | some r ↦ r.0 ∷ drain r.1 k ]
+
+drain-evict : (n : ℕ) (r : ℕ → ℕ) (h : ℕ → Option ℕ) (e : List ℕ)
+    → drain (record { size = n; free = []; refs = r; hash = h; evict = e }) (length e) ≡ e
+unfolding drain alloc length
+drain-evict n r h [] = refl
+drain-evict n r h (y ∷ ys) = grind_qf (drain-evict n (upd r y 1) (upd h y none) ys)
+
+drain-all : (n : ℕ) (xs : List ℕ) (r : ℕ → ℕ) (h : ℕ → Option ℕ) (e : List ℕ)
+    → drain (record { size = n; free = xs; refs = r; hash = h; evict = e }) (length (xs ++ e)) ≡ xs ++ e
+unfolding drain alloc length
+drain-all n [] r h e = drain-evict n r h e
+drain-all n (x ∷ xs) r h e = grind_qf (drain-all n xs (upd r x 1) h e)
+
+pub length-append : (l m : List ℕ) → length (l ++ m) ≡ length l + length m
+unfolding length
+length-append [] m = omega
+length-append (x ∷ l) m = grind_qf (length-append l m)
+
+pub alloc_order : (s : Alloc) → drain s (num_available s) ≡ s.free ++ s.evict
+unfolding num_available
+alloc_order s = rw (← length-append s.free s.evict) (drain-all s.size s.free s.refs s.hash s.evict)
+
+pub release_available : (b : ℕ) (s : Alloc) → Inv s → s.refs b ≡ 1
+    → OnSome (λ t. (t.refs b ≡ 0) × (num_available t ≡ suc (num_available s))
+        × (0 < cnt b (drain t (num_available t)))) (release b s)
+unfolding release release_at OnSome park num_available length upd cnt
+release_available b s i e = rw e (go (s.hash b) refl)
+  where
+    go : (o : Option ℕ) → s.hash b ≡ o
+        → OnSome (λ t. (t.refs b ≡ 0) × (num_available t ≡ suc (num_available s))
+            × (0 < cnt b (drain t (num_available t)))) (release_at b s 1)
+    go none eo =
+        let t = record s { refs = upd s.refs b 0; free = b ∷ s.free } in
+        rw eo (grind_qf (alloc_order t, cnt-append b t.free t.evict, eqb-eq-true_iff b b))
+    go (some k) eo =
+        let t = record s { refs = upd s.refs b 0; evict = s.evict ++ [ b ] } in
+        rw eo (grind_qf (alloc_order t, cnt-append b t.free t.evict, cnt-append b s.evict [ b ],
+            length-append s.evict [ b ], eqb-eq-true_iff b b))

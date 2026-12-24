@@ -1,0 +1,1445 @@
+[
+  {
+    "input": {
+      "blocks": 0,
+      "ops": [
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "retain",
+          "block": 0
+        },
+        {
+          "op": "release",
+          "block": 0
+        },
+        {
+          "op": "register",
+          "block": 0,
+          "key": 1
+        },
+        {
+          "op": "unregister",
+          "block": 0
+        },
+        {
+          "op": "lookup",
+          "key": 1
+        },
+        {
+          "op": "reset_cache"
+        }
+      ]
+    },
+    "output": [
+      {
+        "result": null,
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": []
+      },
+      {
+        "result": "error",
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": []
+      },
+      {
+        "result": "error",
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": []
+      },
+      {
+        "result": "error",
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": []
+      },
+      {
+        "result": "error",
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": []
+      },
+      {
+        "result": null,
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": []
+      },
+      {
+        "result": "ok",
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": []
+      }
+    ]
+  },
+  {
+    "input": {
+      "blocks": 3,
+      "ops": [
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "alloc"
+        }
+      ]
+    },
+    "output": [
+      {
+        "result": 0,
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          0,
+          0
+        ]
+      },
+      {
+        "result": 1,
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "result": 2,
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "result": null,
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          1
+        ]
+      }
+    ]
+  },
+  {
+    "input": {
+      "blocks": 3,
+      "ops": [
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "release",
+          "block": 0
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "release",
+          "block": 2
+        },
+        {
+          "op": "release",
+          "block": 1
+        },
+        {
+          "op": "alloc"
+        }
+      ]
+    },
+    "output": [
+      {
+        "result": 0,
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          0,
+          0
+        ]
+      },
+      {
+        "result": 1,
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "result": 0,
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "result": 2,
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          0,
+          0
+        ]
+      },
+      {
+        "result": 1,
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          0
+        ]
+      }
+    ]
+  },
+  {
+    "input": {
+      "blocks": 2,
+      "ops": [
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "retain",
+          "block": 0
+        },
+        {
+          "op": "retain",
+          "block": 0
+        },
+        {
+          "op": "release",
+          "block": 0
+        },
+        {
+          "op": "release",
+          "block": 0
+        },
+        {
+          "op": "release",
+          "block": 0
+        },
+        {
+          "op": "release",
+          "block": 0
+        }
+      ]
+    },
+    "output": [
+      {
+        "result": 0,
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          2,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          3,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          2,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          0,
+          0
+        ]
+      },
+      {
+        "result": "error",
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          0,
+          0
+        ]
+      }
+    ]
+  },
+  {
+    "input": {
+      "blocks": 2,
+      "ops": [
+        {
+          "op": "retain",
+          "block": 0
+        },
+        {
+          "op": "retain",
+          "block": 5
+        },
+        {
+          "op": "release",
+          "block": 1
+        },
+        {
+          "op": "release",
+          "block": 9
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "retain",
+          "block": 1
+        },
+        {
+          "op": "release",
+          "block": 1
+        }
+      ]
+    },
+    "output": [
+      {
+        "result": "error",
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          0,
+          0
+        ]
+      },
+      {
+        "result": "error",
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          0,
+          0
+        ]
+      },
+      {
+        "result": "error",
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          0,
+          0
+        ]
+      },
+      {
+        "result": "error",
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          0,
+          0
+        ]
+      },
+      {
+        "result": 0,
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          0
+        ]
+      },
+      {
+        "result": "error",
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          0
+        ]
+      },
+      {
+        "result": "error",
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          0
+        ]
+      }
+    ]
+  },
+  {
+    "input": {
+      "blocks": 3,
+      "ops": [
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "register",
+          "block": 0,
+          "key": 7
+        },
+        {
+          "op": "lookup",
+          "key": 7
+        },
+        {
+          "op": "register",
+          "block": 1,
+          "key": 8
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "register",
+          "block": 1,
+          "key": 7
+        },
+        {
+          "op": "register",
+          "block": 0,
+          "key": 8
+        },
+        {
+          "op": "release",
+          "block": 0
+        },
+        {
+          "op": "lookup",
+          "key": 7
+        },
+        {
+          "op": "retain",
+          "block": 0
+        },
+        {
+          "op": "release",
+          "block": 0
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "lookup",
+          "key": 7
+        },
+        {
+          "op": "alloc"
+        }
+      ]
+    },
+    "output": [
+      {
+        "result": 0,
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          0,
+          0
+        ]
+      },
+      {
+        "result": true,
+        "free": 2,
+        "evictable": 0,
+        "cached": 1,
+        "refs": [
+          1,
+          0,
+          0
+        ]
+      },
+      {
+        "result": 0,
+        "free": 2,
+        "evictable": 0,
+        "cached": 1,
+        "refs": [
+          1,
+          0,
+          0
+        ]
+      },
+      {
+        "result": "error",
+        "free": 2,
+        "evictable": 0,
+        "cached": 1,
+        "refs": [
+          1,
+          0,
+          0
+        ]
+      },
+      {
+        "result": 1,
+        "free": 1,
+        "evictable": 0,
+        "cached": 1,
+        "refs": [
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "result": false,
+        "free": 1,
+        "evictable": 0,
+        "cached": 1,
+        "refs": [
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "result": "error",
+        "free": 1,
+        "evictable": 0,
+        "cached": 1,
+        "refs": [
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 1,
+        "evictable": 1,
+        "cached": 1,
+        "refs": [
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "result": 0,
+        "free": 1,
+        "evictable": 1,
+        "cached": 1,
+        "refs": [
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 1,
+        "evictable": 0,
+        "cached": 1,
+        "refs": [
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 1,
+        "evictable": 1,
+        "cached": 1,
+        "refs": [
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "result": 2,
+        "free": 0,
+        "evictable": 1,
+        "cached": 1,
+        "refs": [
+          0,
+          1,
+          1
+        ]
+      },
+      {
+        "result": 0,
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "result": null,
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "result": null,
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          1
+        ]
+      }
+    ]
+  },
+  {
+    "input": {
+      "blocks": 3,
+      "ops": [
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "register",
+          "block": 0,
+          "key": 10
+        },
+        {
+          "op": "register",
+          "block": 1,
+          "key": 11
+        },
+        {
+          "op": "register",
+          "block": 2,
+          "key": 12
+        },
+        {
+          "op": "release",
+          "block": 1
+        },
+        {
+          "op": "release",
+          "block": 0
+        },
+        {
+          "op": "release",
+          "block": 2
+        },
+        {
+          "op": "lookup",
+          "key": 11
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "lookup",
+          "key": 11
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "lookup",
+          "key": 12
+        }
+      ]
+    },
+    "output": [
+      {
+        "result": 0,
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          0,
+          0
+        ]
+      },
+      {
+        "result": 1,
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "result": 2,
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "result": true,
+        "free": 0,
+        "evictable": 0,
+        "cached": 1,
+        "refs": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "result": true,
+        "free": 0,
+        "evictable": 0,
+        "cached": 2,
+        "refs": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "result": true,
+        "free": 0,
+        "evictable": 0,
+        "cached": 3,
+        "refs": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 0,
+        "evictable": 1,
+        "cached": 3,
+        "refs": [
+          1,
+          0,
+          1
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 0,
+        "evictable": 2,
+        "cached": 3,
+        "refs": [
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 0,
+        "evictable": 3,
+        "cached": 3,
+        "refs": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "result": 1,
+        "free": 0,
+        "evictable": 3,
+        "cached": 3,
+        "refs": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "result": 1,
+        "free": 0,
+        "evictable": 2,
+        "cached": 2,
+        "refs": [
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "result": null,
+        "free": 0,
+        "evictable": 2,
+        "cached": 2,
+        "refs": [
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "result": 0,
+        "free": 0,
+        "evictable": 1,
+        "cached": 1,
+        "refs": [
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "result": 2,
+        "free": 0,
+        "evictable": 1,
+        "cached": 1,
+        "refs": [
+          1,
+          1,
+          0
+        ]
+      }
+    ]
+  },
+  {
+    "input": {
+      "blocks": 2,
+      "ops": [
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "register",
+          "block": 0,
+          "key": 5
+        },
+        {
+          "op": "unregister",
+          "block": 0
+        },
+        {
+          "op": "lookup",
+          "key": 5
+        },
+        {
+          "op": "release",
+          "block": 0
+        },
+        {
+          "op": "unregister",
+          "block": 0
+        },
+        {
+          "op": "unregister",
+          "block": 1
+        },
+        {
+          "op": "register",
+          "block": 0,
+          "key": 5
+        },
+        {
+          "op": "alloc"
+        }
+      ]
+    },
+    "output": [
+      {
+        "result": 0,
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          0
+        ]
+      },
+      {
+        "result": true,
+        "free": 1,
+        "evictable": 0,
+        "cached": 1,
+        "refs": [
+          1,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          0
+        ]
+      },
+      {
+        "result": null,
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          0,
+          0
+        ]
+      },
+      {
+        "result": "error",
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          0,
+          0
+        ]
+      },
+      {
+        "result": "error",
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          0,
+          0
+        ]
+      },
+      {
+        "result": "error",
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          0,
+          0
+        ]
+      },
+      {
+        "result": 0,
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          0
+        ]
+      }
+    ]
+  },
+  {
+    "input": {
+      "blocks": 4,
+      "ops": [
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "register",
+          "block": 0,
+          "key": 1
+        },
+        {
+          "op": "register",
+          "block": 1,
+          "key": 2
+        },
+        {
+          "op": "release",
+          "block": 1
+        },
+        {
+          "op": "release",
+          "block": 0
+        },
+        {
+          "op": "reset_cache"
+        },
+        {
+          "op": "lookup",
+          "key": 1
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "alloc"
+        }
+      ]
+    },
+    "output": [
+      {
+        "result": 0,
+        "free": 3,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "result": 1,
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          0,
+          0
+        ]
+      },
+      {
+        "result": 2,
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "result": true,
+        "free": 1,
+        "evictable": 0,
+        "cached": 1,
+        "refs": [
+          1,
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "result": true,
+        "free": 1,
+        "evictable": 0,
+        "cached": 2,
+        "refs": [
+          1,
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 1,
+        "evictable": 1,
+        "cached": 2,
+        "refs": [
+          1,
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 1,
+        "evictable": 2,
+        "cached": 2,
+        "refs": [
+          0,
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 3,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          0,
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "result": null,
+        "free": 3,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          0,
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "result": 1,
+        "free": 2,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          0,
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "result": 0,
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "result": 3,
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "result": null,
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1,
+          1,
+          1
+        ]
+      }
+    ]
+  },
+  {
+    "input": {
+      "blocks": 2,
+      "ops": [
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "register",
+          "block": 0,
+          "key": 3
+        },
+        {
+          "op": "release",
+          "block": 0
+        },
+        {
+          "op": "retain",
+          "block": 0
+        },
+        {
+          "op": "register",
+          "block": 0,
+          "key": 4
+        },
+        {
+          "op": "lookup",
+          "key": 3
+        },
+        {
+          "op": "release",
+          "block": 0
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "lookup",
+          "key": 3
+        },
+        {
+          "op": "alloc"
+        },
+        {
+          "op": "alloc"
+        }
+      ]
+    },
+    "output": [
+      {
+        "result": 0,
+        "free": 1,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          0
+        ]
+      },
+      {
+        "result": true,
+        "free": 1,
+        "evictable": 0,
+        "cached": 1,
+        "refs": [
+          1,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 1,
+        "evictable": 1,
+        "cached": 1,
+        "refs": [
+          0,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 1,
+        "evictable": 0,
+        "cached": 1,
+        "refs": [
+          1,
+          0
+        ]
+      },
+      {
+        "result": "error",
+        "free": 1,
+        "evictable": 0,
+        "cached": 1,
+        "refs": [
+          1,
+          0
+        ]
+      },
+      {
+        "result": 0,
+        "free": 1,
+        "evictable": 0,
+        "cached": 1,
+        "refs": [
+          1,
+          0
+        ]
+      },
+      {
+        "result": "ok",
+        "free": 1,
+        "evictable": 1,
+        "cached": 1,
+        "refs": [
+          0,
+          0
+        ]
+      },
+      {
+        "result": 1,
+        "free": 0,
+        "evictable": 1,
+        "cached": 1,
+        "refs": [
+          0,
+          1
+        ]
+      },
+      {
+        "result": 0,
+        "free": 0,
+        "evictable": 1,
+        "cached": 1,
+        "refs": [
+          0,
+          1
+        ]
+      },
+      {
+        "result": 0,
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1
+        ]
+      },
+      {
+        "result": null,
+        "free": 0,
+        "evictable": 0,
+        "cached": 0,
+        "refs": [
+          1,
+          1
+        ]
+      }
+    ]
+  }
+]

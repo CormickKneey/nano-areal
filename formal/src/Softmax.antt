@@ -1,0 +1,133 @@
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
+
+unfoldable pub concat : {A : Type 0} → List (List A) → List A
+concat [] = []
+concat (b ∷ bs) = b ++ concat bs
+
+pub app-assoc : {A : Type 0} (a b c : List A) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+app-assoc [] b c = refl
+app-assoc (x ∷ a) b c = ap (λ l. x ∷ l) (app-assoc a b c)
+
+pub app-nil : {A : Type 0} (a : List A) → a ++ [] ≡ a
+app-nil [] = refl
+app-nil (x ∷ a) = ap (λ l. x ∷ l) (app-nil a)
+
+mod _ {F : Type 0} (add mul sub mx : F → F → F) (exp : F → F) (z bot : F)
+    (add-assoc : (a b c : F) → add (add a b) c ≡ add a (add b c))
+    (zero-add : (a : F) → add z a ≡ a)
+    (mul-assoc : (a b c : F) → mul (mul a b) c ≡ mul a (mul b c))
+    (mul-comm : (a b : F) → mul a b ≡ mul b a)
+    (add-mul : (a b c : F) → mul (add a b) c ≡ add (mul a c) (mul b c))
+    (zero-mul : (a : F) → mul z a ≡ z)
+    (mx-assoc : (a b c : F) → mx (mx a b) c ≡ mx a (mx b c))
+    (mx-comm : (a b : F) → mx a b ≡ mx b a)
+    (bot-mx : (a : F) → mx bot a ≡ a)
+    (exp-sub : (a b c : F) → mul (exp (sub a b)) (exp (sub b c)) ≡ exp (sub a c)) where
+
+  unfoldable pub maxs_from : F → List (F × F) → F
+  maxs_from a [] = a
+  maxs_from a (x ∷ l) = maxs_from (mx a x.0) l
+
+  unfoldable pub maxs : List (F × F) → F
+  maxs l = maxs_from bot l
+
+  unfoldable pub sumexp : F → List (F × F) → F
+  sumexp m [] = z
+  sumexp m (x ∷ l) = add (exp (sub x.0 m)) (sumexp m l)
+
+  unfoldable pub sumv : F → List (F × F) → F
+  sumv m [] = z
+  sumv m (x ∷ l) = add (mul (exp (sub x.0 m)) x.1) (sumv m l)
+
+  unfoldable pub full : List (F × F) → F × F × F
+  full l = (maxs l, sumexp (maxs l) l, sumv (maxs l) l)
+
+  unfoldable pub absorb : F × F × F → List (F × F) → F × F × F
+  absorb s b =
+      let m = mx s.0 (maxs b) in
+      (m, add (mul s.1 (exp (sub s.0 m))) (sumexp m b), add (mul s.2 (exp (sub s.0 m))) (sumv m b))
+
+  unfoldable pub online : F × F × F → List (List (F × F)) → F × F × F
+  online s [] = s
+  online s (b ∷ bs) = online (absorb s b) bs
+
+  pub start : F × F × F
+  start = (bot, z, z)
+
+  pub maxs_from-mx : (a : F) (l : List (F × F)) → maxs_from a l ≡ mx a (maxs_from bot l)
+  unfolding maxs_from
+  maxs_from-mx a [] = sym (mx-comm a bot ∙ bot-mx a)
+  maxs_from-mx a (x ∷ l) =
+      maxs_from-mx (mx a x.0) l
+          ∙ mx-assoc a x.0 (maxs_from bot l)
+          ∙ ap (λ y. mx a y) (sym (maxs_from-mx x.0 l))
+          ∙ ap (λ y. mx a (maxs_from y l)) (sym (bot-mx x.0))
+
+  pub maxs_from-app : (a : F) (p q : List (F × F)) → maxs_from a (p ++ q) ≡ maxs_from (maxs_from a p) q
+  unfolding maxs_from
+  maxs_from-app a [] q = refl
+  maxs_from-app a (x ∷ p) q = maxs_from-app (mx a x.0) p q
+
+  pub maxs-app : (p q : List (F × F)) → maxs (p ++ q) ≡ mx (maxs p) (maxs q)
+  unfolding maxs maxs_from
+  maxs-app p q = maxs_from-app bot p q ∙ maxs_from-mx (maxs_from bot p) q
+
+  pub sumexp-app : (m : F) (p q : List (F × F)) → sumexp m (p ++ q) ≡ add (sumexp m p) (sumexp m q)
+  unfolding sumexp
+  sumexp-app m [] q = sym (zero-add (sumexp m q))
+  sumexp-app m (x ∷ p) q =
+      ap (λ y. add (exp (sub x.0 m)) y) (sumexp-app m p q) ∙ sym (add-assoc (exp (sub x.0 m)) (sumexp m p) (sumexp m q))
+
+  pub sumv-app : (m : F) (p q : List (F × F)) → sumv m (p ++ q) ≡ add (sumv m p) (sumv m q)
+  unfolding sumv
+  sumv-app m [] q = sym (zero-add (sumv m q))
+  sumv-app m (x ∷ p) q =
+      ap (λ y. add (mul (exp (sub x.0 m)) x.1) y) (sumv-app m p q)
+          ∙ sym (add-assoc (mul (exp (sub x.0 m)) x.1) (sumv m p) (sumv m q))
+
+  pub sumexp-rescale : (m m' : F) (p : List (F × F)) → mul (sumexp m p) (exp (sub m m')) ≡ sumexp m' p
+  unfolding sumexp
+  sumexp-rescale m m' [] = zero-mul (exp (sub m m'))
+  sumexp-rescale m m' (x ∷ p) =
+      add-mul (exp (sub x.0 m)) (sumexp m p) (exp (sub m m'))
+          ∙ ap (λ y. add y (mul (sumexp m p) (exp (sub m m')))) (exp-sub x.0 m m')
+          ∙ ap (λ y. add (exp (sub x.0 m')) y) (sumexp-rescale m m' p)
+
+  pub sumv-rescale : (m m' : F) (p : List (F × F)) → mul (sumv m p) (exp (sub m m')) ≡ sumv m' p
+  unfolding sumv
+  sumv-rescale m m' [] = zero-mul (exp (sub m m'))
+  sumv-rescale m m' (x ∷ p) =
+      let e = exp (sub m m') in
+      let w = exp (sub x.0 m) in
+      let term : mul (mul w x.1) e ≡ mul (exp (sub x.0 m')) x.1 =
+          mul-assoc w x.1 e ∙ ap (λ y. mul w y) (mul-comm x.1 e) ∙ sym (mul-assoc w e x.1)
+              ∙ ap (λ y. mul y x.1) (exp-sub x.0 m m') in
+      add-mul (mul w x.1) (sumv m p) e
+          ∙ ap (λ y. add y (mul (sumv m p) e)) term
+          ∙ ap (λ y. add (mul (exp (sub x.0 m')) x.1) y) (sumv-rescale m m' p)
+
+  pub absorb-full : (p b : List (F × F)) → absorb (full p) b ≡ full (p ++ b)
+  unfolding absorb maxs full sumexp sumv
+  absorb-full p b =
+      let m = maxs p in
+      let m' = mx m (maxs b) in
+      let k : m' ≡ maxs (p ++ b) = sym (maxs-app p b) in
+      let l : add (mul (sumexp m p) (exp (sub m m'))) (sumexp m' b) ≡ sumexp m' (p ++ b) =
+          ap (λ y. add y (sumexp m' b)) (sumexp-rescale m m' p) ∙ sym (sumexp-app m' p b) in
+      let a : add (mul (sumv m p) (exp (sub m m'))) (sumv m' b) ≡ sumv m' (p ++ b) =
+          ap (λ y. add y (sumv m' b)) (sumv-rescale m m' p) ∙ sym (sumv-app m' p b) in
+      λ i. (k i, (l ∙ ap (λ y. sumexp y (p ++ b)) k) i, (a ∙ ap (λ y. sumv y (p ++ b)) k) i)
+
+  pub online-full : (p : List (F × F)) (bs : List (List (F × F))) → online (full p) bs ≡ full (p ++ concat bs)
+  unfolding online full concat
+  online-full p [] = ap (λ y. full y) (sym (app-nil p))
+  online-full p (b ∷ bs) =
+      ap (λ s. online s bs) (absorb-full p b) ∙ online-full (p ++ b) bs ∙ ap (λ y. full y) (app-assoc p b (concat bs))
+
+  pub online_equals_full : (bs : List (List (F × F))) → online start bs ≡ full (concat bs)
+  unfolding start full maxs sumexp sumv maxs_from
+  online_equals_full bs = online-full [] bs
+
+  pub any_partition_agrees : (bs bs' : List (List (F × F))) → concat bs ≡ concat bs' → online start bs ≡ online start bs'
+  any_partition_agrees bs bs' e = online_equals_full bs ∙ ap (λ y. full y) e ∙ sym (online_equals_full bs')

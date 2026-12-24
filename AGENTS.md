@@ -104,7 +104,17 @@ Every change passes all five:
 
 ### Formal
 - `formal/` is an AnTT project (`third_party/rattle`): one module per abstraction; each holds an abstract model of the
-  interface, its spec functions and theorems.
+  interface, its spec functions and theorems. `<Module>Vectors.antt` builds the vectors; `Json.antt` renders them.
+
+  | module | abstraction | vectors → `tests/spec.rs` |
+  |---|---|---|
+  | `Kv`, `KvStore` | `BlockAllocator`, `PagedStore` ⊑ `DenseStore`, begin → attend → commit/abort | `kv`, `kv_store` → archon-nn |
+  | `Sampler` | Philox4x32-10, draws keyed by (seed, tokens generated) | `sampler` → archon-engine |
+  | `PrefixCache` | media-aware block hash chain ⇔ shared prefix | `prefix_cache` → archon-engine |
+  | `Engine` | any schedule (batching, chunking, cache, preemption) ≡ solo decode | — |
+  | `Text` | stop-sequence truncation, chunking-invariant | `text` → archon-tokenizer |
+  | `Rl` | GRPO advantages, staleness filter, submission modes | `rl` → archon-train, archon-rl |
+  | `Softmax` | blocked online softmax ≡ full softmax | — |
 - No holes, no `axiom`; assumptions (hash injectivity, row-independent steps, …) are explicit hypotheses.
 - Spec functions generate `formal/vectors/<module>.json` through `tools/formal/gen_vectors.py`; the implementing
   crate's `tests/spec.rs` reproduces every vector bit-exactly.

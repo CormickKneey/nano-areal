@@ -1,0 +1,69 @@
+from Prim.Native.Nat use ℕ, zero, suc, ◌/◌, ◌%◌
+from Prim.Native.Char use Char, code
+from Prim.Native.String use String, slice, [] as []ˢ, ◌∷◌ as ◌∷ˢ◌, ◌++◌ as ◌++ˢ◌
+from native.Bool use eqb, ltb
+from native.Int use ℤ, 𝟘, leb as lebᶻ, nat_abs
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, map
+from std.Option use Option, some, none
+
+pub digit : ℕ → String
+digit d = slice "0123456789" d (suc d)
+
+pub dec_fuel : ℕ → ℕ → String
+dec_fuel zero n = digit (n % 10)
+dec_fuel (suc f) n = cond (ltb n 10) (digit n) (dec_fuel f (n / 10) ++ˢ digit (n % 10))
+
+pub num : ℕ → String
+num n = dec_fuel 24 n
+
+pub esc_char : Char → String
+esc_char c = cond (eqb (code c) 34) "\\\"" (cond (eqb (code c) 92) "\\\\" (cond (eqb (code c) 10) "\\n"
+    (cond (eqb (code c) 9) "\\t" (c ∷ˢ []ˢ))))
+
+pub esc : String → String
+esc []ˢ = ""
+esc (c ∷ˢ s) = esc_char c ++ˢ esc s
+
+pub str : String → String
+str s = "\"" ++ˢ esc s ++ˢ "\""
+
+pub join : List String → String
+join [] = ""
+join (x ∷ []) = x
+join (x ∷ y ∷ l) = x ++ˢ "," ++ˢ join (y ∷ l)
+
+pub arr : List String → String
+arr l = "[" ++ˢ join l ++ˢ "]"
+
+pub field : String × String → String
+field kv = str kv.0 ++ˢ ":" ++ˢ kv.1
+
+pub obj : List (String × String) → String
+obj l = "{" ++ˢ join (map field l) ++ˢ "}"
+
+pub int : ℤ → String
+int z = cond (lebᶻ 𝟘 z) (num (nat_abs z)) ("-" ++ˢ num (nat_abs z))
+
+pub ints : List ℤ → String
+ints l = arr (map int l)
+
+pub nums : List ℕ → String
+nums l = arr (map num l)
+
+pub strs : List String → String
+strs l = arr (map str l)
+
+pub boolean : Bool → String
+boolean true = "true"
+boolean false = "false"
+
+pub null : String
+null = "null"
+
+pub opt : {A : Type 0} → (A → String) → Option A → String
+opt f none = null
+opt f (some a) = f a
+
+pub case : String → String → String
+case i o = obj (("input", i) ∷ ("output", o) ∷ [])
