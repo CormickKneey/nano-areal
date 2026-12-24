@@ -586,3 +586,107 @@ def test_parse_decision_missing_tag_think_uses_prose_or_invalid_label():
         "Selected action: INVALID (missing <action> tag) "
         "(direct model output without <think> tag)"
     )
+
+
+def test_card_effect_text_in_power_log_and_prompt(tmp_path):
+    import json
+
+    from skydive.cards import CardDatabase
+    from skydive.power_log import HandCardState, HeroState, MinionState, PowerLogParser
+
+    cards_json = tmp_path / "cards.json"
+    cards_json.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "BGS_119",
+                    "name": "Crackling Cyclone",
+                    "type": "MINION",
+                    "race": "ELEMENTAL",
+                    "techLevel": 2,
+                    "text": "<b>Divine Shield</b>, <b>Windfury</b>",
+                },
+                {
+                    "id": "TB_BaconShop_HP_022",
+                    "name": "Reborn Rites",
+                    "type": "HERO_POWER",
+                    "text": "Give a friendly minion <b>Reborn</b> for next combat.",
+                },
+                {
+                    "id": "BGS_115",
+                    "name": "Sellemental",
+                    "type": "MINION",
+                    "race": "ELEMENTAL",
+                    "techLevel": 1,
+                    "text": "When you sell this, add a 2/2 Elemental to your hand.",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    db = CardDatabase(cache_path=cards_json)
+    parser = PowerLogParser(card_db=db)
+    assert parser.card_db.resolve("BGS_119").name == "Crackling Cyclone"
+    assert "Divine Shield" in parser.card_db.resolve("BGS_119").text
+
+    state = BattlegroundsState(
+        game_id="g1",
+        turn=3,
+        phase="recruiting",
+        hero=HeroState(
+            entity_id=1,
+            card_id="TB_BaconShop_HERO_22",
+            name="The Lich King",
+            health=30,
+            max_health=30,
+            hero_power_id=2,
+            hero_power_card_id="TB_BaconShop_HP_022",
+            hero_power_name="Reborn Rites",
+            hero_power_cost=0,
+            hero_power_text=db.resolve("TB_BaconShop_HP_022").text,
+        ),
+        gold=5,
+        max_gold=5,
+        tavern_tier=2,
+        upgrade_cost=7,
+        shop=[
+            MinionState(
+                entity_id=10,
+                card_id="BGS_115",
+                name="Sellemental",
+                position=1,
+                atk=2,
+                health=2,
+                max_health=2,
+                minion_type="Elemental",
+                text=db.resolve("BGS_115").text,
+            )
+        ],
+        hand=[
+            HandCardState(
+                entity_id=11,
+                card_id="GAME_005",
+                name="The Coin",
+                position=1,
+                card_type="SPELL",
+                cost=0,
+                text="Gain 1 Gold this turn only.",
+            )
+        ],
+    )
+    txt = format_state_text(state)
+    assert "Give a friendly minion Reborn" in txt
+    assert "When you sell this, add a 2/2 Elemental" in txt
+    assert "Gain 1 Gold this turn only." in txt
+
+    actions = generate_legal_actions(state)
+    buy_label = next(a.label for a in actions if a.action_type == "BUY")
+    hp_label = next(a.label for a in actions if a.action_type == "HERO_POWER")
+    spell_label = next(a.label for a in actions if a.action_type == "PLAY")
+    assert "When you sell this" in buy_label
+    assert "Reborn" in hp_label
+    assert "Gain 1 Gold" in spell_label
+
+    msgs = build_prompt(state, actions)
+    assert len(msgs) == 2
+    assert "When you sell this" in msgs[1]["content"]

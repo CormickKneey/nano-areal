@@ -8,6 +8,11 @@ import httpx
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _isolate_card_database_cache(monkeypatch, tmp_path):
+    monkeypatch.setenv("BG_CARDS_JSON", str(tmp_path / "__no_cards_cache__.json"))
+
+
 def gs(body: str, src: str = "GameState.DebugPrintPower") -> str:
     return f"D 18:00:01.0000001 {src}() - {body}"
 

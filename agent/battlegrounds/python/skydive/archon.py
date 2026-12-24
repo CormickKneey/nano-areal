@@ -63,6 +63,21 @@ def _episode_payload(item: Mapping[str, Any]) -> dict[str, Any]:
         if not math.isfinite(advantage):
             raise ValueError(f"episode {episode_id}: advantage must be finite")
         payload["advantage"] = advantage
+    info = item.get("info")
+    if isinstance(info, Mapping) and info:
+        clean_info: dict[str, float] = {}
+        for k, v in info.items():
+            fv = float(v)
+            if math.isfinite(fv):
+                clean_info[str(k)] = fv
+        if clean_info:
+            payload["info"] = clean_info
+    for bool_key in ("state_changed", "action_valid"):
+        if item.get(bool_key) is not None:
+            payload[bool_key] = bool(item[bool_key])
+    for str_key in ("episode_outcome", "decision_kind"):
+        if item.get(str_key) is not None:
+            payload[str_key] = str(item[str_key])
     return payload
 
 

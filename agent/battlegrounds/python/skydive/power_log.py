@@ -274,6 +274,7 @@ class HeroState:
     hero_power_cost: int = 0
     hero_power_exhausted: bool = False
     hero_power_passive: bool = False
+    hero_power_text: str = ""
 
     @property
     def effective_hp(self) -> int:
@@ -289,9 +290,11 @@ class HeroState:
             "armor": self.armor,
             "damage": self.damage,
             "effective_hp": self.effective_hp,
+            "hero_power_card_id": self.hero_power_card_id,
             "hero_power_name": self.hero_power_name,
             "hero_power_cost": self.hero_power_cost,
             "hero_power_exhausted": self.hero_power_exhausted,
+            "hero_power_text": self.hero_power_text,
         }
 
 
@@ -311,6 +314,7 @@ class MinionState:
     frozen: bool = False
     golden: bool = False
     card_type: str = "MINION"
+    text: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -327,6 +331,7 @@ class MinionState:
             "frozen": self.frozen,
             "golden": self.golden,
             "card_type": self.card_type,
+            "text": self.text,
         }
 
 
@@ -343,6 +348,7 @@ class HandCardState:
     minion_type: str = ""
     keywords: list[str] = field(default_factory=list)
     needs_target: bool = False
+    text: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -357,6 +363,7 @@ class HandCardState:
             "minion_type": self.minion_type,
             "keywords": list(self.keywords),
             "needs_target": self.needs_target,
+            "text": self.text,
         }
 
 
@@ -1334,9 +1341,11 @@ class PowerLogParser:
 
         hp_name = ""
         hp_passive = False
+        hp_text = ""
         if hp_ent is not None:
             hp_info = self.card_db.resolve(hp_ent.card_id, fallback_name=hp_ent.name)
             hp_name = hp_info.name
+            hp_text = hp_info.text
             hp_passive = (
                 _as_bool(hp_ent.tags.get("HIDE_COST"))
                 or "passive" in hp_info.text.lower()
@@ -1356,6 +1365,7 @@ class PowerLogParser:
             hero_power_cost=hp_ent.cost if hp_ent else 0,
             hero_power_exhausted=hp_ent.exhausted if hp_ent else False,
             hero_power_passive=hp_passive,
+            hero_power_text=hp_text,
         )
 
     def _to_minion_state(self, ent: EntityState, default_cost: int = 3) -> MinionState:
@@ -1378,6 +1388,7 @@ class PowerLogParser:
             frozen=ent.frozen,
             golden=ent.golden,
             card_type=ent.card_type or info.card_type or "MINION",
+            text=info.text,
         )
 
     def _to_hand_card(self, ent: EntityState) -> HandCardState:
@@ -1401,6 +1412,7 @@ class PowerLogParser:
             minion_type=ent.minion_type or info.minion_type,
             keywords=ent.keywords(),
             needs_target=needs_target,
+            text=info.text,
         )
 
     @property
