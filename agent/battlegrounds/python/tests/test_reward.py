@@ -2,13 +2,32 @@ from __future__ import annotations
 
 import pytest
 
+from skydive.power_log import (
+    BattlegroundsState,
+    HandCardState,
+    HeroState,
+    MinionState,
+)
 from skydive.reward import (
+    BLUNDER_PENALTY_MIN,
+    COMBAT_DELTA_MAX,
+    COMBAT_DELTA_MIN,
     PLACEMENT_REWARDS,
+    PROCESS_REWARD_MAX,
+    PROCESS_REWARD_MIN,
+    TEMPO_BONUS_MAX,
+    TOTAL_REWARD_MAX,
+    TOTAL_REWARD_MIN,
     StepOutcome,
     build_turn_group_ids,
     combat_delta_reward,
     combat_hp_reward,
+    combat_survival_shaping,
     compute_step_rewards,
+    compute_step_rewards_with_breakdown,
+    detect_step_blunders,
+    extract_board_metrics,
+    is_premature_sell,
     placement_reward,
     turn_bucket,
 )
@@ -249,3 +268,310 @@ def test_state_changed_false_applies_noop_penalty():
     )
     assert rewards["r2"] < rewards["r1"]
     assert pytest.approx(rewards["r1"] - rewards["r2"], abs=1e-6) == 0.1
+
+
+def test_process_reward_weight_zero_is_identical_to_legacy():
+    steps = [
+        StepOutcome(
+            "r1",
+            turn=2,
+            step_idx=0,
+            action_type="BUY",
+            effective_hp=30,
+            tavern_tier=1,
+            gold=4,
+            board_count=1,
+            board_stats=4,
+        ),
+        StepOutcome(
+            "r2",
+            turn=2,
+            step_idx=1,
+            action_type="END_TURN",
+            unspent_gold_at_end_turn=4,
+            effective_hp=30,
+            tavern_tier=1,
+            gold=4,
+            board_count=1,
+            board_stats=4,
+            playable_hand_minions=1,
+            has_affordable_shop_buy=True,
+        ),
+        StepOutcome(
+            "r3",
+            turn=3,
+            step_idx=2,
+            action_type="UPGRADE",
+            effective_hp=25,
+            tavern_tier=2,
+            gold=5,
+            board_count=2,
+            board_stats=10,
+        ),
+    ]
+    legacy = compute_step_rewards(
+        steps, placement=3, gamma=1.0, turn_combat_deltas={2: -5}
+    )
+    rewards, breakdowns = compute_step_rewards_with_breakdown(
+        steps,
+        placement=3,
+        gamma=1.0,
+        process_reward_weight=0.0,
+        turn_combat_deltas={2: -5},
+    )
+    assert rewards == legacy
+    for rid, bd in breakdowns.items():
+        assert bd.process_reward == 0.0
+        assert bd.combat_delta == 0.0
+        assert bd.tempo_bonus == 0.0
+        assert bd.blunder_penalty == 0.0
+        assert bd.total_reward == rewards[rid]
+
+
+def test_process_reward_combat_survival_shaping_is_bounded():
+    assert combat_survival_shaping(20) == pytest.approx(COMBAT_DELTA_MAX)
+    assert combat_survival_shaping(-40) == pytest.approx(COMBAT_DELTA_MIN)
+    assert combat_survival_shaping(0, survived_turn=True) == pytest.approx(0.04)
+    assert combat_survival_shaping(0, survived_turn=False) == 0.0
+    assert (
+        COMBAT_DELTA_MIN
+        < combat_survival_shaping(-6)
+        < 0.0
+        < combat_survival_shaping(5)
+        < COMBAT_DELTA_MAX
+    )
+
+    steps = [
+        StepOutcome("t1", turn=1, step_idx=0, action_type="END_TURN", effective_hp=30),
+        StepOutcome("t2", turn=2, step_idx=1, action_type="END_TURN", effective_hp=30),
+        StepOutcome("t3", turn=3, step_idx=2, action_type="END_TURN", effective_hp=18),
+    ]
+    _, breakdowns = compute_step_rewards_with_breakdown(
+        steps, placement=4, gamma=0.95, process_reward_weight=0.35
+    )
+    assert breakdowns["t1"].combat_delta == pytest.approx(0.04)
+    assert breakdowns["t2"].combat_delta == pytest.approx(COMBAT_DELTA_MIN)
+    assert breakdowns["t2"].combat_delta < breakdowns["t1"].combat_delta
+
+
+def test_process_reward_timely_tempo_and_no_farming_cap():
+    steps = [
+        StepOutcome(
+            "t2_up",
+            turn=2,
+            step_idx=0,
+            action_type="UPGRADE",
+            effective_hp=30,
+            tavern_tier=1,
+            gold=4,
+            board_count=1,
+            board_stats=4,
+        ),
+        StepOutcome(
+            "t3_grow",
+            turn=3,
+            step_idx=1,
+            action_type="PLAY",
+            effective_hp=30,
+            tavern_tier=2,
+            gold=5,
+            board_count=3,
+            board_stats=24,
+        ),
+        StepOutcome(
+            "t3_again",
+            turn=3,
+            step_idx=2,
+            action_type="END_TURN",
+            effective_hp=30,
+            tavern_tier=2,
+            gold=0,
+            board_count=3,
+            board_stats=40,
+        ),
+        StepOutcome(
+            "t4_next",
+            turn=4,
+            step_idx=3,
+            action_type="END_TURN",
+            effective_hp=30,
+            tavern_tier=2,
+            gold=0,
+            board_count=3,
+            board_stats=100,
+        ),
+    ]
+    _, bds = compute_step_rewards_with_breakdown(
+        steps, placement=2, gamma=0.95, process_reward_weight=0.35
+    )
+    assert bds["t2_up"].tempo_bonus == pytest.approx(TEMPO_BONUS_MAX)
+    assert 0.0 < bds["t3_grow"].tempo_bonus <= 0.08
+    for bd in bds.values():
+        assert 0.0 <= bd.tempo_bonus <= TEMPO_BONUS_MAX
+
+
+def test_process_reward_blunder_penalties_and_premature_sell():
+    assert is_premature_sell(board_count=3, gold=3, upgrade_cost=7, min_shop_cost=3)
+    assert not is_premature_sell(board_count=7, gold=3, upgrade_cost=7, min_shop_cost=3)
+    assert not is_premature_sell(board_count=3, gold=4, upgrade_cost=5, min_shop_cost=3)
+    assert not is_premature_sell(board_count=3, gold=2, upgrade_cost=7, min_shop_cost=3)
+
+    s_unspent = StepOutcome(
+        "u",
+        turn=3,
+        step_idx=0,
+        action_type="END_TURN",
+        unspent_gold_at_end_turn=4,
+        gold=4,
+        board_count=2,
+        has_affordable_shop_buy=True,
+    )
+    s_unplayed = StepOutcome(
+        "h",
+        turn=3,
+        step_idx=1,
+        action_type="END_TURN",
+        gold=0,
+        board_count=2,
+        playable_hand_minions=1,
+    )
+    s_sell = StepOutcome(
+        "s",
+        turn=3,
+        step_idx=2,
+        action_type="SELL",
+        gold=3,
+        board_count=3,
+        upgrade_cost=7,
+        min_shop_cost=3,
+    )
+    s_good_sell = StepOutcome(
+        "g",
+        turn=3,
+        step_idx=3,
+        action_type="SELL",
+        gold=4,
+        board_count=3,
+        upgrade_cost=5,
+        min_shop_cost=3,
+    )
+    s_extreme = StepOutcome(
+        "e",
+        turn=3,
+        step_idx=4,
+        action_type="END_TURN",
+        unspent_gold_at_end_turn=6,
+        gold=6,
+        board_count=2,
+        playable_hand_minions=2,
+        has_affordable_shop_buy=True,
+        invalid_action=True,
+        truncated=True,
+    )
+    assert "unspent_gold" in detect_step_blunders(s_unspent)
+    assert "unplayed_minion" in detect_step_blunders(s_unplayed)
+    assert "premature_sell" in detect_step_blunders(s_sell)
+    assert detect_step_blunders(s_good_sell) == []
+
+    rewards, bds = compute_step_rewards_with_breakdown(
+        [s_unspent, s_unplayed, s_sell, s_good_sell, s_extreme],
+        placement=5,
+        gamma=0.95,
+        process_reward_weight=0.35,
+    )
+    assert bds["u"].blunder_penalty == pytest.approx(-0.12)
+    assert bds["h"].blunder_penalty == pytest.approx(-0.15)
+    assert bds["s"].blunder_penalty == pytest.approx(-0.10)
+    assert bds["g"].blunder_penalty == 0.0
+    assert bds["e"].blunder_penalty == pytest.approx(BLUNDER_PENALTY_MIN)
+    for rid, bd in bds.items():
+        assert PROCESS_REWARD_MIN <= bd.process_reward <= PROCESS_REWARD_MAX
+        assert TOTAL_REWARD_MIN <= rewards[rid] <= TOTAL_REWARD_MAX
+
+
+def test_process_reward_turn_discounting_and_info_metadata_and_clamping():
+    steps = [
+        StepOutcome("early", turn=1, step_idx=0, action_type="BUY", effective_hp=30),
+        StepOutcome("mid", turn=5, step_idx=1, action_type="BUY", effective_hp=30),
+        StepOutcome(
+            "late", turn=10, step_idx=2, action_type="END_TURN", effective_hp=30
+        ),
+    ]
+    rewards, bds = compute_step_rewards_with_breakdown(
+        steps, placement=1, gamma=0.95, process_reward_weight=0.35
+    )
+    assert bds["early"].terminal_reward == pytest.approx(1.0 * 0.95**9, abs=1e-5)
+    assert bds["mid"].terminal_reward == pytest.approx(1.0 * 0.95**5, abs=1e-5)
+    assert bds["late"].terminal_reward == pytest.approx(1.0)
+    assert set(bds["late"].to_info().keys()) == {
+        "terminal_reward",
+        "process_reward",
+        "combat_delta",
+        "tempo_bonus",
+        "blunder_penalty",
+    }
+
+    extreme_rewards, _ = compute_step_rewards_with_breakdown(
+        steps, placement=1, gamma=1.0, process_reward_weight=10.0
+    )
+    assert all(
+        TOTAL_REWARD_MIN <= v <= TOTAL_REWARD_MAX for v in extreme_rewards.values()
+    )
+    assert rewards["late"] <= TOTAL_REWARD_MAX
+
+
+def test_extract_board_metrics_handles_state_and_dict():
+    state = BattlegroundsState(
+        turn=4,
+        phase="recruiting",
+        hero=HeroState(
+            entity_id=1, card_id="H", name="Hero", health=22, max_health=30, armor=5
+        ),
+        gold=5,
+        max_gold=6,
+        tavern_tier=2,
+        upgrade_cost=5,
+        board=[
+            MinionState(
+                entity_id=2,
+                card_id="M1",
+                name="M1",
+                position=1,
+                atk=3,
+                health=4,
+                max_health=4,
+            )
+        ],
+        hand=[
+            HandCardState(
+                entity_id=3,
+                card_id="M2",
+                name="M2",
+                position=1,
+                card_type="MINION",
+                cost=0,
+                atk=2,
+                health=2,
+            )
+        ],
+        shop=[
+            MinionState(
+                entity_id=4,
+                card_id="S1",
+                name="S1",
+                position=1,
+                atk=2,
+                health=3,
+                max_health=3,
+                cost=3,
+            )
+        ],
+    )
+    from_obj = extract_board_metrics(state)
+    from_dict = extract_board_metrics(state.snapshot())
+    assert from_obj == from_dict
+    assert from_obj["effective_hp"] == 27
+    assert from_obj["board_stats"] == 7
+    assert from_obj["playable_hand_minions"] == 1
+    assert from_obj["has_affordable_shop_buy"] is True
+    assert from_obj["can_upgrade_tavern"] is True

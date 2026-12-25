@@ -7,7 +7,8 @@ use archon_core::{Backend, DType, Media, Model, RgbImage};
 use archon_engine::{EngineConfig, EngineHandle, MediaItem, Request, SamplingParams};
 use archon_models::{GenerationConfig, LoadOptions, Processor, ProcessorOptions};
 use archon_rl::{
-    AgentApi, EpisodeRecorder, RecorderConfig, RunConfig, SftDataset, SftReplaySource, Truncation, read_resume_metrics,
+    AgentApi, EpisodeRecorder, RecorderConfig, ReloadingSftDataset, RunConfig, SftReplaySource, Truncation,
+    read_resume_metrics,
 };
 use archon_server::{AppState, InteractionSink, MediaPolicy, SamplingDefaults, ServerConfig};
 use archon_tokenizer::RenderOptions;
@@ -333,7 +334,7 @@ async fn serve_train<B: Backend>(
     let api = AgentApi::new(engine.clone(), recorder.clone(), t.max_queued_groups.unwrap_or(t.groups_per_step));
     let sink: Arc<dyn InteractionSink> = recorder;
     let sft_replay: Option<Arc<dyn SftReplaySource>> = match &t.sft_replay_jsonl {
-        Some(path) => Some(Arc::new(SftDataset::load(
+        Some(path) => Some(Arc::new(ReloadingSftDataset::open(
             path,
             t.sft_replay_dir.clone(),
             processor.clone(),

@@ -7,8 +7,8 @@ use archon_engine::{EngineConfig, EngineHandle};
 use archon_models::{LoadOptions, ProcessorOptions};
 use archon_reference::Reference;
 use archon_rl::{
-    AgentApi, EpisodeRecorder, RecorderConfig, RunConfig, SftConfig, SftDataset, Truncation, read_resume_metrics,
-    run_sft,
+    AgentApi, EpisodeRecorder, RecorderConfig, ReloadingSftDataset, RunConfig, SftConfig, SftDataset, SftReplaySource,
+    Truncation, read_resume_metrics, run_sft,
 };
 use archon_server::{AppState, InteractionSink, ServerConfig};
 use archon_train::{AdamWConfig, Grad, Lora, LoraConfig, LossConfig, LossKind, Sample, TrainConfig, Trainer};
@@ -554,4 +554,128 @@ fn tail_checkpointing_and_cached_ref_logprobs_match_full_recompute() {
     assert!((kl_exact - kl_cached).abs() < 1e-12, "{kl_exact} vs {kl_cached}");
     let kl_sub = cached_tail.mean_kl_with_ref(&samples, ref_lps.as_deref(), 1).unwrap();
     assert!(kl_sub.is_finite() && kl_sub >= 0.0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sft_replay_hot_reloads_between_rl_steps_and_tolerates_corrupt_write() {
+    let tmp = std::env::temp_dir().join(format!("archon-sft-hot-reload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let row_a = json!({
+        "images": [],
+        "messages": [
+            {"role": "system", "content": "Pick best action."},
+            {"role": "user", "content": "T1 Gold=3"},
+            {"role": "assistant", "content": "<think>Buy unit.</think>\n<action>0</action>"}
+        ]
+    });
+    let row_b = json!({
+        "images": [],
+        "messages": [
+            {"role": "system", "content": "Pick best action."},
+            {"role": "user", "content": "T2 Gold=4"},
+            {"role": "assistant", "content": "<think>Upgrade tavern to tier two now.</think>\n<action>1</action>"}
+        ]
+    });
+    let row_c = json!({
+        "images": [],
+        "messages": [
+            {"role": "system", "content": "Pick best action."},
+            {"role": "user", "content": "T3 Gold=5"},
+            {"role": "assistant", "content": "<think>Play minion from hand to board.</think>\n<action>2</action>"}
+        ]
+    });
+
+    let jsonl = tmp.join("opd_replay.jsonl");
+    std::fs::write(&jsonl, format!("{row_a}\n")).unwrap();
+
+    let temp = 0.8f32;
+    let (engine, api, base, processor) = spawn_agent_server(temp).await;
+    let reloading = Arc::new(ReloadingSftDataset::open(&jsonl, Some(tmp.clone()), processor, Some(512)).unwrap());
+    assert_eq!(reloading.len(), 1);
+    assert_eq!(reloading.reload_count(), 0);
+
+    let initial_samples = reloading.sample(4, 1).unwrap();
+    assert_eq!(initial_samples.len(), 4);
+    let initial_tokens = initial_samples[0].tokens.clone();
+
+    let out = tmp.join("rl_run");
+    let run_cfg = RunConfig {
+        steps: 2,
+        groups_per_step: 1,
+        max_offpolicyness: 1,
+        max_inflight: 2,
+        truncation: Truncation::Keep,
+        mini_epochs: 1,
+        sft_replay_ratio: 0.2,
+        out: Some(out),
+        record_media: false,
+        ..RunConfig::default()
+    };
+    let mut hooks = api.hooks(None);
+    hooks.sft_replay = Some(reloading.clone() as Arc<dyn SftReplaySource>);
+    let init = move |m: &Arc<dyn Model<Grad<Reference>>>| {
+        let train = TrainConfig {
+            loss: LossConfig { kind: LossKind::Grpo, kl_coef: 0.0, ..LossConfig::default() },
+            optim: AdamWConfig { lr: 5e-3, ..AdamWConfig::default() },
+            temperature: temp,
+            ..TrainConfig::default()
+        };
+        let lcfg = LoraConfig { rank: 4, alpha: 8.0, targets: vec!["q_proj".into(), "v_proj".into()] };
+        Trainer::new(m.clone(), Lora::<Reference>::init(lcfg, &m.adapter_sites(), 9)?, train)
+    };
+    let runner =
+        tokio::spawn(archon_rl::run_with::<Reference, _>(engine.clone(), init, api.clone(), None, run_cfg, hooks));
+
+    let a1 = chat_once(&base, "step one a", temp).await;
+    let b1 = chat_once(&base, "step one b", temp).await;
+    let r1 = reqwest::Client::new()
+        .post(format!("{base}/v1/rl/groups"))
+        .json(&json!({"episodes": [{"id": a1, "reward": 1.0}, {"id": b1, "reward": -1.0}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+
+    for _ in 0..200 {
+        let st: Value =
+            reqwest::Client::new().get(format!("{base}/v1/rl/status")).send().await.unwrap().json().await.unwrap();
+        if st["steps"] == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(reloading.reload_count(), 0);
+    assert_eq!(reloading.len(), 1);
+
+    let tmp_jsonl = tmp.join(".opd_replay.jsonl.tmp");
+    std::fs::write(&tmp_jsonl, format!("{row_a}\n{row_b}\n{row_c}\n")).unwrap();
+    std::fs::rename(&tmp_jsonl, &jsonl).unwrap();
+
+    let a2 = chat_once(&base, "step two a", temp).await;
+    let b2 = chat_once(&base, "step two b", temp).await;
+    let r2 = reqwest::Client::new()
+        .post(format!("{base}/v1/rl/groups"))
+        .json(&json!({"episodes": [{"id": a2, "reward": 1.0}, {"id": b2, "reward": -1.0}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+
+    let summary = tokio::time::timeout(Duration::from_secs(120), runner).await.unwrap().unwrap().unwrap();
+    assert_eq!(summary.steps.len(), 2);
+    assert_eq!(reloading.reload_count(), 1);
+    assert_eq!(reloading.len(), 3);
+
+    let updated_samples = reloading.sample(16, 42).unwrap();
+    assert!(updated_samples.iter().any(|s| s.tokens != initial_tokens));
+
+    std::fs::write(&jsonl, "{not valid json\n").unwrap();
+    let cached_samples = reloading.sample(2, 7).unwrap();
+    assert_eq!(cached_samples.len(), 2);
+    assert_eq!(reloading.len(), 3);
+    assert_eq!(reloading.reload_count(), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

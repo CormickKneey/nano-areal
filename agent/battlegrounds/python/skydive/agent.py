@@ -52,7 +52,8 @@ from skydive.power_log import (
 )
 from skydive.reward import (
     StepOutcome,
-    compute_step_rewards,
+    compute_step_rewards_with_breakdown,
+    extract_board_metrics,
     placement_reward,
 )
 from skydive.state_prompt import (
@@ -204,6 +205,7 @@ class MatchSummary:
     response_ids: list[str] = field(default_factory=list)
     step_turns: list[int] = field(default_factory=list)
     step_rewards: dict[str, float] = field(default_factory=dict)
+    step_info: dict[str, dict[str, float]] = field(default_factory=dict)
     step_state_changed: list[bool] = field(default_factory=list)
     step_action_valid: list[bool] = field(default_factory=list)
 
@@ -455,6 +457,7 @@ class BattlegroundsAgent(AgentBase):
         max_total_steps: int = 120,
         action_settle_s: float = 0.6,
         gamma: float = 0.95,
+        process_reward_weight: float = 0.0,
         tokenizer: Any | None = None,
         start_monotonic: float | None = None,
         duplex_enabled: bool = False,
@@ -509,6 +512,7 @@ class BattlegroundsAgent(AgentBase):
         self.max_total_steps = max_total_steps
         self.action_settle_s = action_settle_s
         self.gamma = gamma
+        self.process_reward_weight = float(process_reward_weight)
         self.tokenizer = tokenizer
         self._start_monotonic = start_monotonic or time.monotonic()
         self.duplex_enabled = bool(duplex_enabled or duplex_controller is not None)
@@ -1131,6 +1135,7 @@ class BattlegroundsAgent(AgentBase):
                 response_id=response.id,
             )
 
+        board_metrics = extract_board_metrics(state)
         outcome = StepOutcome(
             response_id=response.id,
             turn=state.turn,
@@ -1140,6 +1145,16 @@ class BattlegroundsAgent(AgentBase):
             combat_hp_delta=0,
             invalid_action=invalid,
             truncated=truncated,
+            effective_hp=board_metrics["effective_hp"],
+            tavern_tier=board_metrics["tavern_tier"],
+            upgrade_cost=board_metrics["upgrade_cost"],
+            gold=board_metrics["gold"],
+            board_count=board_metrics["board_count"],
+            board_stats=board_metrics["board_stats"],
+            playable_hand_minions=board_metrics["playable_hand_minions"],
+            has_affordable_shop_buy=board_metrics["has_affordable_shop_buy"],
+            min_shop_cost=board_metrics["min_shop_cost"],
+            can_upgrade_tavern=board_metrics["can_upgrade_tavern"],
         )
         turn_record = {
             "match_id": match_id,
@@ -2493,12 +2508,18 @@ class BattlegroundsAgent(AgentBase):
         mmr_after_override: int | None = None,
     ) -> dict[str, float]:
         ended_at = _utc_now()
-        step_rewards = compute_step_rewards(
+        final_metrics = extract_board_metrics(final_state)
+        step_rewards, step_breakdowns = compute_step_rewards_with_breakdown(
             steps,
             final_state.placement,
             gamma=self.gamma,
+            process_reward_weight=self.process_reward_weight,
             turn_combat_deltas=turn_combat_deltas,
+            final_effective_hp=final_metrics["effective_hp"],
+            final_board_stats=final_metrics["board_stats"],
+            final_tavern_tier=final_metrics["tavern_tier"],
         )
+        step_info = {rid: bd.to_info() for rid, bd in step_breakdowns.items()}
         total_reward = (
             placement_reward(final_state.placement)
             if final_state.placement is not None
@@ -2668,6 +2689,7 @@ class BattlegroundsAgent(AgentBase):
             response_ids=[s.response_id for s in steps],
             step_turns=[s.turn for s in steps],
             step_rewards=step_rewards,
+            step_info=step_info,
             step_state_changed=[bool(s.state_changed) for s in steps],
             step_action_valid=[not bool(s.invalid_action) for s in steps],
         )
