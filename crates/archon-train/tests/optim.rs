@@ -144,3 +144,37 @@ fn param_and_grad_lists_must_match_the_optimizer_and_each_other() {
     let s = empty.step(&mut [], &[]).unwrap();
     assert_eq!((s.grad_norm, s.clip_scale, s.step), (0.0, 1.0, 1));
 }
+
+#[test]
+fn optimizer_state_save_and_load_continues_identical_trajectory() {
+    let cfg = AdamWConfig { lr: 0.05, weight_decay: 0.01, max_grad_norm: Some(1.0), ..Default::default() };
+    let mut continuous = AdamW::<Reference>::new(cfg.clone(), 2);
+    let mut p_cont = vec![t(&[1.0, -2.0]), t(&[0.5, 1.5, -0.5])];
+    let mut p_res = p_cont.clone();
+    let grads = [
+        vec![Some(t(&[0.4, -0.8])), Some(t(&[0.2, 0.1, -0.3]))],
+        vec![Some(t(&[-0.2, 0.5])), Some(t(&[0.7, -0.4, 0.2]))],
+        vec![Some(t(&[0.9, 0.3])), Some(t(&[-0.1, 0.6, -0.5]))],
+    ];
+    for g in &grads[..2] {
+        continuous.step(&mut p_cont, g).unwrap();
+    }
+    let dir = std::env::temp_dir().join(format!("archon-optim-state-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("optimizer_state.safetensors");
+    continuous.save_state(&path).unwrap();
+
+    let mut resumed = AdamW::<Reference>::new(cfg, 2);
+    for g in &grads[..2] {
+        resumed.step(&mut p_res, g).unwrap();
+    }
+    let mut fresh = AdamW::<Reference>::new(resumed.config().clone(), 2);
+    fresh.load_state(&path, continuous.steps()).unwrap();
+    assert_eq!(fresh.steps(), 2);
+    let s_cont = continuous.step(&mut p_cont, &grads[2]).unwrap();
+    let s_res = fresh.step(&mut p_res, &grads[2]).unwrap();
+    assert_eq!(s_cont.step, s_res.step);
+    assert_eq!(values(&p_cont[0]), values(&p_res[0]));
+    assert_eq!(values(&p_cont[1]), values(&p_res[1]));
+    let _ = std::fs::remove_dir_all(&dir);
+}

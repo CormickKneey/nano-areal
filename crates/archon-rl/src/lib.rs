@@ -16,7 +16,7 @@ pub use env::{
 };
 pub use episode::{EpisodeBuilder, EpisodeRecorder, RecorderConfig, RecorderStats};
 pub use reward::{ChoiceMatch, NumberMatch, Reward, Scored, answer_tag, choice_letter};
-pub use runner::{Hooks, OnStep, RunConfig, RunSummary, StepMetrics, run, run_with};
+pub use runner::{Hooks, OnStep, RunConfig, RunSummary, StepMetrics, read_resume_metrics, run, run_with};
 pub use sft::{
     SftConfig, SftDataset, SftEpochReport, SftRecord, SftReplaySource, SftSummary, prepare_sft_sample, run_sft,
 };

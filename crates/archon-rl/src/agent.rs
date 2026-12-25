@@ -114,6 +114,12 @@ impl AgentApi {
         self.closed.send_replace(true);
     }
 
+    pub fn seed_progress(&self, steps: u64, last_step: Option<StepMetrics>) {
+        let mut p = self.progress();
+        p.steps = steps;
+        p.last = last_step;
+    }
+
     fn progress(&self) -> std::sync::MutexGuard<'_, Progress> {
         self.progress.lock().unwrap_or_else(|p| p.into_inner())
     }

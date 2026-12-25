@@ -119,6 +119,9 @@ pub trait Backend: Copy + Clone + Default + Debug + Send + Sync + 'static {
     fn async_eval(_ts: &[&Self::Tensor]) -> Result<()> {
         Ok(())
     }
+    fn clear_cache() -> Result<()> {
+        Ok(())
+    }
 
     fn cast(t: &Self::Tensor, dtype: DType) -> Result<Self::Tensor>;
     fn reshape(t: &Self::Tensor, shape: &[usize]) -> Result<Self::Tensor>;
@@ -211,6 +214,19 @@ pub trait Backend: Copy + Clone + Default + Debug + Send + Sync + 'static {
 
     fn glu(act: UnaryOp, gate: &Self::Tensor, up: &Self::Tensor) -> Result<Self::Tensor> {
         Self::binary(BinaryOp::Mul, &Self::unary(act, gate)?, up)
+    }
+
+    fn glu_backward(
+        act: UnaryOp,
+        gate: &Self::Tensor,
+        up: &Self::Tensor,
+        g: &Self::Tensor,
+    ) -> Result<[Self::Tensor; 2]> {
+        glu_backward_composed::<Self>(act, gate, up, g)
+    }
+
+    fn rms_norm_backward_dx(x: &Self::Tensor, w: &Self::Tensor, eps: f32, g: &Self::Tensor) -> Result<Self::Tensor> {
+        rms_norm_backward_dx_composed::<Self>(x, w, eps, g)
     }
 
     fn rope(x: &Self::Tensor, cos: &Self::Tensor, sin: &Self::Tensor) -> Result<Self::Tensor> {
@@ -349,4 +365,68 @@ pub fn rope_composed<B: Backend>(x: &B::Tensor, cos: &B::Tensor, sin: &B::Tensor
     let a = B::binary(BinaryOp::Mul, x, cos)?;
     let b = B::binary(BinaryOp::Mul, &rot, sin)?;
     B::binary(BinaryOp::Add, &a, &b)
+}
+
+pub fn glu_backward_composed<B: Backend>(
+    act: UnaryOp,
+    gate: &B::Tensor,
+    up: &B::Tensor,
+    g: &B::Tensor,
+) -> Result<[B::Tensor; 2]> {
+    let dt = B::dtype(gate);
+    let f32_of = |t: &B::Tensor| if B::dtype(t) == DType::F32 { Ok(t.clone()) } else { B::cast(t, DType::F32) };
+    let (xf, uf, gf) = (f32_of(gate)?, f32_of(up)?, f32_of(g)?);
+    let one = B::full(&[], 1.0, DType::F32)?;
+    let dact = match act {
+        UnaryOp::Silu => {
+            let s = B::unary(UnaryOp::Sigmoid, &xf)?;
+            let oms = B::binary(BinaryOp::Sub, &one, &s)?;
+            let inner = B::binary(BinaryOp::Add, &one, &B::binary(BinaryOp::Mul, &xf, &oms)?)?;
+            B::binary(BinaryOp::Mul, &s, &inner)?
+        }
+        UnaryOp::GeluTanh => {
+            let c = B::full(&[], (2.0 / std::f64::consts::PI).sqrt(), DType::F32)?;
+            let x2 = B::unary(UnaryOp::Square, &xf)?;
+            let k1 = B::full(&[], 0.044715, DType::F32)?;
+            let k3 = B::full(&[], 3.0 * 0.044715, DType::F32)?;
+            let half = B::full(&[], 0.5, DType::F32)?;
+            let poly = B::binary(BinaryOp::Add, &B::binary(BinaryOp::Mul, &k1, &x2)?, &one)?;
+            let u = B::binary(BinaryOp::Mul, &B::binary(BinaryOp::Mul, &xf, &poly)?, &c)?;
+            let th = B::unary(UnaryOp::Tanh, &u)?;
+            let dpoly = B::binary(BinaryOp::Add, &B::binary(BinaryOp::Mul, &k3, &x2)?, &one)?;
+            let du = B::binary(BinaryOp::Mul, &dpoly, &c)?;
+            let left = B::binary(BinaryOp::Mul, &B::binary(BinaryOp::Add, &one, &th)?, &half)?;
+            let sech2 = B::binary(BinaryOp::Sub, &one, &B::unary(UnaryOp::Square, &th)?)?;
+            let right = B::binary(
+                BinaryOp::Mul,
+                &B::binary(BinaryOp::Mul, &B::binary(BinaryOp::Mul, &xf, &sech2)?, &du)?,
+                &half,
+            )?;
+            B::binary(BinaryOp::Add, &left, &right)?
+        }
+        other => return Err(Error::unsupported(format!("glu_backward {other:?}"))),
+    };
+    let dg = B::binary(BinaryOp::Mul, &B::binary(BinaryOp::Mul, &gf, &uf)?, &dact)?;
+    let du = B::binary(BinaryOp::Mul, &gf, &B::unary(act, &xf)?)?;
+    let cast_back = |t: B::Tensor| if dt == DType::F32 { Ok(t) } else { B::cast(&t, dt) };
+    Ok([cast_back(dg)?, cast_back(du)?])
+}
+
+pub fn rms_norm_backward_dx_composed<B: Backend>(
+    x: &B::Tensor,
+    w: &B::Tensor,
+    eps: f32,
+    g: &B::Tensor,
+) -> Result<B::Tensor> {
+    let dt = B::dtype(x);
+    let last = B::shape(x).len().checked_sub(1).ok_or_else(|| Error::shape("rms_norm_backward_dx needs rank >= 1"))?;
+    let f32_of = |t: &B::Tensor| if B::dtype(t) == DType::F32 { Ok(t.clone()) } else { B::cast(t, DType::F32) };
+    let (xf, wf, gf) = (f32_of(x)?, f32_of(w)?, f32_of(g)?);
+    let ms = B::reduce(ReduceOp::Mean, &B::unary(UnaryOp::Square, &xf)?, last, true)?;
+    let r = B::unary(UnaryOp::Rsqrt, &B::binary(BinaryOp::Add, &ms, &B::full(&[], eps as f64, DType::F32)?)?)?;
+    let n = B::binary(BinaryOp::Mul, &xf, &r)?;
+    let gn = B::binary(BinaryOp::Mul, &gf, &wf)?;
+    let proj = B::reduce(ReduceOp::Mean, &B::binary(BinaryOp::Mul, &gn, &n)?, last, true)?;
+    let dx = B::binary(BinaryOp::Mul, &r, &B::binary(BinaryOp::Sub, &gn, &B::binary(BinaryOp::Mul, &n, &proj)?)?)?;
+    if dt == DType::F32 { Ok(dx) } else { B::cast(&dx, dt) }
 }

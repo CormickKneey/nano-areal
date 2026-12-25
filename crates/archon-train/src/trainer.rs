@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use archon_core::{
@@ -13,13 +13,17 @@ use archon_engine::{MediaHash, MediaItem};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::grad::{GTensor, Grad, ParamId, Tape, lower};
-use crate::lora::Lora;
+use crate::grad::{GTensor, Grad, ParamId, SavedTape, Tape, lower};
+use crate::lora::{Lora, write_atomic};
 use crate::loss::{AdvantageStats, LossConfig, LossStats, Norm, batch_advantages, sequence_terms};
 use crate::optim::{AdamW, AdamWConfig, OptimStats};
 use crate::store::PackedCausal;
 
 type G<B> = Grad<B>;
+
+fn default_checkpoint_budget() -> usize {
+    0
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrainConfig {
@@ -28,6 +32,8 @@ pub struct TrainConfig {
     pub temperature: f32,
     pub micro_batch_tokens: usize,
     pub head_rows: usize,
+    #[serde(default = "default_checkpoint_budget")]
+    pub checkpoint_budget_bytes: usize,
 }
 
 impl Default for TrainConfig {
@@ -38,6 +44,7 @@ impl Default for TrainConfig {
             temperature: 1.0,
             micro_batch_tokens: 4096,
             head_rows: 512,
+            checkpoint_budget_bytes: default_checkpoint_budget(),
         }
     }
 }
@@ -119,7 +126,21 @@ impl Seq<'_> {
     }
 }
 
-type MediaCache<B> = HashMap<MediaHash, MediaEmbedding<G<B>>>;
+type MediaCache<B> = HashMap<MediaHash, Arc<MediaEmbedding<G<B>>>>;
+
+const FORWARD_EVAL_STRIDE: usize = 2;
+
+struct SavedLayer<B: Backend> {
+    tracked: Vec<GTensor<B>>,
+    out: Vec<Tensor<G<B>>>,
+    tape: SavedTape<B>,
+}
+
+struct ForwardOut<B: Backend> {
+    carries: Vec<Vec<Tensor<G<B>>>>,
+    consts: Vec<Tensor<G<B>>>,
+    saved: Vec<SavedLayer<B>>,
+}
 
 pub struct TrainerCheckpoint<B: Backend> {
     lora: Lora<B>,
@@ -134,6 +155,7 @@ pub struct Trainer<B: Backend> {
     optim: AdamW<B>,
     cfg: TrainConfig,
     version: u64,
+    vision_cache: Mutex<MediaCache<B>>,
 }
 
 impl<B: Backend> Trainer<B> {
@@ -150,7 +172,22 @@ impl<B: Backend> Trainer<B> {
             Ok(Tensor::from_inner(GTensor::param(t.into_inner())))
         })?;
         let optim = AdamW::new(cfg.optim.clone(), lora.tensors().count());
-        Ok(Self { model, lora, ref_adapter: None, optim, cfg, version: 0 })
+        Ok(Self { model, lora, ref_adapter: None, optim, cfg, version: 0, vision_cache: Mutex::new(HashMap::new()) })
+    }
+
+    pub fn seed_vision_cache(&self, entries: impl IntoIterator<Item = (MediaHash, Arc<MediaEmbedding<G<B>>>)>) {
+        let mut cache = self.vision_cache.lock().unwrap_or_else(|p| p.into_inner());
+        for (h, e) in entries {
+            cache.entry(h).or_insert(e);
+        }
+    }
+
+    pub fn clear_vision_cache(&self) {
+        self.vision_cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+
+    pub fn vision_cache_len(&self) -> usize {
+        self.vision_cache.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     pub fn set_ref_adapter(&mut self, adapter: Option<Lora<B>>) -> Result<()> {
@@ -228,13 +265,37 @@ impl<B: Backend> Trainer<B> {
         self.lora()?.save_peft(dir)?;
         let state =
             TrainerState { version: self.version, optimizer_steps: self.optim.steps(), config: self.cfg.clone() };
-        std::fs::write(dir.join("trainer_state.json"), serde_json::to_vec_pretty(&state)?)?;
+        write_atomic(&dir.join("trainer_state.json"), &serde_json::to_vec_pretty(&state)?)?;
+        if self.optim.has_state() {
+            self.optim.save_state(&dir.join("optimizer_state.safetensors"))?;
+        }
         Ok(())
     }
 
     pub fn saved_version(dir: &Path) -> Result<u64> {
         let state: TrainerState = serde_json::from_slice(&std::fs::read(dir.join("trainer_state.json"))?)?;
         Ok(state.version)
+    }
+
+    pub fn saved_optimizer_steps(dir: &Path) -> Result<u64> {
+        let state: TrainerState = serde_json::from_slice(&std::fs::read(dir.join("trainer_state.json"))?)?;
+        Ok(state.optimizer_steps)
+    }
+
+    pub fn restore_saved(&mut self, dir: &Path) -> Result<u64> {
+        let state: TrainerState = serde_json::from_slice(&std::fs::read(dir.join("trainer_state.json"))?)?;
+        self.version = state.version;
+        let opt_path = dir.join("optimizer_state.safetensors");
+        if opt_path.is_file() {
+            self.optim.load_state(&opt_path, state.optimizer_steps)?;
+        } else {
+            self.optim.set_steps(state.optimizer_steps);
+        }
+        Ok(state.version)
+    }
+
+    pub fn optimizer_steps(&self) -> u64 {
+        self.optim.steps()
     }
 
     pub fn set_version(&mut self, version: u64) {
@@ -288,9 +349,17 @@ impl<B: Backend> Trainer<B> {
 
     fn encode(&self, cache: &mut MediaCache<B>, seqs: &[Seq<'_>]) -> Result<()> {
         let mut todo: Vec<&MediaItem> = Vec::new();
-        for m in seqs.iter().flat_map(|s| &s.s.media) {
-            if !cache.contains_key(&m.hash) && !todo.iter().any(|t| t.hash == m.hash) {
-                todo.push(m);
+        {
+            let shared = self.vision_cache.lock().unwrap_or_else(|p| p.into_inner());
+            for m in seqs.iter().flat_map(|s| &s.s.media) {
+                if cache.contains_key(&m.hash) {
+                    continue;
+                }
+                if let Some(e) = shared.get(&m.hash) {
+                    cache.insert(m.hash, e.clone());
+                } else if !todo.iter().any(|t| t.hash == m.hash) {
+                    todo.push(m);
+                }
             }
         }
         if todo.is_empty() {
@@ -300,34 +369,75 @@ impl<B: Backend> Trainer<B> {
         let all: Vec<&B::Tensor> =
             embeds.iter().flat_map(|e| [&e.embeds].into_iter().chain(&e.extra)).map(|t| t.inner().value()).collect();
         B::eval(&all)?;
+        let mut shared = self.vision_cache.lock().unwrap_or_else(|p| p.into_inner());
         for (m, e) in todo.iter().zip(embeds) {
+            let e = Arc::new(e);
+            shared.insert(m.hash, e.clone());
             cache.insert(m.hash, e);
         }
         Ok(())
     }
 
-    #[allow(clippy::type_complexity)]
+    fn saved_tail_layers(&self, total_tokens: usize) -> usize {
+        let budget = self.cfg.checkpoint_budget_bytes;
+        if budget == 0 || total_tokens == 0 {
+            return 0;
+        }
+        let spec = self.model.spec();
+        let bytes_per_layer =
+            total_tokens.saturating_mul(spec.hidden_size).saturating_mul(spec.dtype.size()).saturating_mul(18).max(1);
+        (budget / bytes_per_layer).min(self.layered().num_layers())
+    }
+
     fn forward_layers(
         &self,
         chunks: &[SeqChunk<'_, G<B>>],
         adapter: Option<&dyn Adapter<G<B>>>,
         keep: bool,
-    ) -> Result<(Vec<Vec<Tensor<G<B>>>>, Vec<Tensor<G<B>>>)> {
+    ) -> Result<ForwardOut<B>> {
         let layered = self.layered();
         let lens: Vec<usize> = chunks.iter().map(|c| c.tokens.len()).collect();
+        let total_tokens: usize = lens.iter().sum();
+        let n_layers = layered.num_layers();
+        let split = if keep { n_layers.saturating_sub(self.saved_tail_layers(total_tokens)) } else { n_layers };
         let emb = layered.embed(chunks)?;
         let mut carries = vec![emb.carry];
+        let mut saved = Vec::with_capacity(n_layers - split);
         let mut store = PackedCausal::new(lens);
-        for i in 0..layered.num_layers() {
-            let next = layered.layer(i, carries.last().expect("nonempty"), &emb.consts, &mut store, adapter)?;
-            if keep {
+        for i in 0..n_layers {
+            if keep && i >= split {
+                let input = carries.last().expect("nonempty");
+                let tape = Tape::<B>::start()?;
+                let tracked: Vec<GTensor<B>> = if i == 0 {
+                    Vec::new()
+                } else {
+                    input.iter().map(|t| tape.input(t.inner().value().clone())).collect::<Result<_>>()?
+                };
+                let carry: Vec<Tensor<G<B>>> = if i == 0 {
+                    input.clone()
+                } else {
+                    tracked.iter().map(|t| Tensor::from_inner(t.clone())).collect()
+                };
+                let next = layered.layer(i, &carry, &emb.consts, &mut store, adapter)?;
                 eval_all(&next)?;
+                let tape = tape.finish()?;
+                let detached: Vec<Tensor<G<B>>> = next.iter().map(|t| Tensor::from_inner(t.inner().detach())).collect();
+                saved.push(SavedLayer { tracked, out: next, tape });
+                carries.push(detached);
             } else {
-                carries.clear();
+                let next = layered.layer(i, carries.last().expect("nonempty"), &emb.consts, &mut store, adapter)?;
+                if keep {
+                    eval_all(&next)?;
+                } else {
+                    carries.clear();
+                    if (i + 1) % FORWARD_EVAL_STRIDE == 0 {
+                        eval_all(&next)?;
+                    }
+                }
+                carries.push(next);
             }
-            carries.push(next);
         }
-        Ok((carries, emb.consts))
+        Ok(ForwardOut { carries, consts: emb.consts, saved })
     }
 
     fn score(&self, last: &[Tensor<G<B>>], rows: &[(usize, u32)]) -> Result<Vec<f32>> {
@@ -385,6 +495,7 @@ impl<B: Backend> Trainer<B> {
     fn layers_backward(
         &self,
         mut carries: Vec<Vec<Tensor<G<B>>>>,
+        mut saved: Vec<SavedLayer<B>>,
         consts: &[Tensor<G<B>>],
         lens: &[usize],
         mut g: Vec<Tensor<B>>,
@@ -392,25 +503,50 @@ impl<B: Backend> Trainer<B> {
     ) -> Result<()> {
         let layered = self.layered();
         let adapter: &dyn Adapter<G<B>> = &self.lora;
-        for i in (0..layered.num_layers()).rev() {
+        let n_layers = layered.num_layers();
+        let split = n_layers.saturating_sub(saved.len());
+        for i in (0..n_layers).rev() {
             carries.truncate(i + 1);
             let input = carries.pop().expect("one carry per layer");
-            let tape = Tape::<B>::start()?;
-            let tracked: Vec<GTensor<B>> = if i == 0 {
-                Vec::new()
+            let (tracked, out, back) = if i >= split {
+                let s = saved.pop().expect("saved layer");
+                if s.out.len() != g.len() {
+                    return Err(Error::invalid(format!(
+                        "layer {i} returned {} carries, expected {}",
+                        s.out.len(),
+                        g.len()
+                    )));
+                }
+                let seeds: Vec<(&GTensor<B>, B::Tensor)> =
+                    s.out.iter().zip(&g).map(|(o, g)| (o.inner(), g.inner().clone())).collect();
+                let back = s.tape.backward(&seeds)?;
+                (s.tracked, s.out, back)
             } else {
-                input.iter().map(|t| tape.input(t.inner().value().clone())).collect::<Result<_>>()?
+                let tape = Tape::<B>::start()?;
+                let tracked: Vec<GTensor<B>> = if i == 0 {
+                    Vec::new()
+                } else {
+                    input.iter().map(|t| tape.input(t.inner().value().clone())).collect::<Result<_>>()?
+                };
+                let carry: Vec<Tensor<G<B>>> = if i == 0 {
+                    input.clone()
+                } else {
+                    tracked.iter().map(|t| Tensor::from_inner(t.clone())).collect()
+                };
+                let mut store = PackedCausal::new(lens.to_vec());
+                let out = layered.layer(i, &carry, consts, &mut store, Some(adapter))?;
+                if out.len() != g.len() {
+                    return Err(Error::invalid(format!(
+                        "layer {i} returned {} carries, expected {}",
+                        out.len(),
+                        g.len()
+                    )));
+                }
+                let seeds: Vec<(&GTensor<B>, B::Tensor)> =
+                    out.iter().zip(&g).map(|(o, g)| (o.inner(), g.inner().clone())).collect();
+                let back = tape.backward(&seeds)?;
+                (tracked, out, back)
             };
-            let carry: Vec<Tensor<G<B>>> =
-                if i == 0 { input.clone() } else { tracked.iter().map(|t| Tensor::from_inner(t.clone())).collect() };
-            let mut store = PackedCausal::new(lens.to_vec());
-            let out = layered.layer(i, &carry, consts, &mut store, Some(adapter))?;
-            if out.len() != g.len() {
-                return Err(Error::invalid(format!("layer {i} returned {} carries, expected {}", out.len(), g.len())));
-            }
-            let seeds: Vec<(&GTensor<B>, B::Tensor)> =
-                out.iter().zip(&g).map(|(o, g)| (o.inner(), g.inner().clone())).collect();
-            let back = tape.backward(&seeds)?;
             drop(out);
             if i > 0 {
                 g = tracked
@@ -422,15 +558,16 @@ impl<B: Backend> Trainer<B> {
                     })
                     .collect::<Result<_>>()?;
             }
+            let mut live: Vec<Tensor<B>> = Vec::new();
             for (id, gp) in back.into_params() {
                 let gp = Tensor::<B>::from_inner(gp);
                 let sum = match grads.remove(&id) {
                     Some(prev) => prev.add(&gp)?,
                     None => gp,
                 };
+                live.push(sum.clone());
                 grads.insert(id, sum);
             }
-            let mut live: Vec<Tensor<B>> = grads.values().cloned().collect();
             if i > 0 {
                 live.extend(g.iter().cloned());
             }
@@ -458,20 +595,58 @@ impl<B: Backend> Trainer<B> {
             self.encode(&mut cache, mb)?;
             let refs = media_refs(&cache, mb);
             let chunks = chunks(mb, &refs);
-            let (carries, _) = self.forward_layers(&chunks, adapter, false)?;
+            let fwd = self.forward_layers(&chunks, adapter, false)?;
             let (rows, spans) = packed_rows(mb);
-            let lp = self.score(carries.last().expect("last carry"), &rows)?;
+            let lp = self.score(fwd.carries.last().expect("last carry"), &rows)?;
             out.extend(spans.into_iter().map(|r| lp[r].to_vec()));
+            drop(fwd);
+            drop(chunks);
+            drop(refs);
         }
+        B::clear_cache()?;
         Ok(out)
     }
 
     pub fn mean_kl(&self, samples: &[Sample]) -> Result<f64> {
-        let lp = self.logprobs(samples)?;
-        let rf = self.reference_logprobs(samples)?;
+        self.mean_kl_with_ref(samples, None, 0)
+    }
+
+    pub fn mean_kl_with_ref(
+        &self,
+        samples: &[Sample],
+        ref_logprobs: Option<&[Vec<f32>]>,
+        max_samples: usize,
+    ) -> Result<f64> {
+        if samples.is_empty() {
+            return Ok(0.0);
+        }
+        if let Some(rfs) = ref_logprobs
+            && rfs.len() != samples.len()
+        {
+            return Err(Error::invalid(format!(
+                "ref_logprobs has {} entries for {} samples",
+                rfs.len(),
+                samples.len()
+            )));
+        }
+        let indices: Vec<usize> = if max_samples > 0 && max_samples < samples.len() {
+            (0..max_samples).map(|i| i * samples.len() / max_samples).collect()
+        } else {
+            (0..samples.len()).collect()
+        };
+        let sub: Vec<Sample> = indices.iter().map(|&i| samples[i].clone()).collect();
+        let lp = self.logprobs(&sub)?;
+        let rf_owned;
+        let rf: Vec<&[f32]> = match ref_logprobs {
+            Some(rfs) => indices.iter().map(|&i| rfs[i].as_slice()).collect(),
+            None => {
+                rf_owned = self.reference_logprobs(&sub)?;
+                rf_owned.iter().map(Vec::as_slice).collect()
+            }
+        };
         let (mut kl_sum, mut tok_sum) = (0.0f64, 0.0f64);
-        for ((s, lps), rfs) in samples.iter().zip(&lp).zip(&rf) {
-            for ((&m, &l), &r) in s.mask.iter().zip(lps).zip(rfs) {
+        for ((s, lps), rfs) in sub.iter().zip(&lp).zip(&rf) {
+            for ((&m, &l), &r) in s.mask.iter().zip(lps).zip(*rfs) {
                 let mf = f64::from(m);
                 if mf != 0.0 {
                     let lr = f64::from(r) - f64::from(l);
@@ -505,6 +680,7 @@ impl<B: Backend> Trainer<B> {
                 last_use.insert(m.hash, b);
             }
         }
+        let n_samples = samples.len();
         Ok(Accumulation {
             samples,
             layouts,
@@ -520,6 +696,7 @@ impl<B: Backend> Trainer<B> {
             grads: HashMap::new(),
             cache: MediaCache::<B>::new(),
             last_use,
+            ref_logprobs: vec![None; n_samples],
             sums: Sums::default(),
             timing: StepTiming::default(),
         })
@@ -546,23 +723,31 @@ impl<B: Backend> Trainer<B> {
         let lens: Vec<usize> = mb.iter().map(Seq::len).collect();
         let (rows, spans) = packed_rows(mb);
 
-        let t = Instant::now();
-        let (carries, consts) = self.forward_layers(&chunks, Some(&self.lora), true)?;
-        acc.timing.forward_s += t.elapsed().as_secs_f64();
-        let t = Instant::now();
-        let lp = self.score(carries.last().expect("last carry"), &rows)?;
         let reference = if cfg.kl_coef != 0.0 {
+            let t = Instant::now();
             let ref_ad: Option<&dyn Adapter<G<B>>> = self.ref_adapter.as_deref().map(|a| a as &dyn Adapter<G<B>>);
-            let (base, _) = self.forward_layers(&chunks, ref_ad, false)?;
-            Some(self.score(base.last().expect("last carry"), &rows)?)
+            let base = self.forward_layers(&chunks, ref_ad, false)?;
+            let r = self.score(base.carries.last().expect("last carry"), &rows)?;
+            drop(base);
+            acc.timing.head_s += t.elapsed().as_secs_f64();
+            Some(r)
         } else {
             None
         };
+
+        let t = Instant::now();
+        let ForwardOut { carries, consts, saved } = self.forward_layers(&chunks, Some(&self.lora), true)?;
+        acc.timing.forward_s += t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let lp = self.score(carries.last().expect("last carry"), &rows)?;
         acc.timing.head_s += t.elapsed().as_secs_f64();
 
         let sums = &mut acc.sums;
         let mut w = Vec::with_capacity(rows.len());
         for (s, span) in mb.iter().zip(&spans) {
+            if let Some(ref_all) = &reference {
+                acc.ref_logprobs[s.idx] = Some(ref_all[span.clone()].to_vec());
+            }
             let lp_s: Vec<f64> = lp[span.clone()].iter().map(|&x| f64::from(x)).collect();
             let old: Vec<f64> = match &s.s.behavior {
                 Some(b) => b.iter().map(|&x| f64::from(x)).collect(),
@@ -591,13 +776,20 @@ impl<B: Backend> Trainer<B> {
         if w.iter().any(|&x| x != 0.0) {
             let t = Instant::now();
             let g = self.head_backward(carries.last().expect("last carry"), &rows, &w)?;
-            self.layers_backward(carries, &consts, &lens, g, &mut acc.grads)?;
+            self.layers_backward(carries, saved, &consts, &lens, g, &mut acc.grads)?;
             acc.timing.backward_s += t.elapsed().as_secs_f64();
+        } else {
+            drop(saved);
+            drop(carries);
         }
+        drop(consts);
         drop(chunks);
         drop(refs);
         acc.cache.retain(|h, _| acc.last_use.get(h).is_some_and(|&l| l > b));
         acc.next += 1;
+        if acc.next >= acc.batches.len() {
+            B::clear_cache()?;
+        }
         Ok(acc.next < acc.batches.len())
     }
 
@@ -617,6 +809,7 @@ impl<B: Backend> Trainer<B> {
             .collect::<Result<_>>()?;
         let samples = &acc.samples;
         let s = &acc.sums;
+        let ref_logprobs = acc.ref_logprobs.into_iter().collect::<Option<Vec<_>>>();
         Ok(LossGrads {
             loss: LossStats::new(&acc.cfg, loss, s.kl, s.ratio, &acc.rewards, acc.norm, acc.adv_stats.clone()),
             grads,
@@ -627,6 +820,7 @@ impl<B: Backend> Trainer<B> {
             micro_batches: acc.batches.len(),
             behavior_mae: (s.abs_n > 0).then(|| s.abs / s.abs_n as f64),
             behavior_max: (s.abs_n > 0).then_some(s.abs_max),
+            ref_logprobs,
             timing: acc.timing,
         })
     }
@@ -697,6 +891,8 @@ impl<B: Backend> Trainer<B> {
         let t0 = Instant::now();
         let g = self.loss_and_grads(samples)?;
         let mut report = self.apply(g)?;
+        self.clear_vision_cache();
+        B::clear_cache()?;
         report.timing.total_s = t0.elapsed().as_secs_f64();
         Ok(report)
     }
@@ -727,6 +923,7 @@ pub struct Accumulation<B: Backend> {
     grads: HashMap<ParamId, Tensor<B>>,
     cache: MediaCache<B>,
     last_use: HashMap<MediaHash, usize>,
+    ref_logprobs: Vec<Option<Vec<f32>>>,
     sums: Sums,
     timing: StepTiming,
 }
@@ -751,6 +948,7 @@ pub struct LossGrads<B: Backend> {
     pub micro_batches: usize,
     pub behavior_mae: Option<f64>,
     pub behavior_max: Option<f64>,
+    pub ref_logprobs: Option<Vec<Vec<f32>>>,
     pub timing: StepTiming,
 }
 
@@ -779,7 +977,7 @@ fn seqs<'a>(samples: &'a [Sample], layouts: &'a [SequenceLayout], first: usize) 
 }
 
 fn media_refs<'c, B: Backend>(cache: &'c MediaCache<B>, seqs: &[Seq<'_>]) -> Vec<Vec<&'c MediaEmbedding<G<B>>>> {
-    seqs.iter().map(|s| s.s.media.iter().map(|m| &cache[&m.hash]).collect()).collect()
+    seqs.iter().map(|s| s.s.media.iter().map(|m| cache[&m.hash].as_ref()).collect()).collect()
 }
 
 fn chunks<'a, B: Backend>(seqs: &'a [Seq<'_>], refs: &'a [Vec<&'a MediaEmbedding<G<B>>>]) -> Vec<SeqChunk<'a, G<B>>> {
