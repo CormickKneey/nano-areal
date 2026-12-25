@@ -105,53 +105,13 @@ thread_local! {
 
 static NEXT_TAPE: AtomicU64 = AtomicU64::new(1);
 
-pub struct Tape<B: Backend> {
-    id: u64,
-    _not_send: PhantomData<(B, *const ())>,
+pub struct SavedTape<B: Backend> {
+    state: TapeState<B>,
 }
 
-impl<B: Backend> Tape<B> {
-    pub fn start() -> Result<Self> {
-        TAPE.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if slot.is_some() {
-                return Err(Error::invalid("a tape is already recording on this thread"));
-            }
-            let id = NEXT_TAPE.fetch_add(1, Ordering::Relaxed);
-            *slot = Some(Box::new(TapeState::<B> { id, entries: Vec::new() }));
-            Ok(Self { id, _not_send: PhantomData })
-        })
-    }
-
-    #[track_caller]
-    pub fn input(&self, value: B::Tensor) -> Result<GTensor<B>> {
-        let site = Location::caller();
-        with_state::<B, _>(self.id, |st| {
-            let idx = st.entries.len() as u32;
-            st.entries.push(Entry { inputs: Vec::new(), n_out: 1, backward: None, leaf: true, site });
-            Ok(GTensor { value, node: Node::Var { tape: st.id, idx, out: 0 } })
-        })
-    }
-
-    pub fn len(&self) -> usize {
-        with_state::<B, _>(self.id, |st| Ok(st.entries.len())).unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
+impl<B: Backend> SavedTape<B> {
     pub fn backward(self, seeds: &[(&GTensor<B>, B::Tensor)]) -> Result<Gradients<B>> {
-        let state = TAPE.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            match slot.as_ref().and_then(|a| a.downcast_ref::<TapeState<B>>()) {
-                Some(st) if st.id == self.id => {
-                    Ok(slot.take().expect("checked").downcast::<TapeState<B>>().expect("checked"))
-                }
-                _ => Err(Error::invalid("tape is not recording")),
-            }
-        })?;
-        let TapeState { id, mut entries } = *state;
+        let TapeState { id, mut entries } = self.state;
         let mut grads: Vec<Vec<Option<B::Tensor>>> = entries.iter().map(|e| vec![None; e.n_out]).collect();
         let mut params: HashMap<ParamId, B::Tensor> = HashMap::new();
         for (t, g) in seeds {
@@ -191,6 +151,60 @@ impl<B: Backend> Tape<B> {
             .filter_map(|(i, _)| grads[i][0].take().map(|g| (i as u32, g)))
             .collect();
         Ok(Gradients { tape: id, inputs, params })
+    }
+}
+
+pub struct Tape<B: Backend> {
+    id: u64,
+    _not_send: PhantomData<(B, *const ())>,
+}
+
+impl<B: Backend> Tape<B> {
+    pub fn start() -> Result<Self> {
+        TAPE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_some() {
+                return Err(Error::invalid("a tape is already recording on this thread"));
+            }
+            let id = NEXT_TAPE.fetch_add(1, Ordering::Relaxed);
+            *slot = Some(Box::new(TapeState::<B> { id, entries: Vec::new() }));
+            Ok(Self { id, _not_send: PhantomData })
+        })
+    }
+
+    #[track_caller]
+    pub fn input(&self, value: B::Tensor) -> Result<GTensor<B>> {
+        let site = Location::caller();
+        with_state::<B, _>(self.id, |st| {
+            let idx = st.entries.len() as u32;
+            st.entries.push(Entry { inputs: Vec::new(), n_out: 1, backward: None, leaf: true, site });
+            Ok(GTensor { value, node: Node::Var { tape: st.id, idx, out: 0 } })
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        with_state::<B, _>(self.id, |st| Ok(st.entries.len())).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn finish(self) -> Result<SavedTape<B>> {
+        let state = TAPE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            match slot.as_ref().and_then(|a| a.downcast_ref::<TapeState<B>>()) {
+                Some(st) if st.id == self.id => {
+                    Ok(slot.take().expect("checked").downcast::<TapeState<B>>().expect("checked"))
+                }
+                _ => Err(Error::invalid("tape is not recording")),
+            }
+        })?;
+        Ok(SavedTape { state: *state })
+    }
+
+    pub fn backward(self, seeds: &[(&GTensor<B>, B::Tensor)]) -> Result<Gradients<B>> {
+        self.finish()?.backward(seeds)
     }
 }
 
@@ -405,6 +419,14 @@ fn act_grad<B: Backend>(op: UnaryOp, x: &T<B>) -> Result<T<B>> {
 }
 
 fn rms_backward<B: Backend>(x: &T<B>, w: &T<B>, eps: f32, g: &T<B>, need_w: bool) -> Result<(T<B>, Option<T<B>>)> {
+    #[cfg(feature = "flaws")]
+    let use_fused = !need_w && flaw() != GradFlaw::RmsNoMean;
+    #[cfg(not(feature = "flaws"))]
+    let use_fused = !need_w;
+    if use_fused {
+        let dx = B::rms_norm_backward_dx(x.inner(), w.inner(), eps, g.inner())?;
+        return Ok((T::from_inner(dx), None));
+    }
     let xf = f32(x)?;
     let r = xf.square()?.mean(-1, true)?.add_scalar(eps as f64)?.rsqrt()?;
     let n = xf.mul(&r)?;
@@ -566,6 +588,9 @@ impl<B: Backend> Backend for Grad<B> {
     }
     fn async_eval(ts: &[&GTensor<B>]) -> Result<()> {
         B::async_eval(&ts.iter().map(|t| &t.value).collect::<Vec<_>>())
+    }
+    fn clear_cache() -> Result<()> {
+        B::clear_cache()
     }
 
     fn cast(t: &GTensor<B>, dtype: DType) -> Result<GTensor<B>> {
@@ -841,6 +866,7 @@ impl<B: Backend> Backend for Grad<B> {
             if let Some(gn) = &gs[1] {
                 let (dx, w) = rms_backward(&s, &wrap::<B>(&wv), eps, &wrap::<B>(gn), needs[2])?;
                 dw = w;
+                let dx = f32(&dx)?;
                 total = Some(match total {
                     Some(t) => t.add(&dx)?,
                     None => dx,
@@ -921,9 +947,14 @@ impl<B: Backend> Backend for Grad<B> {
         let (gv, uv) = (gate.value.clone(), up.value.clone());
         op1(&[gate, up], y, |needs| {
             Box::new(move |gs| {
-                let g = f32(&g0::<B>(gs))?;
+                let g = g0::<B>(gs);
                 let (x, u) = (wrap::<B>(&gv), wrap::<B>(&uv));
                 let (sx, su) = (x.shape(), u.shape());
+                if sx == su && g.shape() == sx && matches!(act, UnaryOp::Silu | UnaryOp::GeluTanh) {
+                    let [dg, du] = B::glu_backward(act, &gv, &uv, g.inner())?;
+                    return Ok(vec![needs[0].then_some(dg), needs[1].then_some(du)]);
+                }
+                let g = f32(&g)?;
                 let xf = f32(&x)?;
                 let dg = some(needs[0], || sum_to(g.mul(&f32(&u)?)?.mul(&act_grad::<B>(act, &xf)?)?, &sx))?;
                 let du = some(needs[1], || sum_to(g.mul(&xf.unary(act)?)?, &su))?;

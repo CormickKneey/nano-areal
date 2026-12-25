@@ -6,7 +6,9 @@ use anyhow::{Context, Result, bail};
 use archon_core::{Backend, DType, Media, Model, RgbImage};
 use archon_engine::{EngineConfig, EngineHandle, MediaItem, Request, SamplingParams};
 use archon_models::{GenerationConfig, LoadOptions, Processor, ProcessorOptions};
-use archon_rl::{AgentApi, EpisodeRecorder, RecorderConfig, RunConfig, SftDataset, SftReplaySource, Truncation};
+use archon_rl::{
+    AgentApi, EpisodeRecorder, RecorderConfig, RunConfig, SftDataset, SftReplaySource, Truncation, read_resume_metrics,
+};
 use archon_server::{AppState, InteractionSink, MediaPolicy, SamplingDefaults, ServerConfig};
 use archon_tokenizer::RenderOptions;
 use archon_train::{AdamWConfig, Grad, Lora, LoraConfig, LossConfig, TrainConfig, Trainer};
@@ -123,8 +125,10 @@ pub struct TrainArgs {
     #[arg(long, requires = "train")]
     #[arg(help = "Run directory: config, metrics.jsonl, trajectories, adapter")]
     out: Option<PathBuf>,
-    #[arg(long, requires = "train", conflicts_with = "init_adapter")]
-    #[arg(help = "Continue the policy saved in `<out>/adapter` (weights and version; optimizer moments restart)")]
+    #[arg(long, requires = "train")]
+    #[arg(
+        help = "Continue the policy saved in `<out>/adapter` (weights, version, and optimizer state); with `--init-adapter` and `--kl-ref init`, KL stays anchored to `--init-adapter`"
+    )]
     resume: bool,
     #[arg(long, requires = "train")]
     #[arg(help = "Start from this PEFT LoRA adapter (e.g. an SFT one) at version 0")]
@@ -155,6 +159,9 @@ pub struct TrainArgs {
     #[arg(long)]
     #[arg(help = "Optional post-step KL rollback guard (e.g. `0.12`): restores pre-step LoRA if exceeded")]
     max_kl: Option<f64>,
+    #[arg(long, default_value_t = 0)]
+    #[arg(help = "Optional deterministic subsample size for post-step KL check (0: full batch)")]
+    post_kl_samples: usize,
     #[arg(long, default_value_t = 1)]
     #[arg(help = "Optimizer mini-epochs per collected rollout batch")]
     mini_epochs: usize,
@@ -174,6 +181,9 @@ pub struct TrainArgs {
     rank: usize,
     #[arg(long, default_value_t = 4096)]
     micro_batch_tokens: usize,
+    #[arg(long, default_value_t = 0.0)]
+    #[arg(help = "Activation tape budget in GiB for tail-layer checkpoint skipping (0: full recompute)")]
+    checkpoint_budget_gib: f64,
     #[arg(long)]
     #[arg(help = "Keep the reward of completions cut at max_tokens (default: 0)")]
     keep_truncated: bool,
@@ -339,35 +349,57 @@ async fn serve_train<B: Backend>(
         optim: AdamWConfig { lr: t.lr, ..AdamWConfig::default() },
         temperature: t.train_temperature,
         micro_batch_tokens: t.micro_batch_tokens,
+        checkpoint_budget_bytes: (t.checkpoint_budget_gib * (1u64 << 30) as f64) as usize,
         ..TrainConfig::default()
     };
     let (rank, seed, kl_ref) = (t.rank, a.seed, t.kl_ref);
-    let start = match (t.resume, &t.init_adapter) {
-        (true, _) => Some((out.join("adapter"), true)),
-        (false, Some(dir)) => Some((dir.clone(), false)),
-        (false, None) => None,
-    };
-    if kl_ref == KlRef::Init && start.is_none() {
-        bail!("--kl-ref init requires --init-adapter or --resume");
+    let resume_dir = out.join("adapter");
+    let has_saved = t.resume && resume_dir.join("adapter_model.safetensors").is_file();
+    if t.resume && !has_saved && t.init_adapter.is_none() {
+        bail!("no adapter to resume from in {}", resume_dir.display());
     }
-    if let Some((dir, _)) = &start
+    if let Some(dir) = &t.init_adapter
         && !dir.join("adapter_model.safetensors").is_file()
     {
         bail!("no adapter to start from in {}", dir.display());
     }
+    let policy_start: Option<(PathBuf, bool)> =
+        if has_saved { Some((resume_dir.clone(), true)) } else { t.init_adapter.clone().map(|dir| (dir, false)) };
+    let ref_start: Option<PathBuf> = if kl_ref == KlRef::Init {
+        let r = t.init_adapter.clone().or_else(|| has_saved.then(|| resume_dir.clone()));
+        if r.is_none() {
+            bail!("--kl-ref init requires --init-adapter or --resume");
+        }
+        r
+    } else {
+        None
+    };
+    let (resumed_steps, resumed_last) = if has_saved {
+        let (steps, last) = read_resume_metrics(&out)?;
+        let saved_ver = Trainer::<B>::saved_version(&resume_dir).unwrap_or(0);
+        let steps = steps.max(saved_ver);
+        api.seed_progress(steps, last.clone());
+        (steps, last)
+    } else {
+        (0, None)
+    };
     let init = move |m: &Arc<dyn Model<Grad<B>>>| {
-        let Some((dir, resume)) = start else {
+        let Some((dir, resuming)) = policy_start else {
             let lora = LoraConfig { rank, alpha: 2.0 * rank as f32, ..LoraConfig::default() };
             return Trainer::new(m.clone(), Lora::<B>::init(lora, &m.adapter_sites(), seed)?, train_cfg);
         };
         let loaded = Lora::<B>::load_peft(&dir, &m.adapter_sites())?;
-        let ref_lora = if kl_ref == KlRef::Init { Some(loaded.clone()) } else { None };
+        let ref_lora = match &ref_start {
+            Some(ref_dir) if ref_dir == &dir => Some(loaded.clone()),
+            Some(ref_dir) => Some(Lora::<B>::load_peft(ref_dir, &m.adapter_sites())?),
+            None => None,
+        };
         let mut trainer = Trainer::new(m.clone(), loaded, train_cfg)?;
         if let Some(ref_ad) = ref_lora {
             trainer.set_ref_adapter(Some(ref_ad))?;
         }
-        if resume {
-            trainer.set_version(Trainer::<B>::saved_version(&dir)?);
+        if resuming {
+            trainer.restore_saved(&dir)?;
         }
         Ok(trainer)
     };
@@ -387,16 +419,19 @@ async fn serve_train<B: Backend>(
         log: true,
         mini_epochs: t.mini_epochs,
         max_kl: t.max_kl,
+        post_kl_samples: t.post_kl_samples,
         sft_replay_ratio: t.sft_replay_ratio,
+        start_step: resumed_steps,
     };
     std::fs::create_dir_all(&out)?;
     let device = archon_mlx::device_info().ok().map(|d| format!("{} ({})", d.name, d.architecture));
     let meta = json!({
         "mode": "serve --train", "model": a.model, "backend": format!("{:?}", a.backend), "device": device,
         "temperature": t.train_temperature, "loss": format!("{:?}", t.loss), "lr": t.lr, "kl_coef": t.kl_coef,
-        "kl_ref": format!("{:?}", t.kl_ref), "max_kl": t.max_kl, "mini_epochs": t.mini_epochs,
-        "sft_replay_jsonl": t.sft_replay_jsonl, "sft_replay_ratio": t.sft_replay_ratio,
-        "rank": t.rank, "resume": t.resume, "init_adapter": t.init_adapter,
+        "kl_ref": format!("{:?}", t.kl_ref), "max_kl": t.max_kl, "post_kl_samples": t.post_kl_samples,
+        "mini_epochs": t.mini_epochs, "sft_replay_jsonl": t.sft_replay_jsonl, "sft_replay_ratio": t.sft_replay_ratio,
+        "rank": t.rank, "resume": t.resume, "resumed_steps": resumed_steps, "has_resumed_last": resumed_last.is_some(),
+        "init_adapter": t.init_adapter,
     });
     std::fs::write(out.join("run.json"), serde_json::to_string_pretty(&meta)? + "\n")?;
 

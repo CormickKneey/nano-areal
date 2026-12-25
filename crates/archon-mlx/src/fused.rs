@@ -90,6 +90,103 @@ static GLU: Spec = Spec {
     row_contiguous: false,
 };
 
+static GLU_BACKWARD: Spec = Spec {
+    name: "archon_glu_backward",
+    inputs: &["gate", "up", "g"],
+    outputs: &["dgate", "dup"],
+    source: r#"
+  const uint i = thread_position_in_grid.x * N;
+  uint r = i;
+  int64_t lg = 0, lu = 0, lgg = 0;
+  for (int a = gate_ndim - 1; a >= 0; --a) {
+    const uint s = uint(gate_shape[a]);
+    const uint c = r % s;
+    r /= s;
+    lg += int64_t(c) * gate_strides[a];
+    lu += int64_t(c) * up_strides[a];
+    lgg += int64_t(c) * g_strides[a];
+  }
+  const int64_t sg = gate_strides[gate_ndim - 1];
+  const int64_t su = up_strides[gate_ndim - 1];
+  const int64_t sgg = g_strides[gate_ndim - 1];
+  for (int k = 0; k < N; ++k) {
+    const float xv = static_cast<float>(gate[lg + k * sg]);
+    const float uv = static_cast<float>(up[lu + k * su]);
+    const float gv = static_cast<float>(g[lgg + k * sgg]);
+    float act_v, dact_v;
+    if (ACT == 0) {
+      const float s = 1.0f / (1.0f + metal::precise::exp(-xv));
+      act_v = xv * s;
+      dact_v = s * (1.0f + xv * (1.0f - s));
+    } else {
+      const float c = 0.7978845608028654f;
+      const float x2 = xv * xv;
+      const float u = c * (xv + 0.044715f * x2 * xv);
+      const float th = metal::precise::tanh(u);
+      const float du = c * (1.0f + 3.0f * 0.044715f * x2);
+      const float sech2 = (1.0f - th) * (1.0f + th);
+      act_v = 0.5f * xv * (1.0f + th);
+      dact_v = 0.5f * (1.0f + th) + 0.5f * xv * sech2 * du;
+    }
+    dgate[i + k] = static_cast<T>(gv * uv * dact_v);
+    dup[i + k] = static_cast<T>(gv * act_v);
+  }
+"#,
+    header: "",
+    row_contiguous: false,
+};
+
+static RMS_NORM_BACKWARD_DX: Spec = Spec {
+    name: "archon_rms_norm_backward_dx",
+    inputs: &["x", "w", "g"],
+    outputs: &["dx"],
+    source: r#"
+  const uint lid = thread_position_in_threadgroup.x;
+  const uint tg = threads_per_threadgroup.x;
+  const size_t base = size_t(threadgroup_position_in_grid.y) * D;
+  threadgroup float partial_x2[32];
+  threadgroup float partial_gnx[32];
+  threadgroup float inv_s[2];
+  float acc_x2 = 0.0f;
+  float acc_gnx = 0.0f;
+  for (uint i = lid; i < uint(D); i += tg) {
+    const float xv = static_cast<float>(x[base + i]);
+    const float gnv = static_cast<float>(g[base + i]) * static_cast<float>(w[i]);
+    acc_x2 += xv * xv;
+    acc_gnx += gnv * xv;
+  }
+  acc_x2 = simd_sum(acc_x2);
+  acc_gnx = simd_sum(acc_gnx);
+  if (thread_index_in_simdgroup == 0) {
+    partial_x2[simdgroup_index_in_threadgroup] = acc_x2;
+    partial_gnx[simdgroup_index_in_threadgroup] = acc_gnx;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simdgroup_index_in_threadgroup == 0) {
+    const uint nsg = (tg + 31) / 32;
+    float vx2 = thread_index_in_simdgroup < nsg ? partial_x2[thread_index_in_simdgroup] : 0.0f;
+    float vgnx = thread_index_in_simdgroup < nsg ? partial_gnx[thread_index_in_simdgroup] : 0.0f;
+    vx2 = simd_sum(vx2);
+    vgnx = simd_sum(vgnx);
+    if (thread_index_in_simdgroup == 0) {
+      const float r = metal::precise::rsqrt(vx2 / float(D) + as_type<float>(uint(EPS)));
+      inv_s[0] = r;
+      inv_s[1] = (vgnx / float(D)) * r * r;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float r = inv_s[0];
+  const float c = inv_s[1];
+  for (uint i = lid; i < uint(D); i += tg) {
+    const float xv = static_cast<float>(x[base + i]);
+    const float gnv = static_cast<float>(g[base + i]) * static_cast<float>(w[i]);
+    dx[base + i] = static_cast<T>(r * (gnv - xv * c));
+  }
+"#,
+    header: "",
+    row_contiguous: true,
+};
+
 static ROPE: Spec = Spec {
     name: "archon_rope",
     inputs: &["x", "cos", "sin"],
@@ -356,6 +453,74 @@ pub(crate) fn add_rms_norm(x: &Array, r: &Array, w: &Array, eps: f32) -> Option<
         )?;
         let n = out.pop().expect("two outputs");
         Ok((out.pop().expect("two outputs"), n))
+    })())
+}
+
+pub(crate) fn glu_backward(op: UnaryOp, gate: &Array, up: &Array, g: &Array) -> Option<Result<[Array; 2]>> {
+    let code = match op {
+        UnaryOp::Silu => 0,
+        UnaryOp::GeluTanh => 1,
+        _ => return None,
+    };
+    let dt = gate.dtype();
+    if !dt.is_float() || up.dtype() != dt || !g.dtype().is_float() {
+        return None;
+    }
+    let shape = gate.shape();
+    if up.shape() != shape || g.shape() != shape {
+        return None;
+    }
+    let n = gate.size();
+    if n == 0 {
+        return Some((|| Ok([Mlx::full(&shape, 0.0, dt)?, Mlx::full(&shape, 0.0, dt)?]))());
+    }
+    if n > u32::MAX as usize {
+        return None;
+    }
+    let last = shape.last().copied().unwrap_or(1);
+    let per = if last.is_multiple_of(VEC) { VEC } else { 1 };
+    let threads = n / per;
+    Some((|| {
+        let mut out = GLU_BACKWARD.launch(
+            &[gate, up, g],
+            Launch {
+                outputs: &[(&shape, dt), (&shape, dt)],
+                grid: [threads, 1, 1],
+                threadgroup: [GROUP.min(threads), 1, 1],
+                template: &[TArg::Type(c"T", dt), TArg::Int(c"ACT", code), TArg::Int(c"N", per as i32)],
+            },
+        )?;
+        let dup = out.pop().expect("two outputs");
+        let dgate = out.pop().expect("two outputs");
+        Ok([dgate, dup])
+    })())
+}
+
+pub(crate) fn rms_norm_backward_dx(x: &Array, w: &Array, eps: f32, g: &Array) -> Option<Result<Array>> {
+    let (shape, dt) = (x.shape(), x.dtype());
+    let d = *shape.last()?;
+    if !dt.is_float() || !w.dtype().is_float() || !g.dtype().is_float() || g.shape() != shape || w.shape() != [d] {
+        return None;
+    }
+    if d == 0 || x.size() > u32::MAX as usize || d > i32::MAX as usize {
+        return None;
+    }
+    Some((|| {
+        let rows = x.size() / d;
+        if rows == 0 {
+            return Mlx::full(&shape, 0.0, dt);
+        }
+        let tg = d.div_ceil(VEC).next_multiple_of(32).clamp(32, 1024);
+        let mut out = RMS_NORM_BACKWARD_DX.launch(
+            &[x, w, g],
+            Launch {
+                outputs: &[(&shape, dt)],
+                grid: [tg, rows, 1],
+                threadgroup: [tg, 1, 1],
+                template: &[TArg::Type(c"T", dt), TArg::Int(c"D", d as i32), TArg::Int(c"EPS", eps.to_bits() as i32)],
+            },
+        )?;
+        Ok(out.remove(0))
     })())
 }
 

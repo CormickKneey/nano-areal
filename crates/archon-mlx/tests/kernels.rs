@@ -378,3 +378,52 @@ fn sdpa_backward_rejects_mismatched_shapes_and_causal_masks_with_fewer_keys() {
     let flat = Mlx::reshape(&q, &[4, 6, 16]).unwrap();
     assert!(bad(&flat, &k, &v, &o, &g, AttnMask::None));
 }
+
+#[test]
+fn glu_backward_kernel_matches_composed_and_strided_views() {
+    for dt in FLOATS {
+        for op in [UnaryOp::Silu, UnaryOp::GeluTanh] {
+            let fused = rand(&[5, 2 * 96], dt, 50);
+            let (gate, up) = (Mlx::slice(&fused, 1, 0, 96).unwrap(), Mlx::slice(&fused, 1, 96, 192).unwrap());
+            let g = rand(&[5, 96], dt, 51);
+            let got = Mlx::glu_backward(op, &gate, &up, &g).unwrap();
+            let want = Composed::<Mlx>::glu_backward(op, &gate, &up, &g).unwrap();
+            for (name, (a, b)) in ["dgate", "dup"].iter().zip(got.iter().zip(&want)) {
+                assert_eq!((a.shape(), a.dtype()), (vec![5, 96], dt), "{name} {op:?} {dt}");
+                let tol = if op == UnaryOp::GeluTanh && dt == DType::F32 {
+                    8.0 * one_rounding(dt)
+                } else {
+                    2.0 * one_rounding(dt)
+                };
+                assert_relative(&host(a), &host(b), tol, &format!("glu_bwd {name} {op:?} {dt}"));
+            }
+        }
+        let empty = rand(&[0, 64], dt, 52);
+        let [dg, du] = Mlx::glu_backward(UnaryOp::Silu, &empty, &empty, &empty).unwrap();
+        assert_eq!((dg.shape(), du.shape()), (vec![0, 64], vec![0, 64]));
+    }
+}
+
+#[test]
+fn rms_norm_backward_dx_kernel_matches_composed_and_is_row_independent() {
+    for dt in FLOATS {
+        for shape in [vec![4usize, 256], vec![3, 128], vec![2, 5, 37]] {
+            let x = rand(&shape, dt, 60);
+            let g = rand(&shape, dt, 61);
+            let w = rand(&shape[shape.len() - 1..], dt, 62);
+            let got = Mlx::rms_norm_backward_dx(&x, &w, EPS, &g).unwrap();
+            let want = Composed::<Mlx>::rms_norm_backward_dx(&x, &w, EPS, &g).unwrap();
+            assert_eq!((got.shape(), got.dtype()), (shape.clone(), dt));
+            assert_relative(&host(&got), &host(&want), 2.0 * one_rounding(dt), &format!("rms_bwd {shape:?} {dt}"));
+        }
+        let x = rand(&[6, 128], dt, 63);
+        let g = rand(&[6, 128], DType::F32, 64);
+        let w = rand(&[128], dt, 65);
+        let batched = Mlx::rms_norm_backward_dx(&x, &w, EPS, &g).unwrap();
+        for i in 0..6 {
+            let row = |a: &Array| Mlx::slice(a, 0, i, i + 1).unwrap();
+            let alone = Mlx::rms_norm_backward_dx(&row(&x), &w, EPS, &row(&g)).unwrap();
+            assert_eq!(host(&alone), rows(&batched, i, i + 1), "rms_bwd row {i} {dt}");
+        }
+    }
+}

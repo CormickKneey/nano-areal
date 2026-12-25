@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,7 +41,11 @@ pub struct RunConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_kl: Option<f64>,
     #[serde(default)]
+    pub post_kl_samples: usize,
+    #[serde(default)]
     pub sft_replay_ratio: f64,
+    #[serde(default)]
+    pub start_step: u64,
 }
 
 impl Default for RunConfig {
@@ -61,9 +66,33 @@ impl Default for RunConfig {
             log: false,
             mini_epochs: 1,
             max_kl: None,
+            post_kl_samples: 0,
             sft_replay_ratio: 0.0,
+            start_step: 0,
         }
     }
+}
+
+pub fn read_resume_metrics(dir: &Path) -> Result<(u64, Option<StepMetrics>)> {
+    let path = dir.join("metrics.jsonl");
+    if !path.is_file() {
+        return Ok((0, None));
+    }
+    let file = std::fs::File::open(&path)?;
+    let reader = std::io::BufReader::new(file);
+    let mut count = 0u64;
+    let mut last: Option<StepMetrics> = None;
+    for line in reader.lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        count += 1;
+        last = Some(serde_json::from_str(trimmed)?);
+    }
+    let steps = last.as_ref().map_or(count, |m| count.max(m.step + 1));
+    Ok((steps, last))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -263,34 +292,47 @@ async fn train_step<B: Backend>(
     sft_replay_ratio: f64,
     mini_epochs: usize,
     max_kl: Option<f64>,
+    post_kl_samples: usize,
     max_wait: Option<Duration>,
 ) -> Result<(Trainer<B>, Result<TrainStepOut>)> {
-    let checkpoint = if max_kl.is_some() {
-        let (t, cp) = engine
-            .job::<G<B>, _, _>(move |_| {
-                let cp = trainer.checkpoint();
-                (trainer, cp)
-            })
-            .wait()
-            .await?;
-        trainer = t;
-        match cp {
-            Ok(cp) => Some(cp),
-            Err(e) => return Ok((trainer, Err(e))),
+    let media_hashes: Vec<archon_engine::MediaHash> =
+        samples.iter().chain(sft_samples.iter().flatten()).flat_map(|s| s.media.iter().map(|m| m.hash)).collect();
+    let (t, prep_res) = engine
+        .job::<G<B>, _, _>(move |e: &mut Engine<G<B>>| {
+            let seeded: Vec<_> = media_hashes.into_iter().filter_map(|h| e.cached_media(&h).map(|m| (h, m))).collect();
+            trainer.seed_vision_cache(seeded);
+            let cp = if max_kl.is_some() { Some(trainer.checkpoint()) } else { None };
+            let _ = B::clear_cache();
+            (trainer, cp)
+        })
+        .wait()
+        .await?;
+    trainer = t;
+    let checkpoint = match prep_res {
+        Some(Ok(cp)) => Some(cp),
+        Some(Err(e)) => {
+            trainer.clear_vision_cache();
+            return Ok((trainer, Err(e)));
         }
-    } else {
-        None
+        None => None,
     };
 
     let epochs = mini_epochs.max(1);
     let mut last_report: Option<StepReport> = None;
+    let mut cached_ref_logprobs: Option<Vec<Vec<f32>>> = None;
     for _ in 0..epochs {
         let (t, g_rl) = run_accumulation(engine, trainer, samples.clone(), None, max_wait).await?;
         trainer = t;
         let mut g = match g_rl {
             Ok(g) => g,
-            Err(e) => return Ok((trainer, Err(e))),
+            Err(e) => {
+                trainer.clear_vision_cache();
+                return Ok((trainer, Err(e)));
+            }
         };
+        if cached_ref_logprobs.is_none() {
+            cached_ref_logprobs = g.ref_logprobs.take();
+        }
         if let Some(ref sft) = sft_samples
             && !sft.is_empty()
             && sft_replay_ratio > 0.0
@@ -300,7 +342,10 @@ async fn train_step<B: Backend>(
             trainer = t;
             let g_sft = match g_sft {
                 Ok(g) => g,
-                Err(e) => return Ok((trainer, Err(e))),
+                Err(e) => {
+                    trainer.clear_vision_cache();
+                    return Ok((trainer, Err(e)));
+                }
             };
             let (t, blended) = engine
                 .job::<G<B>, _, _>(move |_| {
@@ -312,7 +357,10 @@ async fn train_step<B: Backend>(
             trainer = t;
             g = match blended {
                 Ok(b) => b,
-                Err(e) => return Ok((trainer, Err(e))),
+                Err(e) => {
+                    trainer.clear_vision_cache();
+                    return Ok((trainer, Err(e)));
+                }
             };
         }
         let (t, rep) = engine
@@ -326,7 +374,10 @@ async fn train_step<B: Backend>(
         trainer = t;
         match rep {
             Ok(r) => last_report = Some(r),
-            Err(e) => return Ok((trainer, Err(e))),
+            Err(e) => {
+                trainer.clear_vision_cache();
+                return Ok((trainer, Err(e)));
+            }
         }
     }
     let report = last_report.expect("epochs >= 1");
@@ -336,7 +387,8 @@ async fn train_step<B: Backend>(
             let mut trainer = trainer;
             let r = (|| {
                 if let Some(limit) = max_kl {
-                    let post_kl = trainer.mean_kl(&samples)?;
+                    let post_kl =
+                        trainer.mean_kl_with_ref(&samples, cached_ref_logprobs.as_deref(), post_kl_samples)?;
                     if !post_kl.is_finite() || post_kl > limit {
                         if let Some(cp) = checkpoint {
                             trainer.restore(cp)?;
@@ -349,6 +401,8 @@ async fn train_step<B: Backend>(
                 e.set_adapter(Some(trainer.snapshot()? as Arc<dyn Adapter<G<B>>>), trainer.version())?;
                 Ok(TrainStepOut { report, rolled_back: false, post_kl: None })
             })();
+            trainer.clear_vision_cache();
+            let _ = B::clear_cache();
             (trainer, r)
         })
         .wait()
@@ -436,7 +490,10 @@ where
     let (mut summary, trainer) = out?;
     summary.buffer = shared.buffer.stats();
     if let Some(dir) = &cfg.out {
-        save(&engine, trainer, dir.join("adapter")).await?;
+        let adapter_dir = dir.join("adapter");
+        if !summary.steps.is_empty() || !adapter_dir.join("adapter_model.safetensors").is_file() {
+            save(&engine, trainer, adapter_dir).await?;
+        }
     }
     Ok(summary)
 }
@@ -488,6 +545,7 @@ impl Loop<'_> {
         };
         let max_wait = cfg.train_max_wait_s.map(Duration::from_secs_f64);
         for step in 0..cfg.steps {
+            let global_step = cfg.start_step + step;
             let version = trainer.version();
             if cfg.eval_every > 0 && step % cfg.eval_every == 0 {
                 self.eval(version, &mut summary).await?;
@@ -523,7 +581,7 @@ impl Loop<'_> {
             {
                 let n_sft = ((samples.len() as f64) * cfg.sft_replay_ratio).ceil().max(1.0) as usize;
                 let src = src.clone();
-                let seed = crate::SplitMix::mix(cfg.seed, step, 0x5F7);
+                let seed = crate::SplitMix::mix(cfg.seed, global_step, 0x5F7);
                 let s = tokio::task::spawn_blocking(move || src.sample(n_sft, seed))
                     .await
                     .map_err(|e| Error::invalid(format!("sft replay sample failed: {e}")))??;
@@ -541,6 +599,7 @@ impl Loop<'_> {
                 cfg.sft_replay_ratio,
                 cfg.mini_epochs,
                 cfg.max_kl,
+                cfg.post_kl_samples,
                 max_wait,
             )
             .await?;
@@ -556,7 +615,7 @@ impl Loop<'_> {
 
             if let Some(log) = &mut log {
                 for t in &trajectories {
-                    log.append(t, Some(step), cfg.record_media)?;
+                    log.append(t, Some(global_step), cfg.record_media)?;
                 }
                 log.flush()?;
             }
@@ -571,7 +630,7 @@ impl Loop<'_> {
             let gaps: Vec<u64> =
                 trajectories.iter().filter_map(Trajectory::head_version).map(|h| version.saturating_sub(h)).collect();
             let m = StepMetrics {
-                step,
+                step: global_step,
                 version: trainer.version(),
                 groups: n_groups,
                 trajectories: n,
@@ -608,7 +667,7 @@ impl Loop<'_> {
                 };
                 eprintln!(
                     "step {}{total} v{}: reward {:.3}±{:.3} [{}] len {:.0} trunc {} gap≤{} disc {} | wait {:.1}s train {:.1}s | loss {:+.4} |g| {:.3} drift {:.1e}{rb}",
-                    step + 1,
+                    global_step + 1,
                     m.version,
                     m.reward_mean,
                     m.reward_std,

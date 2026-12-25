@@ -414,6 +414,10 @@ impl<B: Backend> Engine<B> {
         self.encoder.clear();
     }
 
+    pub fn cached_media(&mut self, hash: &MediaHash) -> Option<Arc<MediaEmbedding<B>>> {
+        self.encoder.get(hash)
+    }
+
     pub fn step(&mut self) -> Result<Vec<Output>> {
         let mut out = Vec::new();
         let t0 = Instant::now();

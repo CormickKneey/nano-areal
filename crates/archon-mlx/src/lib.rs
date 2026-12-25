@@ -94,7 +94,7 @@ fn dequantize_2d(w: &Array, scales: &Array, biases: &Array, spec: QuantSpec) -> 
     })
 }
 
-const QMM_REV_DENSE_ROWS: usize = 512;
+const QMM_DENSE_ROWS: usize = 512;
 
 fn qmm(x: &Array, w: &Array, scales: &Array, biases: &Array, spec: QuantSpec, transpose: bool) -> Result<Array> {
     Array::op("quantized_matmul", |res, s| unsafe {
@@ -243,6 +243,10 @@ impl Backend for Mlx {
         }
         let v = VecArray::new(ts);
         check(unsafe { sys::mlx_async_eval(v.raw()) }, "async_eval")
+    }
+
+    fn clear_cache() -> Result<()> {
+        crate::device::clear_cache()
     }
 
     fn cast(t: &Array, dtype: DType) -> Result<Array> {
@@ -422,6 +426,20 @@ impl Backend for Mlx {
         }
     }
 
+    fn glu_backward(act: UnaryOp, gate: &Array, up: &Array, g: &Array) -> Result<[Array; 2]> {
+        match fused::glu_backward(act, gate, up, g) {
+            Some(r) => r,
+            None => archon_core::backend::glu_backward_composed::<Self>(act, gate, up, g),
+        }
+    }
+
+    fn rms_norm_backward_dx(x: &Array, w: &Array, eps: f32, g: &Array) -> Result<Array> {
+        match fused::rms_norm_backward_dx(x, w, eps, g) {
+            Some(r) => r,
+            None => archon_core::backend::rms_norm_backward_dx_composed::<Self>(x, w, eps, g),
+        }
+    }
+
     fn rope(x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
         match fused::rope(x, cos, sin) {
             Some(r) => r,
@@ -579,6 +597,9 @@ impl Backend for Mlx {
                 scales.dtype()
             )));
         }
+        if numel(&x.shape()) / k >= QMM_DENSE_ROWS {
+            return Self::linear(x, &dequantize_2d(w, scales, biases, spec)?, None);
+        }
         qmm(x, w, scales, biases, spec, true)
     }
 
@@ -593,7 +614,7 @@ impl Backend for Mlx {
                 scales.dtype()
             )));
         }
-        if numel(&g.shape()) / ws[0] >= QMM_REV_DENSE_ROWS {
+        if numel(&g.shape()) / ws[0] >= QMM_DENSE_ROWS {
             return Self::matmul(g, &dequantize_2d(w, scales, biases, spec)?);
         }
         qmm(g, w, scales, biases, spec, false)

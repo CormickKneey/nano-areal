@@ -1,5 +1,9 @@
-use archon_core::{Backend, DType, Error, Result, Tensor};
+use std::path::Path;
+
+use archon_core::{Backend, DType, Error, HostData, Result, Tensor};
 use serde::{Deserialize, Serialize};
+
+use crate::lora::write_safetensors;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AdamWConfig {
@@ -46,6 +50,64 @@ impl<B: Backend> AdamW<B> {
 
     pub fn steps(&self) -> u64 {
         self.step
+    }
+
+    pub fn set_steps(&mut self, step: u64) {
+        self.step = step;
+    }
+
+    pub fn has_state(&self) -> bool {
+        self.state.iter().any(Option::is_some)
+    }
+
+    pub fn save_state(&self, path: &Path) -> Result<()> {
+        let mut tensors = Vec::new();
+        for (i, st) in self.state.iter().enumerate() {
+            if let Some((m, v)) = st {
+                tensors.push((format!("m.{i:06}"), m.shape(), m.to_vec_f32()?));
+                tensors.push((format!("v.{i:06}"), v.shape(), v.to_vec_f32()?));
+            }
+        }
+        write_safetensors(path, &tensors)
+    }
+
+    pub fn load_state(&mut self, path: &Path, step: u64) -> Result<()> {
+        let bytes = std::fs::read(path)?;
+        let st = safetensors::SafeTensors::deserialize(&bytes)
+            .map_err(|e| Error::weights(format!("{}: {e}", path.display())))?;
+        let load = |key: &str| -> Result<Option<Tensor<B>>> {
+            let Ok(v) = st.tensor(key) else { return Ok(None) };
+            let dt = DType::from_safetensors(&format!("{:?}", v.dtype()))?;
+            let t = Tensor::<B>::from_host(HostData::Raw { dtype: dt, bytes: v.data() }, v.shape())?;
+            Ok(Some(if dt == DType::F32 { t } else { t.cast(DType::F32)? }))
+        };
+        let mut loaded = Vec::with_capacity(self.state.len());
+        let mut used = 0usize;
+        for i in 0..self.state.len() {
+            let mk = format!("m.{i:06}");
+            let vk = format!("v.{i:06}");
+            match (load(&mk)?, load(&vk)?) {
+                (Some(m), Some(v)) => {
+                    used += 2;
+                    loaded.push(Some((m, v)));
+                }
+                (None, None) => loaded.push(None),
+                _ => {
+                    return Err(Error::weights(format!("{}: mismatched moment tensors for param {i}", path.display())));
+                }
+            }
+        }
+        if used != st.len() {
+            return Err(Error::weights(format!(
+                "{}: has {} tensors, {used} match {} parameters",
+                path.display(),
+                st.len(),
+                self.state.len()
+            )));
+        }
+        self.state = loaded;
+        self.step = step;
+        Ok(())
     }
 
     pub fn grad_norm(grads: &[Option<Tensor<B>>]) -> Result<f64> {

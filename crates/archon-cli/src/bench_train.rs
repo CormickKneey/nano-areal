@@ -46,6 +46,15 @@ pub struct TrainArgs {
     micro_batch_tokens: usize,
     #[arg(long, default_value_t = 512)]
     head_rows: usize,
+    #[arg(long, default_value_t = 0.0)]
+    #[arg(help = "Activation tape budget in GiB for tail-layer checkpoint skipping (0 disables)")]
+    checkpoint_budget_gib: f64,
+    #[arg(long, default_value_t = 1.0)]
+    #[arg(help = "MLX Metal cache limit in GiB")]
+    mlx_cache_gib: f64,
+    #[arg(long, default_value_t = 0)]
+    #[arg(help = "Optional subsample size for post-step mean_kl benchmark (0: full batch)")]
+    post_kl_samples: usize,
     #[arg(long, default_value_t = 2)]
     #[arg(help = "Updates to time (the first also compiles kernels)")]
     steps: usize,
@@ -62,6 +71,9 @@ pub struct TrainArgs {
 }
 
 pub fn run(a: TrainArgs) -> Result<()> {
+    if a.backend == BackendKind::Mlx {
+        archon_mlx::set_cache_limit((a.mlx_cache_gib * (1u64 << 30) as f64) as usize)?;
+    }
     dispatch(a.backend, false, Bench(a))
 }
 
@@ -143,6 +155,7 @@ fn bench<B: Backend>(a: TrainArgs) -> Result<()> {
         temperature: 1.0,
         micro_batch_tokens: a.micro_batch_tokens,
         head_rows: a.head_rows,
+        checkpoint_budget_bytes: (a.checkpoint_budget_gib * (1u64 << 30) as f64) as usize,
     };
     let mut trainer = Trainer::new(model, lora, cfg)?;
     eprintln!(
@@ -159,11 +172,24 @@ fn bench<B: Backend>(a: TrainArgs) -> Result<()> {
     let mut reports: Vec<(StepReport, f64)> = Vec::new();
     for step in 0..a.steps {
         let _ = archon_mlx::reset_peak_memory();
-        let r = trainer.step(&batch)?;
+        let t0 = Instant::now();
+        let g = trainer.loss_and_grads(&batch)?;
+        let ref_lps = g.ref_logprobs.clone();
+        let mut r = trainer.apply(g)?;
+        let post_kl_s = if a.kl_coef > 0.0 {
+            let tk = Instant::now();
+            let _ = trainer.mean_kl_with_ref(&batch, ref_lps.as_deref(), a.post_kl_samples)?;
+            tk.elapsed().as_secs_f64()
+        } else {
+            0.0
+        };
+        trainer.clear_vision_cache();
+        let _ = B::clear_cache();
+        r.timing.total_s = t0.elapsed().as_secs_f64();
         let peak = archon_mlx::memory_stats().map(|m| gib(m.peak)).unwrap_or(0.0);
         let t = &r.timing;
         println!(
-            "| {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {} | {:.4} | {:.3e} | {peak:.2} |",
+            "| {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} (post_kl {:.2}) | {} | {:.4} | {:.3e} | {peak:.2} |",
             step + 1,
             t.total_s,
             t.encode_s,
@@ -171,6 +197,7 @@ fn bench<B: Backend>(a: TrainArgs) -> Result<()> {
             t.head_s,
             t.backward_s,
             t.optim_s,
+            post_kl_s,
             r.micro_batches,
             r.loss.loss,
             r.optim.grad_norm,

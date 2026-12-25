@@ -145,7 +145,7 @@ impl<B: Backend> Lora<B> {
             "use_rslora": false,
             "target_modules": target_regex(&self.sites, &modules),
         });
-        std::fs::write(dir.join("adapter_config.json"), serde_json::to_vec_pretty(&cfg)?)?;
+        write_atomic(&dir.join("adapter_config.json"), &serde_json::to_vec_pretty(&cfg)?)?;
         let mut tensors = Vec::new();
         for (s, p) in self.sites.iter().zip(&self.pairs) {
             if let Some(p) = p {
@@ -206,9 +206,8 @@ impl<B: Backend> Adapter<B> for Lora<B> {
         let Some(Some(p)) = self.pairs.get(site) else { return Ok(None) };
         let dt = x.dtype();
         let cast = |t: &Tensor<B>| if t.dtype() == dt { Ok(t.clone()) } else { t.cast(dt) };
-        let h = x.linear(&cast(&p.a)?, None)?;
-        let y = h.linear(&cast(&p.b)?, None)?;
-        y.mul_scalar(self.config.scale() as f64).map(Some)
+        let h = x.linear(&cast(&p.a)?, None)?.mul_scalar(self.config.scale() as f64)?;
+        h.linear(&cast(&p.b)?, None).map(Some)
     }
 }
 
@@ -236,7 +235,14 @@ fn regex_escape(s: &str) -> String {
     s.chars().flat_map(|c| if c.is_ascii_alphanumeric() || c == '_' { vec![c] } else { vec!['\\', c] }).collect()
 }
 
-fn write_safetensors(path: &Path, tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub(crate) fn write_safetensors(path: &Path, tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Result<()> {
     let mut sorted: Vec<_> = tensors.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut header = serde_json::Map::new();
@@ -261,6 +267,5 @@ fn write_safetensors(path: &Path, tensors: &[(String, Vec<usize>, Vec<f32>)]) ->
             out.extend_from_slice(&v.to_le_bytes());
         }
     }
-    std::fs::write(path, out)?;
-    Ok(())
+    write_atomic(path, &out)
 }
