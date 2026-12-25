@@ -121,9 +121,16 @@ impl Seq<'_> {
 
 type MediaCache<B> = HashMap<MediaHash, MediaEmbedding<G<B>>>;
 
+pub struct TrainerCheckpoint<B: Backend> {
+    lora: Lora<B>,
+    optim: AdamW<B>,
+    version: u64,
+}
+
 pub struct Trainer<B: Backend> {
     model: Arc<dyn Model<G<B>>>,
     lora: Lora<G<B>>,
+    ref_adapter: Option<Arc<Lora<G<B>>>>,
     optim: AdamW<B>,
     cfg: TrainConfig,
     version: u64,
@@ -143,7 +150,48 @@ impl<B: Backend> Trainer<B> {
             Ok(Tensor::from_inner(GTensor::param(t.into_inner())))
         })?;
         let optim = AdamW::new(cfg.optim.clone(), lora.tensors().count());
-        Ok(Self { model, lora, optim, cfg, version: 0 })
+        Ok(Self { model, lora, ref_adapter: None, optim, cfg, version: 0 })
+    }
+
+    pub fn set_ref_adapter(&mut self, adapter: Option<Lora<B>>) -> Result<()> {
+        let Some(adapter) = adapter else {
+            self.ref_adapter = None;
+            return Ok(());
+        };
+        if adapter.sites() != self.model.adapter_sites() {
+            return Err(Error::invalid("reference LoRA sites differ from the model's adapter sites"));
+        }
+        let dt = self.model.spec().dtype;
+        let snap = adapter.map(|t| {
+            let t = if t.dtype() == dt { t.clone() } else { t.cast(dt)? };
+            Ok(Tensor::from_inner(GTensor::constant(t.into_inner())))
+        })?;
+        self.ref_adapter = Some(Arc::new(snap));
+        Ok(())
+    }
+
+    pub fn has_ref_adapter(&self) -> bool {
+        self.ref_adapter.is_some()
+    }
+
+    pub fn checkpoint(&self) -> Result<TrainerCheckpoint<B>> {
+        Ok(TrainerCheckpoint { lora: self.lora()?, optim: self.optim.clone(), version: self.version })
+    }
+
+    pub fn restore(&mut self, cp: TrainerCheckpoint<B>) -> Result<()> {
+        if cp.lora.sites() != self.model.adapter_sites() {
+            return Err(Error::invalid("checkpoint LoRA sites differ from the model's adapter sites"));
+        }
+        let mut values: Vec<Tensor<B>> = cp.lora.tensors().cloned().collect();
+        let mut it = values.drain(..);
+        self.lora = self.lora.map(|t| {
+            let v = it.next().ok_or_else(|| Error::invalid("checkpoint parameter count changed"))?;
+            let v = if v.dtype() == DType::F32 { v } else { v.cast(DType::F32)? };
+            Ok(Tensor::from_inner(t.inner().with_value(v.into_inner())?))
+        })?;
+        self.optim = cp.optim;
+        self.version = cp.version;
+        Ok(())
     }
 
     pub fn model(&self) -> &Arc<dyn Model<G<B>>> {
@@ -392,6 +440,15 @@ impl<B: Backend> Trainer<B> {
     }
 
     pub fn logprobs(&self, samples: &[Sample]) -> Result<Vec<Vec<f32>>> {
+        self.logprobs_with(samples, Some(&self.lora))
+    }
+
+    pub fn reference_logprobs(&self, samples: &[Sample]) -> Result<Vec<Vec<f32>>> {
+        let ref_ad: Option<&dyn Adapter<G<B>>> = self.ref_adapter.as_deref().map(|a| a as &dyn Adapter<G<B>>);
+        self.logprobs_with(samples, ref_ad)
+    }
+
+    fn logprobs_with(&self, samples: &[Sample], adapter: Option<&dyn Adapter<G<B>>>) -> Result<Vec<Vec<f32>>> {
         let layouts = self.prepare(samples)?;
         let seqs = seqs(samples, &layouts, 0);
         let mut cache = MediaCache::<B>::new();
@@ -401,7 +458,7 @@ impl<B: Backend> Trainer<B> {
             self.encode(&mut cache, mb)?;
             let refs = media_refs(&cache, mb);
             let chunks = chunks(mb, &refs);
-            let (carries, _) = self.forward_layers(&chunks, Some(&self.lora), false)?;
+            let (carries, _) = self.forward_layers(&chunks, adapter, false)?;
             let (rows, spans) = packed_rows(mb);
             let lp = self.score(carries.last().expect("last carry"), &rows)?;
             out.extend(spans.into_iter().map(|r| lp[r].to_vec()));
@@ -409,12 +466,32 @@ impl<B: Backend> Trainer<B> {
         Ok(out)
     }
 
+    pub fn mean_kl(&self, samples: &[Sample]) -> Result<f64> {
+        let lp = self.logprobs(samples)?;
+        let rf = self.reference_logprobs(samples)?;
+        let (mut kl_sum, mut tok_sum) = (0.0f64, 0.0f64);
+        for ((s, lps), rfs) in samples.iter().zip(&lp).zip(&rf) {
+            for ((&m, &l), &r) in s.mask.iter().zip(lps).zip(rfs) {
+                let mf = f64::from(m);
+                if mf != 0.0 {
+                    let lr = f64::from(r) - f64::from(l);
+                    kl_sum += (lr.exp() - lr - 1.0) * mf;
+                    tok_sum += mf;
+                }
+            }
+        }
+        Ok(kl_sum / tok_sum.max(1.0))
+    }
+
     pub fn begin(&self, samples: Vec<Sample>) -> Result<Accumulation<B>> {
+        self.begin_with_loss(samples, self.cfg.loss.clone())
+    }
+
+    pub fn begin_with_loss(&self, samples: Vec<Sample>, cfg: LossConfig) -> Result<Accumulation<B>> {
         if samples.is_empty() {
             return Err(Error::invalid("a training step needs at least one sample"));
         }
         let layouts = self.prepare(&samples)?;
-        let cfg = self.cfg.loss.clone();
         let rewards: Vec<f64> = samples.iter().map(|s| s.reward).collect();
         let groups = group_ids(&samples)?;
         let pre = all_or_none(&samples, |s| s.advantage, "an advantage")?;
@@ -475,7 +552,8 @@ impl<B: Backend> Trainer<B> {
         let t = Instant::now();
         let lp = self.score(carries.last().expect("last carry"), &rows)?;
         let reference = if cfg.kl_coef != 0.0 {
-            let (base, _) = self.forward_layers(&chunks, None, false)?;
+            let ref_ad: Option<&dyn Adapter<G<B>>> = self.ref_adapter.as_deref().map(|a| a as &dyn Adapter<G<B>>);
+            let (base, _) = self.forward_layers(&chunks, ref_ad, false)?;
             Some(self.score(base.last().expect("last carry"), &rows)?)
         } else {
             None
@@ -589,6 +667,30 @@ impl<B: Backend> Trainer<B> {
             behavior_max: g.behavior_max,
             timing,
         })
+    }
+
+    pub fn blend_grads(mut rl: LossGrads<B>, sft: LossGrads<B>, sft_ratio: f64) -> Result<LossGrads<B>> {
+        if !(0.0..=1.0).contains(&sft_ratio) {
+            return Err(Error::config(format!("sft_ratio {sft_ratio} must be in [0, 1]")));
+        }
+        if rl.version != sft.version || rl.grads.len() != sft.grads.len() {
+            return Err(Error::invalid("cannot blend gradients from mismatched versions or parameter counts"));
+        }
+        let w_rl = 1.0 - sft_ratio;
+        let grads = rl
+            .grads
+            .iter()
+            .zip(&sft.grads)
+            .map(|(a, b)| a.mul_scalar(w_rl)?.add(&b.mul_scalar(sft_ratio)?))
+            .collect::<Result<Vec<_>>>()?;
+        eval_all(&grads)?;
+        rl.grads = grads;
+        rl.micro_batches += sft.micro_batches;
+        rl.timing.encode_s += sft.timing.encode_s;
+        rl.timing.forward_s += sft.timing.forward_s;
+        rl.timing.head_s += sft.timing.head_s;
+        rl.timing.backward_s += sft.timing.backward_s;
+        Ok(rl)
     }
 
     pub fn step(&mut self, samples: &[Sample]) -> Result<StepReport> {

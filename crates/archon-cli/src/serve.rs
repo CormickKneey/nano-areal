@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use archon_core::{Backend, DType, Media, Model, RgbImage};
 use archon_engine::{EngineConfig, EngineHandle, MediaItem, Request, SamplingParams};
 use archon_models::{GenerationConfig, LoadOptions, Processor, ProcessorOptions};
-use archon_rl::{AgentApi, EpisodeRecorder, RecorderConfig, RunConfig, Truncation};
+use archon_rl::{AgentApi, EpisodeRecorder, RecorderConfig, RunConfig, SftDataset, SftReplaySource, Truncation};
 use archon_server::{AppState, InteractionSink, MediaPolicy, SamplingDefaults, ServerConfig};
 use archon_tokenizer::RenderOptions;
 use archon_train::{AdamWConfig, Grad, Lora, LoraConfig, LossConfig, TrainConfig, Trainer};
@@ -32,6 +32,14 @@ impl From<Precision> for DType {
             Precision::F32 => DType::F32,
         }
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum KlRef {
+    #[value(help = "Anchor KL to raw base weights (adapter off)")]
+    Base,
+    #[value(help = "Anchor KL to the frozen `--init-adapter` (or resumed initial adapter)")]
+    Init,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -141,6 +149,27 @@ pub struct TrainArgs {
     lr: f64,
     #[arg(long, default_value_t = 0.0)]
     kl_coef: f64,
+    #[arg(long, value_enum, default_value_t = KlRef::Base)]
+    #[arg(help = "Reference policy for KL anchoring (`base` = raw weights, `init` = frozen `--init-adapter`)")]
+    kl_ref: KlRef,
+    #[arg(long)]
+    #[arg(help = "Optional post-step KL rollback guard (e.g. `0.12`): restores pre-step LoRA if exceeded")]
+    max_kl: Option<f64>,
+    #[arg(long, default_value_t = 1)]
+    #[arg(help = "Optimizer mini-epochs per collected rollout batch")]
+    mini_epochs: usize,
+    #[arg(long, requires = "train")]
+    #[arg(help = "Optional multimodal SFT JSONL file for replay mixing during RL steps")]
+    sft_replay_jsonl: Option<PathBuf>,
+    #[arg(long, requires = "sft_replay_jsonl")]
+    #[arg(help = "Base directory for relative image paths in `--sft-replay-jsonl`")]
+    sft_replay_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 0.0)]
+    #[arg(help = "Gradient blend ratio in `[0, 1]` for SFT replay mixing (e.g. `0.15`)")]
+    sft_replay_ratio: f64,
+    #[arg(long, default_value_t = 2048)]
+    #[arg(help = "Max sequence length for SFT replay samples")]
+    sft_replay_max_seq_len: usize,
     #[arg(long, default_value_t = 16)]
     rank: usize,
     #[arg(long, default_value_t = 4096)]
@@ -293,6 +322,16 @@ async fn serve_train<B: Backend>(
     }));
     let api = AgentApi::new(engine.clone(), recorder.clone(), t.max_queued_groups.unwrap_or(t.groups_per_step));
     let sink: Arc<dyn InteractionSink> = recorder;
+    let sft_replay: Option<Arc<dyn SftReplaySource>> = match &t.sft_replay_jsonl {
+        Some(path) => Some(Arc::new(SftDataset::load(
+            path,
+            t.sft_replay_dir.clone(),
+            processor.clone(),
+            Some(t.sft_replay_max_seq_len),
+        )?)),
+        None if t.sft_replay_ratio > 0.0 => bail!("--sft-replay-ratio > 0 requires --sft-replay-jsonl"),
+        None => None,
+    };
     let state = AppState::with_sink(engine.clone(), processor, config, Some(sink))?;
 
     let train_cfg = TrainConfig {
@@ -302,12 +341,15 @@ async fn serve_train<B: Backend>(
         micro_batch_tokens: t.micro_batch_tokens,
         ..TrainConfig::default()
     };
-    let (rank, seed) = (t.rank, a.seed);
+    let (rank, seed, kl_ref) = (t.rank, a.seed, t.kl_ref);
     let start = match (t.resume, &t.init_adapter) {
         (true, _) => Some((out.join("adapter"), true)),
         (false, Some(dir)) => Some((dir.clone(), false)),
         (false, None) => None,
     };
+    if kl_ref == KlRef::Init && start.is_none() {
+        bail!("--kl-ref init requires --init-adapter or --resume");
+    }
     if let Some((dir, _)) = &start
         && !dir.join("adapter_model.safetensors").is_file()
     {
@@ -318,7 +360,12 @@ async fn serve_train<B: Backend>(
             let lora = LoraConfig { rank, alpha: 2.0 * rank as f32, ..LoraConfig::default() };
             return Trainer::new(m.clone(), Lora::<B>::init(lora, &m.adapter_sites(), seed)?, train_cfg);
         };
-        let mut trainer = Trainer::new(m.clone(), Lora::<B>::load_peft(&dir, &m.adapter_sites())?, train_cfg)?;
+        let loaded = Lora::<B>::load_peft(&dir, &m.adapter_sites())?;
+        let ref_lora = if kl_ref == KlRef::Init { Some(loaded.clone()) } else { None };
+        let mut trainer = Trainer::new(m.clone(), loaded, train_cfg)?;
+        if let Some(ref_ad) = ref_lora {
+            trainer.set_ref_adapter(Some(ref_ad))?;
+        }
         if resume {
             trainer.set_version(Trainer::<B>::saved_version(&dir)?);
         }
@@ -338,12 +385,17 @@ async fn serve_train<B: Backend>(
         record_trajectories: true,
         record_media: t.record_media,
         log: true,
+        mini_epochs: t.mini_epochs,
+        max_kl: t.max_kl,
+        sft_replay_ratio: t.sft_replay_ratio,
     };
     std::fs::create_dir_all(&out)?;
     let device = archon_mlx::device_info().ok().map(|d| format!("{} ({})", d.name, d.architecture));
     let meta = json!({
         "mode": "serve --train", "model": a.model, "backend": format!("{:?}", a.backend), "device": device,
         "temperature": t.train_temperature, "loss": format!("{:?}", t.loss), "lr": t.lr, "kl_coef": t.kl_coef,
+        "kl_ref": format!("{:?}", t.kl_ref), "max_kl": t.max_kl, "mini_epochs": t.mini_epochs,
+        "sft_replay_jsonl": t.sft_replay_jsonl, "sft_replay_ratio": t.sft_replay_ratio,
         "rank": t.rank, "resume": t.resume, "init_adapter": t.init_adapter,
     });
     std::fs::write(out.join("run.json"), serde_json::to_string_pretty(&meta)? + "\n")?;
@@ -369,7 +421,8 @@ async fn serve_train<B: Backend>(
         t.train_temperature,
         out.display()
     );
-    let hooks = api.hooks(Some(Box::pin(until_stopped())));
+    let mut hooks = api.hooks(Some(Box::pin(until_stopped())));
+    hooks.sft_replay = sft_replay;
     let runner = tokio::spawn(archon_rl::run_with::<B, _>(engine, init, api.clone(), None, run, hooks));
     let server = tokio::spawn(archon_server::serve_with(listener, state, api.router(), until_stopped()));
     let summary = runner.await.context("trainer panicked")?;

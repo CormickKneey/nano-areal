@@ -6,6 +6,7 @@ mod parity;
 mod probe;
 mod rl;
 mod serve;
+mod sft;
 
 use std::process::ExitCode;
 
@@ -31,6 +32,8 @@ enum Cmd {
     Serve(Box<serve::ServeArgs>),
     #[command(about = "GRPO with a verifiable reward on a parquet dataset (rollouts and training in one process)")]
     Rl(Box<rl::RlArgs>),
+    #[command(about = "Multimodal cold-start Supervised Fine-Tuning (JSONL -> PEFT LoRA adapter)")]
+    Sft(Box<sft::SftArgs>),
 }
 
 fn main() -> ExitCode {
@@ -41,6 +44,7 @@ fn main() -> ExitCode {
         Cmd::Bench(c) => bench::run(c),
         Cmd::Serve(a) => serve::run(*a),
         Cmd::Rl(a) => rl::run(*a),
+        Cmd::Sft(a) => sft::run(*a),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,

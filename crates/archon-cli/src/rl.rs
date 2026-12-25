@@ -330,6 +330,7 @@ fn rl<B: Backend>(a: RlArgs) -> Result<()> {
         record_trajectories: true,
         record_media: a.record_media,
         log: true,
+        ..RunConfig::default()
     };
     std::fs::create_dir_all(&a.out)?;
     let device = archon_mlx::device_info().ok().map(|d| format!("{} ({})", d.name, d.architecture));

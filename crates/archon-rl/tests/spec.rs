@@ -57,6 +57,7 @@ fn episode(e: &Value) -> EpisodeReward {
         reward: value(&e["reward"]),
         group: None,
         advantage: (!e["advantage"].is_null()).then(|| value(&e["advantage"])),
+        ..EpisodeReward::default()
     }
 }
 

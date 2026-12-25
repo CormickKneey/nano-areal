@@ -245,3 +245,40 @@ def test_client_owned_http_client_is_closed_by_aclose():
         return http.is_closed
 
     assert asyncio.run(scenario()) is True
+
+
+def test_submit_group_forwards_episode_metadata():
+    captured: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200, json={"trajectories": 1, "missing": [], "version": 0}
+        )
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = ArchonClient("http://a:1", http_client=http)
+            return await client.submit_group(
+                [
+                    {
+                        "id": "r2",
+                        "reward": 0.05,
+                        "group": "bg:early",
+                        "state_changed": False,
+                        "action_valid": True,
+                        "episode_outcome": "top4:p4",
+                        "decision_kind": "gameplay",
+                        "info": {"custom": 1.5},
+                    }
+                ],
+                task="battlegrounds",
+            )
+
+    asyncio.run(scenario())
+    ep = captured[0]["episodes"][0]
+    assert ep["state_changed"] is False
+    assert ep["action_valid"] is True
+    assert ep["episode_outcome"] == "top4:p4"
+    assert ep["decision_kind"] == "gameplay"
+    assert ep["info"] == {"custom": 1.5}

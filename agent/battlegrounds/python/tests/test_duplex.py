@@ -2200,3 +2200,193 @@ def test_popup_wait_dismissal_is_never_recorded_as_a_trajectory():
     assert match_call["outcome"] == "recorded"
     assert submitted["trajectories"] == 1
     assert submitted["missing"] == [ui_call["id"]]
+
+
+def _synthetic_main_menu_jpeg(size: tuple[int, int] = (640, 360)) -> bytes:
+    from PIL import Image, ImageDraw
+
+    w, h = size
+    im = Image.new("RGB", (w, h), (22, 36, 66))
+    draw = ImageDraw.Draw(im)
+    draw.rectangle(
+        [int(0.18 * w), int(0.05 * h), int(0.82 * w), int(0.78 * h)],
+        fill=(138, 86, 42),
+    )
+    draw.rectangle(
+        [int(0.39 * w), int(0.27 * h), int(0.61 * w), int(0.56 * h)],
+        fill=(92, 60, 32),
+    )
+    for by in (0.305, 0.376, 0.448, 0.520):
+        draw.rectangle(
+            [
+                int(0.41 * w),
+                int((by - 0.020) * h),
+                int(0.59 * w),
+                int((by + 0.020) * h),
+            ],
+            fill=(185, 168, 145),
+        )
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
+
+
+def test_stuck_recovery_escalation_survives_snow_and_wait_until_transition(vision_ocr):
+    import time
+
+    from PIL import Image, ImageDraw
+
+    base_frame = solid_jpeg((60, 50, 70), 640, 360)
+    snow_im = Image.open(io.BytesIO(base_frame)).convert("RGB")
+    draw = ImageDraw.Draw(snow_im)
+    for sx, sy in ((40, 80), (90, 140), (560, 100), (590, 210), (110, 260)):
+        draw.ellipse([sx - 4, sy - 4, sx + 4, sy + 4], fill=(240, 245, 255))
+    snow_buf = io.BytesIO()
+    snow_im.save(snow_buf, format="JPEG", quality=80)
+    snow_frame = snow_buf.getvalue()
+    transitioned_frame = solid_jpeg((210, 230, 180), 640, 360)
+
+    geom = BoardGeometry(width=1920, height=1200)
+    ctrl = DuplexStreamController(
+        DryRunExecutor(geometry=geom),
+        diff_gate=FrameDiffGate(scene_cut_threshold=0.12),
+        stuck_click_threshold=3,
+        stuck_frame_diff_threshold=0.05,
+        stuck_force_restart_threshold=5,
+    )
+    bad_reply = ui_reply("GAME_OVER", "CLICK 0.17 0.50", think="Misclassified menu")
+    wait_reply = ui_reply("POPUP", "WAIT", think="Waiting briefly")
+    replies = [
+        bad_reply,
+        bad_reply,
+        bad_reply,
+        wait_reply,
+        bad_reply,
+        bad_reply,
+        bad_reply,
+        wait_reply,
+    ]
+    frames = [
+        (base_frame, 0.003),
+        (base_frame, 0.003),
+        (base_frame, 0.003),
+        (snow_frame, 0.065),
+        (snow_frame, 0.060),
+        (snow_frame, 0.060),
+        (snow_frame, 0.004),
+        (transitioned_frame, 0.35),
+    ]
+    idx = 0
+
+    def responder(_body):
+        nonlocal idx
+        out = replies[idx]
+        idx += 1
+        return out
+
+    async def scenario(url):
+        client = AsyncOpenAI(base_url=url, api_key="test-key")
+        out = []
+        try:
+            for jpg, diff in frames:
+                fc = CapturedFrame(
+                    jpeg_bytes=jpg,
+                    width=640,
+                    height=360,
+                    latency_ms=5.0,
+                    timestamp=time.time(),
+                )
+                ctrl.frame_buffer.push(fc, diff=diff, scene_cut=diff >= 0.12)
+                out.append(
+                    await ctrl.step_visual_ui_grounding(
+                        client, "default", phase="lobby", force=False, execute=True
+                    )
+                )
+        finally:
+            await client.close()
+        return out
+
+    with MockOpenAI(responder) as mock:
+        results = asyncio.run(scenario(mock.url))
+
+    assert results[2]["stuck_recovery"] is True
+    assert results[2]["consecutive_stuck_recoveries"] == 1
+    assert "BG_LOBBY Play" in (results[2]["parsed"].label_override or "")
+    assert results[3]["consecutive_stuck_recoveries"] == 1
+    assert results[6]["stuck_recovery"] is True
+    assert results[6]["consecutive_stuck_recoveries"] == 2
+    assert results[6]["parsed"].screen == "MAIN_MENU"
+    assert "MAIN_MENU Battlegrounds" in (results[6]["parsed"].label_override or "")
+    assert results[7]["consecutive_stuck_recoveries"] == 0
+
+
+def test_main_menu_visual_and_ocr_guard_overrides_misclassified_game_over(vision_ocr):
+    import time
+
+    from skydive.duplex import detect_main_menu_button
+
+    geom = BoardGeometry(width=1920, height=1200)
+    menu_jpg = _synthetic_main_menu_jpeg((640, 360))
+    pt_geom = detect_main_menu_button(menu_jpg, geom)
+    assert pt_geom is not None
+    assert abs(pt_geom[0] - 0.50) < 0.01
+    assert abs(pt_geom[1] - 0.375) < 0.01
+
+    non_menu_jpg = solid_jpeg((70, 55, 65), 640, 360)
+    assert detect_main_menu_button(non_menu_jpg, geom, ocr_fn=lambda _img: []) is None
+    assert (
+        detect_main_menu_button(
+            non_menu_jpg,
+            geom,
+            ocr_fn=lambda _img: [("传统对战", 0.5), ("酒馆战棋", 0.4)],
+        )
+        == (0.5, 0.375)
+    )
+    assert (
+        detect_main_menu_button(
+            non_menu_jpg,
+            geom,
+            ocr_fn=lambda _img: [("Battlegrounds", 0.9)],
+        )
+        == (0.5, 0.375)
+    )
+    assert (
+        detect_main_menu_button(
+            non_menu_jpg,
+            geom,
+            ocr_fn=lambda _img: [("第四名", 0.9), ("点击继续", 0.9)],
+        )
+        is None
+    )
+
+    async def scenario(url):
+        ctrl = DuplexStreamController(DryRunExecutor(geometry=geom))
+        fc = CapturedFrame(
+            jpeg_bytes=menu_jpg,
+            width=640,
+            height=360,
+            latency_ms=5.0,
+            timestamp=time.time(),
+        )
+        ctrl.frame_buffer.push(fc, diff=0.0, scene_cut=False)
+        client = AsyncOpenAI(base_url=url, api_key="test-key")
+        try:
+            return await ctrl.step_visual_ui_grounding(
+                client,
+                "Qwen3-VL-8B-Instruct-4bit",
+                phase="lobby",
+                execute=True,
+            )
+        finally:
+            await client.close()
+
+    with MockOpenAI(
+        lambda _body: ui_reply("GAME_OVER", "CLICK 0.17 0.50", think="Game over.")
+    ) as mock:
+        res = asyncio.run(scenario(mock.url))
+    assert res["ok"] is True
+    assert res["screen"] == "MAIN_MENU"
+    assert res["guardrail_applied"] is True
+    assert res["parsed"].kind == "click"
+    assert abs(res["parsed"].x1 - 0.50) < 0.01
+    assert abs(res["parsed"].y1 - 0.375) < 0.01

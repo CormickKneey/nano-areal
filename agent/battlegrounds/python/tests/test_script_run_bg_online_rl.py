@@ -17,6 +17,7 @@ from conftest import (
 )
 
 from scripts.run_bg_online_rl import (
+    CrossMatchEmaBaseline,
     MatchStep,
     build_arg_parser,
     build_group_episodes,
@@ -145,7 +146,14 @@ def test_build_group_episodes_tags_each_decision_with_its_turn_bucket():
     steps = steps_of([0.1, 0.2, 0.3, 0.4], [1, 5, 9, 14])
     episodes = build_group_episodes(steps)
     assert episodes == [
-        {"id": s.response_id, "reward": s.reward, "group": g}
+        {
+            "id": s.response_id,
+            "reward": s.reward,
+            "group": g,
+            "state_changed": True,
+            "action_valid": True,
+            "decision_kind": "gameplay",
+        }
         for s, g in zip(steps, build_turn_group_ids([1, 5, 9, 14]))
     ]
     assert build_group_episodes([]) == []
@@ -713,3 +721,114 @@ def test_live_mode_ignores_stale_log_and_stops_on_signal(tmp_path):
     assert summary["matches_completed"] == 0
     [status] = read_rows(output, "bg_agent_status")
     assert status["phase"] == "offline" and status["executor_mode"] == "vm"
+
+
+def test_cross_match_ema_baseline_prevents_losing_batch_positive_advantage():
+    ema = CrossMatchEmaBaseline(alpha=0.15)
+    for placement, reward in ((5, -0.15), (6, -0.35), (7, -0.60), (8, -1.0)):
+        steps = [MatchStep(f"id-{placement}", reward, turn=3)]
+        eps = build_group_episodes(steps, placement=placement, ema_baseline=ema)
+        assert eps[0]["advantage"] < 0.0
+        assert eps[0]["episode_outcome"] == f"bottom4:p{placement}"
+
+    win_eps = build_group_episodes(
+        [MatchStep("id-win", 1.0, turn=3)],
+        placement=1,
+        ema_baseline=ema,
+    )
+    assert win_eps[0]["advantage"] > 1.0
+    assert win_eps[0]["episode_outcome"] == "top4:p1"
+
+
+def test_eval_only_teacher_mode_skips_archon_endpoints_and_headers(tmp_path):
+    import httpx
+
+    seen_paths: list[str] = []
+    seen_archon_headers: list[dict[str, str]] = []
+    call_counter = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_counter
+        seen_paths.append(request.url.path)
+        bad = {
+            k: v
+            for k, v in request.headers.items()
+            if k.lower().startswith("x-archon-")
+        }
+        if bad:
+            seen_archon_headers.append(bad)
+        if request.url.path == "/v1/chat/completions":
+            call_counter += 1
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"teacher-{call_counter}",
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": "spark-deepseek-v4.1-flash",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": (
+                                    "<think>Pick first action.</think>\n"
+                                    "<action>0</action>"
+                                ),
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404, json={"error": "not found"})
+
+    async def scenario():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as client:
+            args = build_arg_parser().parse_args(
+                [
+                    "--mode",
+                    "dry-run",
+                    "--base-url",
+                    "https://teacher.test/v1",
+                    "--api-key",
+                    "dummy-key",
+                    "--model-name",
+                    "spark-deepseek-v4.1-flash",
+                    "--eval-only",
+                    "--max-matches",
+                    "1",
+                    "--dry-run-turns",
+                    "1",
+                    "--output",
+                    str(tmp_path / "out"),
+                ]
+            )
+            return await run_online_rl(args, http_client=client)
+
+    summary = asyncio.run(scenario())
+    assert summary["eval_only"] is True
+    assert summary["matches_completed"] == 1
+    assert summary["groups_submitted"] == 0
+    assert seen_archon_headers == []
+    assert all(p == "/v1/chat/completions" for p in seen_paths)
+
+
+def test_training_pause_and_vm_ssh_cli_flags():
+    parsed_args = build_arg_parser().parse_args(
+        [
+            "--mode",
+            "vm",
+            "--vm-ssh-target",
+            "x@192.168.64.2",
+            "--groups-per-step",
+            "4",
+            "--training-poll-interval-s",
+            "10",
+        ]
+    )
+    assert parsed_args.vm_ssh_target == "x@192.168.64.2"
+    assert parsed_args.groups_per_step == 4
+    assert parsed_args.training_poll_interval_s == 10.0

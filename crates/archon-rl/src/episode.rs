@@ -92,6 +92,7 @@ impl EpisodeBuilder {
                 reward,
                 advantage: None,
                 info: [("turns".to_string(), s.turns as f64)].into(),
+                meta: std::collections::BTreeMap::new(),
                 text: String::new(),
             })
             .collect()

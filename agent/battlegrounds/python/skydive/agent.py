@@ -7,6 +7,7 @@ import random
 import time
 import uuid
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +27,8 @@ from skydive.duplex import (
     build_duplex_telemetry,
     build_hybrid_multimodal_prompt,
     build_stream_telemetry,
+    detect_bg_lobby_play_button,
+    detect_main_menu_button,
     extract_placement_from_text,
     validate_bilibili_room_id,
 )
@@ -201,6 +204,8 @@ class MatchSummary:
     response_ids: list[str] = field(default_factory=list)
     step_turns: list[int] = field(default_factory=list)
     step_rewards: dict[str, float] = field(default_factory=dict)
+    step_state_changed: list[bool] = field(default_factory=list)
+    step_action_valid: list[bool] = field(default_factory=list)
 
 
 class DryRunMatchSimulator:
@@ -444,7 +449,7 @@ class BattlegroundsAgent(AgentBase):
         stream_bilibili_room: str | None = None,
         stream_url_file: Path | str | None = None,
         stream_live_url: str | None = None,
-        max_prompt_tokens: int = 1200,
+        max_prompt_tokens: int = 1800,
         max_output_tokens: int = 150,
         max_steps_per_turn: int = 12,
         max_total_steps: int = 120,
@@ -476,6 +481,12 @@ class BattlegroundsAgent(AgentBase):
         post_anim_settle_s: float | None = None,
         max_combat_anim_wait_s: float = 28.0,
         noop_repeat_suppress_threshold: int = 2,
+        send_archon_headers: bool = True,
+        vm_ssh_target: str | None = None,
+        recycle_bnet_fn: Callable[[], Awaitable[bool]] | None = None,
+        relaunch_escalate_after_s: float = 35.0,
+        archon_status_fn: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+        training_poll_interval_s: float = 15.0,
     ):
         self.executor = executor or DryRunExecutor()
         self.tailer = tailer
@@ -547,7 +558,14 @@ class BattlegroundsAgent(AgentBase):
         self.noop_repeat_suppress_threshold = max(
             1, int(noop_repeat_suppress_threshold)
         )
+        self.send_archon_headers = bool(send_archon_headers)
+        self.vm_ssh_target = (vm_ssh_target or "").strip() or None
+        self.recycle_bnet_fn = recycle_bnet_fn
+        self.relaunch_escalate_after_s = max(0.0, float(relaunch_escalate_after_s))
+        self.archon_status_fn = archon_status_fn
+        self.training_poll_interval_s = max(0.05, float(training_poll_interval_s))
         self._last_relaunch_ts: float = 0.0
+        self._consecutive_relaunch_failures: int = 0
         self._last_think: str = ""
         self.current_mmr: int | None = (
             self.telemetry.latest_mmr() if self.telemetry is not None else None
@@ -558,6 +576,113 @@ class BattlegroundsAgent(AgentBase):
         self.last_match_summary: MatchSummary | None = None
         self.policy_response_ids: list[str] = []
 
+    @staticmethod
+    def _is_timeout_error(exc: BaseException | str | None) -> bool:
+        if exc is None:
+            return False
+        if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+            return True
+        if isinstance(exc, BaseException):
+            name = type(exc).__name__.lower()
+            msg = str(exc).lower()
+            return "timeout" in name or "timed out" in msg
+        text = str(exc).lower()
+        return "timeout" in text or "timed out" in text
+
+    async def _sleep_wait(
+        self, seconds: float, stop_event: asyncio.Event | None = None
+    ) -> None:
+        if seconds <= 0.0:
+            return
+        if stop_event is not None:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=seconds)
+            except asyncio.TimeoutError:
+                pass
+        else:
+            await asyncio.sleep(seconds)
+
+    async def _health_has_hearthstone_window(self) -> bool | None:
+        if not hasattr(self.executor, "health"):
+            return None
+        try:
+            info = await self.executor.health()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
+        if isinstance(info, dict) and info.get("ok") and "hearthstone_window" in info:
+            return info.get("hearthstone_window") is not None
+        return None
+
+    async def _recycle_battlenet_and_relaunch(
+        self,
+        *,
+        reason: str,
+        stop_event: asyncio.Event | None = None,
+    ) -> bool:
+        logger.warning(
+            "Stage 2 self-healing escalation: recycling wedged Battle.net "
+            "(reason=%s, target=%s)",
+            reason,
+            self.vm_ssh_target or "custom-hook",
+        )
+        if self.recycle_bnet_fn is not None:
+            try:
+                return bool(await self.recycle_bnet_fn())
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Stage 2 custom Battle.net recycle hook failed: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+                return False
+
+        if not self.vm_ssh_target:
+            return False
+
+        remote_cmd = (
+            "pkill -9 -x Hearthstone 2>/dev/null || true; "
+            'pkill -9 -f "Battle.net" 2>/dev/null || true; '
+            "sleep 2; "
+            "open -a /Applications/Battle.net.app; "
+            "sleep 10; "
+            "/Applications/Battle.net.app/Contents/MacOS/Battle.net "
+            '--exec="launch WTCG" >/dev/null 2>&1 &'
+        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                self.vm_ssh_target,
+                remote_cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=35.0)
+            if proc.returncode != 0:
+                logger.warning(
+                    "Stage 2 SSH Battle.net recycle exited %d: %s",
+                    proc.returncode,
+                    (stderr or b"").decode("utf-8", errors="replace").strip()[:200],
+                )
+                return False
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Stage 2 SSH Battle.net recycle error: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            return False
+
     async def _maybe_relaunch_hearthstone(
         self,
         *,
@@ -565,6 +690,7 @@ class BattlegroundsAgent(AgentBase):
         reason: str,
         stop_event: asyncio.Event | None = None,
         throttle_s: float | None = None,
+        escalate: bool = False,
     ) -> bool:
         now = time.monotonic()
         effective_throttle = (
@@ -588,9 +714,10 @@ class BattlegroundsAgent(AgentBase):
 
         logger.warning(
             "Triggering self-healing Hearthstone relaunch "
-            "(reason=%s, force_restart=%s)",
+            "(reason=%s, force_restart=%s, stage1_failures=%d)",
             reason,
             force_restart,
+            self._consecutive_relaunch_failures,
         )
         try:
             ok = await self.executor.launch_hearthstone(force_restart=force_restart)
@@ -612,16 +739,145 @@ class BattlegroundsAgent(AgentBase):
                 self.relaunch_wait_s,
                 ok,
             )
-            if stop_event is not None:
-                try:
-                    await asyncio.wait_for(
-                        stop_event.wait(), timeout=self.relaunch_wait_s
-                    )
-                except asyncio.TimeoutError:
-                    pass
-            else:
-                await asyncio.sleep(self.relaunch_wait_s)
+            await self._sleep_wait(self.relaunch_wait_s, stop_event)
+
+        if stop_event is not None and stop_event.is_set():
+            return ok
+
+        win_present = await self._health_has_hearthstone_window()
+        if win_present is True:
+            self._consecutive_relaunch_failures = 0
+            return True
+
+        stage1_failed = (not ok) or (win_present is False)
+        if stage1_failed:
+            self._consecutive_relaunch_failures += 1
+
+        can_stage2 = self.recycle_bnet_fn is not None or self.vm_ssh_target is not None
+        should_stage2 = can_stage2 and stage1_failed and (
+            escalate or self._consecutive_relaunch_failures >= 2
+        )
+        if should_stage2:
+            ok2 = await self._recycle_battlenet_and_relaunch(
+                reason=reason,
+                stop_event=stop_event,
+            )
+            self._last_relaunch_ts = time.monotonic()
+            if self.relaunch_wait_s > 0.0:
+                await self._sleep_wait(self.relaunch_wait_s, stop_event)
+            win_after = await self._health_has_hearthstone_window()
+            if ok2 and win_after is not False:
+                self._consecutive_relaunch_failures = 0
+                return True
+            return bool(ok2)
+
         return ok
+
+    async def _maybe_handle_training_pause(
+        self,
+        *,
+        is_timeout: bool,
+        controller: DuplexStreamController | None,
+        state: BattlegroundsState,
+        match_id: str | None,
+        stop_event: asyncio.Event | None,
+    ) -> bool:
+        if not is_timeout or self.archon_status_fn is None:
+            return False
+        try:
+            status = await self.archon_status_fn()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        if not isinstance(status, dict):
+            return False
+
+        init_steps = int(status.get("steps") or 0)
+        init_version = int(status.get("version") or 0)
+        submitted = status.get("submitted") or {}
+        sub_groups = (
+            int(submitted.get("groups") or 0) if isinstance(submitted, dict) else 0
+        )
+        queued = int(status.get("queued") or 0)
+
+        pause_note = (
+            f"[Training Pause] Archon /v1/rl/status healthy (v{init_version}, "
+            f"steps={init_steps}, groups={sub_groups}, queued={queued}) while "
+            "inference timed out; waiting for GPU RL update step to finish."
+        )
+        logger.info("%s", pause_note)
+        self._last_think = pause_note[:240]
+        if controller is not None:
+            controller.reset_stuck_state()
+            controller.last_think = self._last_think
+
+        async def _publish_training(ver: int, step_num: int) -> None:
+            if self.telemetry is None:
+                return
+            current_board = (
+                self._attach_duplex_snapshot(
+                    state.snapshot(),
+                    controller=controller,
+                    visual_mode="training",
+                    last_think=self._last_think,
+                )
+                if controller is not None
+                else state.snapshot()
+            )
+            await self.telemetry.upsert_agent_status(
+                phase="training",
+                is_live=True,
+                stream_youtube_id=self.stream_youtube_id,
+                mmr=self.current_mmr,
+                policy_version=f"v{ver}",
+                training_step=step_num,
+                uptime_seconds=time.monotonic() - self._start_monotonic,
+                executor_mode=self.executor.mode,
+                current_match_id=match_id,
+                current_board=current_board,
+            )
+
+        await _publish_training(init_version, init_steps)
+
+        if sub_groups <= 0 and queued <= 0:
+            await self._sleep_wait(self.training_poll_interval_s, stop_event)
+            return True
+
+        while stop_event is None or not stop_event.is_set():
+            await self._sleep_wait(self.training_poll_interval_s, stop_event)
+            if stop_event is not None and stop_event.is_set():
+                break
+            try:
+                cur = await self.archon_status_fn()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Archon /v1/rl/status poll failed during TRAINING_PAUSE: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+                break
+            if not isinstance(cur, dict):
+                break
+            cur_steps = int(cur.get("steps") or 0)
+            cur_version = int(cur.get("version") or 0)
+            if cur_steps > init_steps or cur_version > init_version:
+                self.policy_version = f"v{cur_version}"
+                self.training_step = cur_steps
+                done_note = (
+                    f"[Training Pause] Archon RL step complete: "
+                    f"v{init_version}->v{cur_version}, "
+                    f"steps {init_steps}->{cur_steps}; resuming live gameplay."
+                )
+                logger.info("%s", done_note)
+                self._last_think = done_note[:240]
+                if controller is not None:
+                    controller.last_think = self._last_think
+                break
+            await _publish_training(cur_version, cur_steps)
+        return True
 
     def _get_or_create_controller(self) -> DuplexStreamController | None:
         if not self.duplex_enabled:
@@ -1069,6 +1325,7 @@ class BattlegroundsAgent(AgentBase):
                     current_turn = sim.state.turn
                     steps_in_turn = 0
 
+                before_key = _recruiting_state_key(sim.state)
                 outcome, chosen, record = await self._decide_and_act(
                     client, sim.state, match_id, step_idx, active_rule_texts
                 )
@@ -1090,6 +1347,10 @@ class BattlegroundsAgent(AgentBase):
                     delta = sim.apply(chosen)
                     if chosen.action_type == "END_TURN":
                         turn_combat_deltas[outcome.turn] = delta
+                if chosen.action_type != "END_TURN":
+                    outcome.state_changed = (
+                        _recruiting_state_key(sim.state) != before_key
+                    )
 
                 if self.telemetry is not None:
                     status_phase = (
@@ -1235,6 +1496,7 @@ class BattlegroundsAgent(AgentBase):
         consecutive_frame_failures = 0
         missing_window_since: float | None = None
         last_health_check_ts = 0.0
+        post_crash_relaunch_ts: float | None = None
         last_recruit_state_key: tuple[Any, ...] | None = None
         stalled_recruit_steps = 0
         last_power_event_ts = time.monotonic()
@@ -1284,7 +1546,142 @@ class BattlegroundsAgent(AgentBase):
                 elif self.tailer.last_data_ts > last_power_event_ts:
                     last_power_event_ts = self.tailer.last_data_ts
                     visual_gameover_confirm_count = 0
+                if (
+                    post_crash_relaunch_ts is not None
+                    and last_power_event_ts > post_crash_relaunch_ts
+                ):
+                    post_crash_relaunch_ts = None
                 state = self.tailer.state
+
+                if self.missing_window_relaunch_s > 0.0 and hasattr(
+                    self.executor, "health"
+                ):
+                    now_h = time.monotonic()
+                    health_poll_interval = min(
+                        5.0, max(self.missing_window_relaunch_s / 3.0, 0.02)
+                    )
+                    if (now_h - last_health_check_ts) >= health_poll_interval:
+                        last_health_check_ts = now_h
+                        try:
+                            health_info = await self.executor.health()
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            logger.warning(
+                                "Executor /health check failed (phase=%s): %s: %s",
+                                state.phase,
+                                type(exc).__name__,
+                                exc,
+                            )
+                            health_info = None
+                        if isinstance(health_info, dict) and health_info.get("ok"):
+                            if "hearthstone_window" in health_info:
+                                if health_info.get("hearthstone_window") is None:
+                                    if missing_window_since is None:
+                                        missing_window_since = now_h
+                                    missing_dur = now_h - missing_window_since
+                                    frame_streak = (
+                                        controller.consecutive_frame_failures
+                                        if controller is not None
+                                        else 0
+                                    )
+                                    should_relaunch = (
+                                        missing_dur >= self.missing_window_relaunch_s
+                                        or (
+                                            frame_streak
+                                            >= self.frame_failure_relaunch_threshold
+                                            and missing_dur
+                                            >= min(
+                                                self.missing_window_relaunch_s, 15.0
+                                            )
+                                        )
+                                    )
+                                    if should_relaunch:
+                                        escalate_stage2 = (
+                                            self._consecutive_relaunch_failures >= 1
+                                            and (
+                                                self.relaunch_escalate_after_s <= 0.0
+                                                or missing_dur
+                                                >= self.relaunch_escalate_after_s
+                                            )
+                                        )
+                                        missing_window_since = None
+                                        if controller is not None:
+                                            controller.reset_stuck_state()
+                                            controller.consecutive_frame_failures = 0
+                                        was_in_match = match_active and state.phase in (
+                                            "hero_select",
+                                            "recruiting",
+                                            "combat",
+                                        )
+                                        await self._maybe_relaunch_hearthstone(
+                                            force_restart=False,
+                                            reason=(
+                                                "hearthstone_window missing for "
+                                                f"{missing_dur:.1f}s "
+                                                f"(phase={state.phase})"
+                                            ),
+                                            stop_event=stop_event,
+                                            escalate=escalate_stage2,
+                                        )
+                                        if was_in_match:
+                                            post_crash_relaunch_ts = time.monotonic()
+                                        continue
+                                else:
+                                    missing_window_since = None
+                                    self._consecutive_relaunch_failures = 0
+
+                if (
+                    post_crash_relaunch_ts is not None
+                    and match_active
+                    and state.phase in ("hero_select", "recruiting", "combat")
+                    and controller is not None
+                ):
+                    post_frame = await controller.ensure_latest_frame(force=True)
+                    if post_frame is not None:
+                        geom = self.executor.geometry
+                        det_screen: str | None = None
+                        if detect_main_menu_button(post_frame.frame.jpeg_bytes, geom):
+                            det_screen = "MAIN_MENU"
+                        elif detect_bg_lobby_play_button(
+                            post_frame.frame.jpeg_bytes, geom
+                        ):
+                            det_screen = "BG_LOBBY"
+                        elif self.visual_ui_grounding:
+                            probe = await controller.step_visual_ui_grounding(
+                                client,
+                                self.model_name,
+                                max_tokens=min(self.max_output_tokens, 120),
+                                phase="game_over",
+                                context_hint=(
+                                    "Hearthstone just relaunched after a mid-match "
+                                    "crash. Output MAIN_MENU, BG_LOBBY, or GAME_OVER "
+                                    "if no longer in match; output IN_MATCH if "
+                                    "reconnected to the board."
+                                ),
+                                force=False,
+                                execute=False,
+                                skip_rl_record=self.send_archon_headers,
+                                use_base_model=self.send_archon_headers,
+                            )
+                            if probe.get("ok"):
+                                sc = probe.get("screen")
+                                if sc in ("MAIN_MENU", "BG_LOBBY", "GAME_OVER"):
+                                    det_screen = str(sc)
+                        if det_screen is not None:
+                            placement = state.placement or 8
+                            logger.warning(
+                                "Orphaned mid-match crash confirmed after relaunch "
+                                "(match=%s screen=%s); finalizing cleanly "
+                                "(placement=%d)",
+                                match_id,
+                                det_screen,
+                                placement,
+                            )
+                            self.tailer.parser._placement = placement
+                            self.tailer.parser._phase = "game_over"
+                            post_crash_relaunch_ts = None
+                            break
                 saw_game_over_event = False
                 for ev in events:
                     if ev.kind == "game_started":
@@ -1429,6 +1826,8 @@ class BattlegroundsAgent(AgentBase):
                             last_executed_action_sig = None
                             last_executed_state_key = None
                         elif last_executed_action_sig is not None:
+                            if steps and steps[-1].action_type != "END_TURN":
+                                steps[-1].state_changed = False
                             new_cnt = (
                                 noop_counts_by_sig.get(last_executed_action_sig, 0) + 1
                             )
@@ -1475,8 +1874,18 @@ class BattlegroundsAgent(AgentBase):
                                 phase=state.phase,
                                 context_hint=tutorial_hint,
                                 allow_screens=("TUTORIAL_POPUP", "POPUP"),
+                                skip_rl_record=self.send_archon_headers,
+                                use_base_model=self.send_archon_headers,
                             )
                         except Exception as exc:
+                            if await self._maybe_handle_training_pause(
+                                is_timeout=self._is_timeout_error(exc),
+                                controller=controller,
+                                state=state,
+                                match_id=match_id,
+                                stop_event=stop_event,
+                            ):
+                                continue
                             consecutive_errors += 1
                             err_note = f"[Visual UI error] {type(exc).__name__}: {exc}"
                             logger.warning(
@@ -1532,6 +1941,15 @@ class BattlegroundsAgent(AgentBase):
                                 await asyncio.sleep(self.action_settle_s)
                                 continue
                         else:
+                            if await self._maybe_handle_training_pause(
+                                is_timeout=bool(ui_res.get("timeout_error"))
+                                or self._is_timeout_error(ui_res.get("error")),
+                                controller=controller,
+                                state=state,
+                                match_id=match_id,
+                                stop_event=stop_event,
+                            ):
+                                continue
                             consecutive_errors += 1
                             await asyncio.sleep(_error_backoff_s(consecutive_errors))
                             continue
@@ -1553,6 +1971,14 @@ class BattlegroundsAgent(AgentBase):
                                     legal_actions_override=legal,
                                 )
                             except Exception as exc:
+                                if await self._maybe_handle_training_pause(
+                                    is_timeout=self._is_timeout_error(exc),
+                                    controller=controller,
+                                    state=state,
+                                    match_id=match_id,
+                                    stop_event=stop_event,
+                                ):
+                                    continue
                                 consecutive_errors += 1
                                 err_note = (
                                     f"[Inference error] {type(exc).__name__}: {exc}"
@@ -1693,6 +2119,8 @@ class BattlegroundsAgent(AgentBase):
                             context_hint=idle_hint,
                             force=True,
                             execute=False,
+                            skip_rl_record=self.send_archon_headers,
+                            use_base_model=self.send_archon_headers,
                         )
                     except Exception as exc:
                         logger.warning(
@@ -1809,49 +2237,6 @@ class BattlegroundsAgent(AgentBase):
                         if self.action_settle_s >= 0.25
                         else max(self.action_settle_s, 0.02)
                     )
-                    now_h = time.monotonic()
-                    health_poll_interval = (
-                        min(5.0, max(self.missing_window_relaunch_s / 3.0, 0.02))
-                        if self.missing_window_relaunch_s > 0.0
-                        else 5.0
-                    )
-                    if (
-                        self.missing_window_relaunch_s > 0.0
-                        and (now_h - last_health_check_ts) >= health_poll_interval
-                    ):
-                        last_health_check_ts = now_h
-                        try:
-                            health_info = await self.executor.health()
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:
-                            logger.warning(
-                                "Lobby /health check failed: %s: %s",
-                                type(exc).__name__,
-                                exc,
-                            )
-                            health_info = None
-                        if isinstance(health_info, dict) and health_info.get("ok"):
-                            if "hearthstone_window" in health_info:
-                                if health_info.get("hearthstone_window") is None:
-                                    if missing_window_since is None:
-                                        missing_window_since = now_h
-                                    elif (
-                                        now_h - missing_window_since
-                                    ) >= self.missing_window_relaunch_s:
-                                        missing_dur = now_h - missing_window_since
-                                        missing_window_since = None
-                                        await self._maybe_relaunch_hearthstone(
-                                            force_restart=False,
-                                            reason=(
-                                                "hearthstone_window missing for "
-                                                f"{missing_dur:.1f}s"
-                                            ),
-                                            stop_event=stop_event,
-                                        )
-                                        continue
-                                else:
-                                    missing_window_since = None
 
                     latest = controller.frame_buffer.latest()
                     if latest is None:
@@ -1946,10 +2331,22 @@ class BattlegroundsAgent(AgentBase):
                                 max_tokens=min(self.max_output_tokens, 120),
                                 phase=state.phase,
                                 context_hint=ui_hint,
+                                skip_rl_record=self.send_archon_headers,
+                                use_base_model=self.send_archon_headers,
                             )
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
+                            if await self._maybe_handle_training_pause(
+                                is_timeout=self._is_timeout_error(exc),
+                                controller=controller,
+                                state=state,
+                                match_id=match_id
+                                if match_id in registered_match_ids
+                                else None,
+                                stop_event=stop_event,
+                            ):
+                                continue
                             consecutive_errors += 1
                             err_note = f"[Visual UI error] {type(exc).__name__}: {exc}"
                             logger.warning(
@@ -1999,6 +2396,17 @@ class BattlegroundsAgent(AgentBase):
                                 current_board=current_board,
                             )
                         if not ui_res.get("ok"):
+                            if await self._maybe_handle_training_pause(
+                                is_timeout=bool(ui_res.get("timeout_error"))
+                                or self._is_timeout_error(ui_res.get("error")),
+                                controller=controller,
+                                state=state,
+                                match_id=match_id
+                                if match_id in registered_match_ids
+                                else None,
+                                stop_event=stop_event,
+                            ):
+                                continue
                             consecutive_errors += 1
                             logger.warning(
                                 "Visual UI grounding returned error "
@@ -2260,5 +2668,7 @@ class BattlegroundsAgent(AgentBase):
             response_ids=[s.response_id for s in steps],
             step_turns=[s.turn for s in steps],
             step_rewards=step_rewards,
+            step_state_changed=[bool(s.state_changed) for s in steps],
+            step_action_valid=[not bool(s.invalid_action) for s in steps],
         )
         return step_rewards

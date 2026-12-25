@@ -24,6 +24,7 @@ class StepOutcome:
     combat_hp_delta: int = 0
     invalid_action: bool = False
     truncated: bool = False
+    state_changed: bool = True
 
 
 def placement_reward(placement: int | None) -> float:
@@ -53,6 +54,7 @@ def compute_step_rewards(
     wasted_gold_min_turn: int = 2,
     invalid_action_penalty: float = 0.15,
     truncation_penalty: float = 0.2,
+    noop_penalty: float = 0.08,
 ) -> dict[str, float]:
     if not steps:
         return {}
@@ -94,6 +96,8 @@ def compute_step_rewards(
             r -= invalid_action_penalty
         if step.truncated:
             r -= truncation_penalty
+        if not step.state_changed and step.action_type != "END_TURN":
+            r -= noop_penalty
 
         rewards[step.response_id] = round(float(r), 6)
 

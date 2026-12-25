@@ -67,6 +67,15 @@ class ParsedDecision:
     error: str | None = None
 
 
+def _short_effect_text(text: str | None, limit: int = 80) -> str:
+    cleaned = " ".join(str(text or "").split()).strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: limit - 3].rstrip() + "..."
+
+
 def generate_legal_actions(state: BattlegroundsState) -> list[LegalAction]:
     raw_actions: list[tuple[ActionType, str, dict[str, Any]]] = []
 
@@ -80,11 +89,13 @@ def generate_legal_actions(state: BattlegroundsState) -> list[LegalAction]:
                     if offer.card_type == "MINION"
                     else offer.card_type
                 )
+                eff = _short_effect_text(getattr(offer, "text", ""), 64)
+                eff_part = f" — {eff}" if eff else ""
                 raw_actions.append(
                     (
                         "BUY_TIMEWARPED",
                         f"BUY_TIMEWARPED [{idx + 1}] {offer.name} "
-                        f"({stats}{tribe}, {offer.cost} Chronum){kw}",
+                        f"({stats}{tribe}, {offer.cost} Chronum){kw}{eff_part}",
                         {
                             "shop_index": idx,
                             "shop_count": len(state.timewarped_cards),
@@ -108,10 +119,12 @@ def generate_legal_actions(state: BattlegroundsState) -> list[LegalAction]:
     if state.discover_options:
         for opt in state.discover_options:
             stats = f" ({opt.atk}/{opt.health})" if opt.card_type == "MINION" else ""
+            eff = _short_effect_text(getattr(opt, "text", ""), 64)
+            eff_part = f" — {eff}" if eff else ""
             raw_actions.append(
                 (
                     "DISCOVER",
-                    f"DISCOVER [{opt.index + 1}] {opt.name}{stats}",
+                    f"DISCOVER [{opt.index + 1}] {opt.name}{stats}{eff_part}",
                     {
                         "choice_index": opt.index,
                         "choice_count": len(state.discover_options),
@@ -135,10 +148,13 @@ def generate_legal_actions(state: BattlegroundsState) -> list[LegalAction]:
                 if offer.card_type == "MINION"
                 else offer.card_type
             )
+            eff = _short_effect_text(getattr(offer, "text", ""), 64)
+            eff_part = f" — {eff}" if eff else ""
             raw_actions.append(
                 (
                     "BUY",
-                    f"BUY [{idx + 1}] {offer.name} ({stats}{tribe}, {offer.cost}g){kw}",
+                    f"BUY [{idx + 1}] {offer.name} "
+                    f"({stats}{tribe}, {offer.cost}g){kw}{eff_part}",
                     {
                         "shop_index": idx,
                         "shop_count": len(state.shop),
@@ -195,10 +211,12 @@ def generate_legal_actions(state: BattlegroundsState) -> list[LegalAction]:
                         )
                     )
             elif not card.needs_target:
+                eff = _short_effect_text(getattr(card, "text", ""), 64)
+                eff_part = f" — {eff}" if eff else ""
                 raw_actions.append(
                     (
                         "PLAY",
-                        f"PLAY [{idx + 1}] {card.name} (spell)",
+                        f"PLAY [{idx + 1}] {card.name} (spell){eff_part}",
                         {
                             "hand_index": idx,
                             "hand_count": len(state.hand),
@@ -275,10 +293,13 @@ def generate_legal_actions(state: BattlegroundsState) -> list[LegalAction]:
         and not hero.hero_power_exhausted
         and state.gold >= hero.hero_power_cost
     ):
+        hp_eff = _short_effect_text(getattr(hero, "hero_power_text", ""), 64)
+        hp_eff_part = f" — {hp_eff}" if hp_eff else ""
         raw_actions.append(
             (
                 "HERO_POWER",
-                f"HERO_POWER {hero.hero_power_name or 'Use'} ({hero.hero_power_cost}g)",
+                f"HERO_POWER {hero.hero_power_name or 'Use'} "
+                f"({hero.hero_power_cost}g){hp_eff_part}",
                 {
                     "entity_id": hero.hero_power_id,
                     "cost": hero.hero_power_cost,
@@ -330,6 +351,9 @@ def format_state_text(state: BattlegroundsState) -> str:
                 )
             )
             hero_line += f" | HPwr={hero.hero_power_name}({hp_status})"
+            hp_text = _short_effect_text(getattr(hero, "hero_power_text", ""), 72)
+            if hp_text:
+                hero_line += f' "{hp_text}"'
     else:
         hero_line = "Hero=Unknown"
 
@@ -355,7 +379,9 @@ def format_state_text(state: BattlegroundsState) -> str:
             meta = [x for x in (c.minion_type, ",".join(c.keywords)) if x]
             suffix = f"({';'.join(meta)})" if meta else ""
             stats = f"{c.atk}/{c.health}" if c.card_type == "MINION" else c.card_type
-            tw_items.append(f"{i}:{c.name} {stats} {c.cost}Chronum{suffix}")
+            eff = _short_effect_text(getattr(c, "text", ""), 72)
+            eff_tag = f' "{eff}"' if eff else ""
+            tw_items.append(f"{i}:{c.name} {stats} {c.cost}Chronum{suffix}{eff_tag}")
         lines.append("TimewarpedShop: " + " | ".join(tw_items))
 
     if state.board:
@@ -364,7 +390,11 @@ def format_state_text(state: BattlegroundsState) -> str:
             meta = [x for x in (m.minion_type, ",".join(m.keywords)) if x]
             suffix = f"({';'.join(meta)})" if meta else ""
             gold_tag = "*" if m.golden else ""
-            board_items.append(f"{i}:{gold_tag}{m.name} {m.atk}/{m.health}{suffix}")
+            eff = _short_effect_text(getattr(m, "text", ""), 72)
+            eff_tag = f' "{eff}"' if eff else ""
+            board_items.append(
+                f"{i}:{gold_tag}{m.name} {m.atk}/{m.health}{suffix}{eff_tag}"
+            )
         lines.append("Board: " + " | ".join(board_items))
     else:
         lines.append("Board: (empty)")
@@ -375,7 +405,9 @@ def format_state_text(state: BattlegroundsState) -> str:
             stats = (
                 f" {c.atk}/{c.health}" if c.card_type == "MINION" else f" {c.card_type}"
             )
-            hand_items.append(f"{i}:{c.name}{stats}")
+            eff = _short_effect_text(getattr(c, "text", ""), 72)
+            eff_tag = f' "{eff}"' if eff else ""
+            hand_items.append(f"{i}:{c.name}{stats}{eff_tag}")
         lines.append("Hand: " + " | ".join(hand_items))
     else:
         lines.append("Hand: (empty)")
@@ -387,17 +419,23 @@ def format_state_text(state: BattlegroundsState) -> str:
             suffix = f"({';'.join(meta)})" if meta else ""
             fz = "[F]" if s.frozen else ""
             stats = f"{s.atk}/{s.health}" if s.card_type == "MINION" else s.card_type
-            shop_items.append(f"{i}:{s.name} {stats} {s.cost}g{suffix}{fz}")
+            eff = _short_effect_text(getattr(s, "text", ""), 72)
+            eff_tag = f' "{eff}"' if eff else ""
+            shop_items.append(f"{i}:{s.name} {stats} {s.cost}g{suffix}{fz}{eff_tag}")
         lines.append("Shop: " + " | ".join(shop_items))
     else:
         lines.append("Shop: (empty)")
 
     if state.discover_options:
-        opts = [
-            f"{d.index + 1}:{d.name}"
-            + (f" {d.atk}/{d.health}" if d.card_type == "MINION" else "")
-            for d in state.discover_options
-        ]
+        opts = []
+        for d in state.discover_options:
+            eff = _short_effect_text(getattr(d, "text", ""), 72)
+            eff_tag = f' "{eff}"' if eff else ""
+            opts.append(
+                f"{d.index + 1}:{d.name}"
+                + (f" {d.atk}/{d.health}" if d.card_type == "MINION" else "")
+                + eff_tag
+            )
         lines.append("Discover: " + " | ".join(opts))
 
     return "\n".join(lines)
@@ -408,7 +446,7 @@ def build_prompt(
     legal_actions: list[LegalAction],
     playbook_rules: list[str] | None = None,
     *,
-    max_prompt_tokens: int = 1200,
+    max_prompt_tokens: int = 1800,
     tokenizer: Any | None = None,
 ) -> list[dict[str, str]]:
     state_block = format_state_text(state)

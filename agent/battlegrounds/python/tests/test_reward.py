@@ -235,3 +235,17 @@ def test_build_turn_group_ids_prefixes_bucket_per_turn():
     ]
     assert build_turn_group_ids([3, 20], prefix="x") == ["x:early", "x:late"]
     assert build_turn_group_ids([]) == []
+
+
+def test_state_changed_false_applies_noop_penalty():
+    s_ok = StepOutcome(
+        response_id="r1", turn=2, step_idx=0, action_type="BUY", state_changed=True
+    )
+    s_noop = StepOutcome(
+        response_id="r2", turn=2, step_idx=1, action_type="BUY", state_changed=False
+    )
+    rewards = compute_step_rewards(
+        [s_ok, s_noop], placement=4, gamma=1.0, noop_penalty=0.1
+    )
+    assert rewards["r2"] < rewards["r1"]
+    assert pytest.approx(rewards["r1"] - rewards["r2"], abs=1e-6) == 0.1

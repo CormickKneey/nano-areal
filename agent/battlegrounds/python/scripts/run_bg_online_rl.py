@@ -60,6 +60,38 @@ class MatchStep(NamedTuple):
     response_id: str
     reward: float
     turn: int
+    state_changed: bool = True
+    action_valid: bool = True
+
+
+class CrossMatchEmaBaseline:
+    def __init__(self, alpha: float = 0.15, min_std: float = 0.15, clip: float = 3.0):
+        self.alpha = max(0.01, min(1.0, float(alpha)))
+        self.min_std = max(1e-4, float(min_std))
+        self.clip = max(0.5, float(clip))
+        self.mean: dict[str, float] = {}
+        self.var: dict[str, float] = {}
+
+    def advantage(self, bucket: str, reward: float) -> float:
+        m = self.mean.get(bucket, 0.0)
+        v = self.var.get(bucket, self.min_std * self.min_std)
+        std = max(self.min_std, math.sqrt(max(v, 0.0)))
+        adv = (float(reward) - m) / std
+        return max(-self.clip, min(self.clip, round(adv, 6)))
+
+    def update(self, bucket_rewards: Sequence[tuple[str, float]]) -> None:
+        by_bucket: dict[str, list[float]] = {}
+        for bucket, reward in bucket_rewards:
+            by_bucket.setdefault(bucket, []).append(float(reward))
+        for bucket, vals in by_bucket.items():
+            batch_mean = sum(vals) / len(vals)
+            prev_m = self.mean.get(bucket, 0.0)
+            prev_v = self.var.get(bucket, self.min_std * self.min_std)
+            new_m = (1.0 - self.alpha) * prev_m + self.alpha * batch_mean
+            batch_var = sum((x - new_m) ** 2 for x in vals) / len(vals)
+            new_v = (1.0 - self.alpha) * prev_v + self.alpha * batch_var
+            self.mean[bucket] = new_m
+            self.var[bucket] = new_v
 
 
 T = TypeVar("T")
@@ -101,23 +133,67 @@ def build_match_steps(
     response_ids: Sequence[str],
     step_turns: Sequence[int],
     rewards: dict[str, float],
+    *,
+    step_state_changed: Sequence[bool] | None = None,
+    step_action_valid: Sequence[bool] | None = None,
 ) -> list[MatchStep]:
     turns = list(step_turns) if len(step_turns) == len(response_ids) else []
+    changed = (
+        list(step_state_changed)
+        if step_state_changed is not None
+        and len(step_state_changed) == len(response_ids)
+        else []
+    )
+    valid = (
+        list(step_action_valid)
+        if step_action_valid is not None and len(step_action_valid) == len(response_ids)
+        else []
+    )
     steps: list[MatchStep] = []
     for idx, rid in enumerate(response_ids):
         reward = float(rewards.get(rid, 0.0))
         if not math.isfinite(reward):
             reward = 0.0
-        steps.append(MatchStep(rid, reward, int(turns[idx]) if turns else 1))
+        steps.append(
+            MatchStep(
+                rid,
+                reward,
+                int(turns[idx]) if turns else 1,
+                bool(changed[idx]) if changed else True,
+                bool(valid[idx]) if valid else True,
+            )
+        )
     return steps
 
 
-def build_group_episodes(steps: Sequence[MatchStep]) -> list[dict[str, Any]]:
+def build_group_episodes(
+    steps: Sequence[MatchStep],
+    *,
+    placement: int | None = None,
+    ema_baseline: CrossMatchEmaBaseline | None = None,
+) -> list[dict[str, Any]]:
     group_ids = build_turn_group_ids([s.turn for s in steps])
-    return [
-        {"id": s.response_id, "reward": s.reward, "group": gid}
-        for s, gid in zip(steps, group_ids)
-    ]
+    outcome: str | None = None
+    if placement is not None:
+        outcome = f"top4:p{placement}" if placement <= 4 else f"bottom4:p{placement}"
+    episodes: list[dict[str, Any]] = []
+    for s, gid in zip(steps, group_ids):
+        ep: dict[str, Any] = {
+            "id": s.response_id,
+            "reward": s.reward,
+            "group": gid,
+            "state_changed": s.state_changed,
+            "action_valid": s.action_valid,
+            "decision_kind": "gameplay",
+        }
+        if outcome is not None:
+            ep["episode_outcome"] = outcome
+        if ema_baseline is not None:
+            ep["advantage"] = ema_baseline.advantage(gid, s.reward)
+        episodes.append(ep)
+    if ema_baseline is not None and steps:
+        ema_baseline.update([(gid, s.reward) for s, gid in zip(steps, group_ids)])
+    return episodes
 
 
 def should_tail_from_end(mode: str, *, from_beginning: bool = False) -> bool:
@@ -294,6 +370,13 @@ async def run_online_rl(
         }
 
     is_live_mode = args.mode in ("vm", "local")
+    eval_only = bool(getattr(args, "eval_only", False))
+    use_ema_baseline = bool(getattr(args, "ema_baseline", False))
+    ema_baseline = (
+        CrossMatchEmaBaseline(alpha=float(getattr(args, "ema_alpha", 0.15)))
+        if use_ema_baseline
+        else None
+    )
     max_matches = int(getattr(args, "max_matches", 0))
     max_trajs_per_match = int(getattr(args, "max_trajs_per_match", 16))
     retry_delay_s = float(getattr(args, "live_error_retry_s", 10.0))
@@ -308,6 +391,8 @@ async def run_online_rl(
     attempt = 0
     summary: dict[str, Any] = {
         "mode": args.mode,
+        "eval_only": eval_only,
+        "ema_baseline": use_ema_baseline,
         "algorithm": algorithm,
         "archon_url": archon.root_url,
         "model_name": None,
@@ -330,7 +415,7 @@ async def run_online_rl(
     }
 
     async def _discard(ids: Sequence[str]) -> None:
-        if not ids:
+        if eval_only or not ids:
             return
         try:
             summary["episodes_discarded"] += await archon.discard(ids)
@@ -339,6 +424,8 @@ async def run_online_rl(
 
     async def _poll_status() -> dict[str, Any] | None:
         nonlocal policy_version, training_step, seen_steps
+        if eval_only:
+            return None
         try:
             status = await archon.status()
         except (ArchonError, httpx.HTTPError) as exc:
@@ -410,20 +497,21 @@ async def run_online_rl(
     agent: BattlegroundsAgent | None = None
     dataset_recorder: BattlegroundsSFTDatasetRecorder | None = None
     try:
-        await archon.health()
-        try:
-            initial_status = await archon.status()
-        except ArchonError as exc:
-            if exc.status_code == 404:
-                raise RuntimeError(
-                    f"archon at {archon.root_url} does not serve /v1/rl/*; "
-                    "start it with `archon serve --train --out <dir>`"
-                ) from exc
-            raise
-        summary["archon_status"] = initial_status
-        policy_version = int(initial_status.get("version") or 0)
-        seen_steps = training_step = int(initial_status.get("steps") or 0)
-        summary["policy_version"] = policy_version
+        if not eval_only:
+            await archon.health()
+            try:
+                initial_status = await archon.status()
+            except ArchonError as exc:
+                if exc.status_code == 404:
+                    raise RuntimeError(
+                        f"archon at {archon.root_url} does not serve /v1/rl/*; "
+                        "start it with `archon serve --train --out <dir>`"
+                    ) from exc
+                raise
+            summary["archon_status"] = initial_status
+            policy_version = int(initial_status.get("version") or 0)
+            seen_steps = training_step = int(initial_status.get("steps") or 0)
+            summary["policy_version"] = policy_version
 
         model_name = getattr(args, "model_name", None)
         if not model_name:
@@ -467,6 +555,12 @@ async def run_online_rl(
             visual_ui_grounding=visual_ui_grounding,
             temperature=temperature,
             top_p=top_p,
+            send_archon_headers=not eval_only,
+            vm_ssh_target=getattr(args, "vm_ssh_target", None),
+            archon_status_fn=None if eval_only else archon.status,
+            training_poll_interval_s=float(
+                getattr(args, "training_poll_interval_s", 15.0)
+            ),
         )
         logger.info(
             "archon %s: policy v%d, %d steps; model=%r temperature=%.3f "
@@ -546,7 +640,32 @@ async def run_online_rl(
                 await _sleep_unless_stopped(stop_event, 1.0)
                 continue
 
-            steps = build_match_steps(ms.response_ids, ms.step_turns, rewards)
+            if eval_only:
+                summary["matches_completed"] += 1
+                if ms.placement is not None:
+                    summary["placements"].append(ms.placement)
+                print(
+                    json.dumps(
+                        {
+                            "event": "eval_match_complete",
+                            "match": summary["matches_completed"],
+                            "placement": ms.placement,
+                            "turns": ms.turns_played,
+                            "decisions": len(ms.response_ids),
+                            "total_reward": ms.total_reward,
+                        }
+                    ),
+                    flush=True,
+                )
+                continue
+
+            steps = build_match_steps(
+                ms.response_ids,
+                ms.step_turns,
+                rewards,
+                step_state_changed=getattr(ms, "step_state_changed", None),
+                step_action_valid=getattr(ms, "step_action_valid", None),
+            )
             selected = subsample_trajectories(steps, max_trajs_per_match)
             if len(selected) < len(steps):
                 logger.info(
@@ -558,7 +677,11 @@ async def run_online_rl(
             selected_ids = {s.response_id for s in selected}
             await _discard([rid for rid in issued_ids if rid not in selected_ids])
 
-            episodes = build_group_episodes(selected)
+            episodes = build_group_episodes(
+                selected,
+                placement=ms.placement,
+                ema_baseline=ema_baseline,
+            )
             try:
                 completed, result = await _until_stopped(
                     archon.submit_group(episodes, task=RL_TASK), stop_event
@@ -620,6 +743,40 @@ async def run_online_rl(
             )
 
             await _poll_status()
+
+            groups_per_step = int(getattr(args, "groups_per_step", 0) or 0)
+            poll_interval = float(getattr(args, "training_poll_interval_s", 15.0))
+            if (
+                groups_per_step > 0
+                and summary["groups_submitted"] > 0
+                and summary["groups_submitted"] % groups_per_step == 0
+                and seen_steps < (summary["groups_submitted"] // groups_per_step)
+                and not stop_event.is_set()
+            ):
+                target_step = seen_steps + 1
+                logger.info(
+                    "Submitted group #%d (multiple of --groups-per-step=%d); "
+                    "entering clean TRAINING_PAUSE until archon step %d completes",
+                    summary["groups_submitted"],
+                    groups_per_step,
+                    target_step,
+                )
+                while not stop_event.is_set() and seen_steps < target_step:
+                    await telemetry.upsert_agent_status(
+                        phase="training",
+                        is_live=True,
+                        stream_youtube_id=args.stream_youtube_id,
+                        mmr=getattr(agent, "current_mmr", None),
+                        policy_version=f"v{policy_version}",
+                        training_step=training_step,
+                        uptime_seconds=time.monotonic() - start_mono,
+                        executor_mode=args.mode,
+                        current_board=_base_status_board(),
+                    )
+                    await _sleep_unless_stopped(stop_event, poll_interval)
+                    if stop_event.is_set():
+                        break
+                    await _poll_status()
 
         wait_final_s = float(getattr(args, "wait_final_step_s", 0.0))
         if (
@@ -683,16 +840,72 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=("vm", "local", "dry-run"), default="dry-run")
     parser.add_argument(
         "--archon-url",
+        "--base-url",
+        dest="archon_url",
         default=DEFAULT_ARCHON_URL,
-        help="archon server root (serves /v1/chat/completions and /v1/rl/*)",
+        help="archon server root (or external OpenAI /v1 base URL with --eval-only)",
     )
     parser.add_argument(
         "--archon-api-key",
+        "--api-key",
+        dest="archon_api_key",
         default=os.environ.get("ARCHON_API_KEY"),
-        help="Bearer key when archon runs with --api-key (default: $ARCHON_API_KEY)",
+        help=(
+            "Bearer key when archon/external API requires auth "
+            "(default: $ARCHON_API_KEY)"
+        ),
+    )
+    parser.add_argument(
+        "--eval-only",
+        "--no-rl",
+        dest="eval_only",
+        action="store_true",
+        default=False,
+        help=(
+            "Evaluation/Teacher benchmark mode: skip /health & /v1/rl/*, disable "
+            "x-archon-* headers, keep SFT dataset recording & telemetry active"
+        ),
+    )
+    parser.add_argument(
+        "--ema-baseline",
+        action="store_true",
+        default=False,
+        help=(
+            "Compute cross-match per-bucket EMA advantages (sent via /v1/rl/groups "
+            "`advantage`) so all-bottom-4 batches never reinforce bad actions"
+        ),
+    )
+    parser.add_argument(
+        "--ema-alpha",
+        type=float,
+        default=0.15,
+        help="EMA decay factor for --ema-baseline (default: 0.15)",
     )
     parser.add_argument("--vm-url", default="http://127.0.0.1:8765")
     parser.add_argument("--vm-token", default=None)
+    parser.add_argument(
+        "--vm-ssh-target",
+        default=os.environ.get("BG_VM_SSH_TARGET"),
+        help=(
+            "Optional SSH target (e.g. x@192.168.64.2) for Stage 2 wedged "
+            "Battle.net recovery when /launch-hearthstone fails repeatedly"
+        ),
+    )
+    parser.add_argument(
+        "--groups-per-step",
+        type=int,
+        default=0,
+        help=(
+            "Optional hint matching archon --groups-per-step so the driver "
+            "enters clean TRAINING_PAUSE right after submitting the Nth match"
+        ),
+    )
+    parser.add_argument(
+        "--training-poll-interval-s",
+        type=float,
+        default=15.0,
+        help="Poll interval on /v1/rl/status while paused for archon GPU training",
+    )
     parser.add_argument("--idle-guard-seconds", type=float, default=0.0)
     parser.add_argument("--power-log", type=Path, default=None)
     parser.add_argument(
@@ -810,7 +1023,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "--duplex (base weights, never recorded)"
         ),
     )
-    parser.add_argument("--max-prompt-tokens", type=int, default=1200)
+    parser.add_argument("--max-prompt-tokens", type=int, default=1800)
     parser.add_argument("--max-output-tokens", type=int, default=150)
     parser.add_argument("--output", type=Path, default=Path("artifacts/battlegrounds"))
     parser.add_argument(

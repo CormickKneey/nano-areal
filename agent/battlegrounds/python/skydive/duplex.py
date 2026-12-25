@@ -121,8 +121,13 @@ VISUAL_UI_SYSTEM_PROMPT = (
     "(digits only, e.g. <rating>572</rating>).\n"
     "- BG_INTRO: First-time Bartender Bob (鲍勃) welcome splash with a button "
     "labeled 出发！ / Let's Go! (no 等级 rating box, no 赛季奖励, no 开始 button).\n"
-    "- MAIN_MENU: Hearthstone wooden box main menu with vertical mode buttons "
-    "(炉石传说 / 酒馆战棋 / 竞技场 / 其他模式).\n"
+    "- MAIN_MENU: Hearthstone golden/wooden box main menu in the center on a "
+    "dark blue background (even with seasonal falling snow) showing 4 stacked "
+    "ivory vertical mode buttons (传统对战 / 炉石传说, 酒馆战棋, 竞技模式 / 竞技场, "
+    "其他模式) and 5 bottom-bar icons (商店 / 暗月宝藏 / 日志 / 开包 / 收藏). "
+    "IMPORTANT: Whenever this wooden box with 4 stacked mode buttons is visible, "
+    "ALWAYS output MAIN_MENU and CLICK the second button (酒馆战棋 / Battlegrounds) "
+    "— NEVER classify MAIN_MENU as GAME_OVER.\n"
     "- HERO_SELECT: Battlegrounds hero selection showing 2-4 hero portraits "
     "and a Confirm (确认) button.\n"
     "- GAME_OVER: Desaturated end-of-match placement crest or victory/defeat banner "
@@ -248,9 +253,31 @@ def project_bg_lobby_rating_box(
     return (x0, y0, x1, y1)
 
 
+MAIN_MENU_BOX_REF: tuple[float, float, float, float] = (
+    0.37,
+    0.25,
+    0.63,
+    0.58,
+)
+
+
+def project_main_menu_box(
+    geometry: BoardGeometry | None = None,
+) -> tuple[float, float, float, float]:
+    rx0, ry0, rx1, ry1 = MAIN_MENU_BOX_REF
+    x0, y0 = project_reference_coords(rx0, ry0, geometry)
+    x1, y1 = project_reference_coords(rx1, ry1, geometry)
+    if x1 < x0:
+        x0, x1 = x1, x0
+    if y1 < y0:
+        y0, y1 = y1, y0
+    return (x0, y0, x1, y1)
+
+
 _VISION_OCR_OBJC_SRC = r"""
 #import <Foundation/Foundation.h>
 #import <Vision/Vision.h>
+#import <string.h>
 
 int main(int argc, const char * argv[]) {
     @autoreleasepool {
@@ -260,8 +287,13 @@ int main(int argc, const char * argv[]) {
         }
         VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
         req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-        req.usesLanguageCorrection = NO;
-        req.recognitionLanguages = @[@"en-US"];
+        if (argc > 1 && strcmp(argv[1], "--zh") == 0) {
+            req.usesLanguageCorrection = YES;
+            req.recognitionLanguages = @[@"zh-Hans", @"en-US"];
+        } else {
+            req.usesLanguageCorrection = NO;
+            req.recognitionLanguages = @[@"en-US"];
+        }
 
         NSError *err = nil;
         VNImageRequestHandler *handler =
@@ -379,7 +411,12 @@ def _ensure_macos_vision_helper() -> Path | None:
                         pass
 
 
-def _ocr_png_bytes_pyobjc(png_bytes: bytes) -> list[tuple[str, float]] | None:
+def _ocr_png_bytes_pyobjc(
+    png_bytes: bytes,
+    *,
+    languages: tuple[str, ...] = ("en-US",),
+    use_language_correction: bool = False,
+) -> list[tuple[str, float]] | None:
     if sys.platform != "darwin":
         return None
     try:
@@ -391,8 +428,8 @@ def _ocr_png_bytes_pyobjc(png_bytes: bytes) -> list[tuple[str, float]] | None:
         ns_data = NSData.dataWithBytes_length_(png_bytes, len(png_bytes))
         req = Vision.VNRecognizeTextRequest.alloc().init()
         req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
-        req.setUsesLanguageCorrection_(False)
-        req.setRecognitionLanguages_(["en-US"])
+        req.setUsesLanguageCorrection_(bool(use_language_correction))
+        req.setRecognitionLanguages_(list(languages))
         handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(
             ns_data, {}
         )
@@ -410,23 +447,33 @@ def _ocr_png_bytes_pyobjc(png_bytes: bytes) -> list[tuple[str, float]] | None:
         return None
 
 
-def _ocr_pil_image_macos_vision(pil_img: Any) -> list[tuple[str, float]] | None:
+def _ocr_pil_image_macos_vision(
+    pil_img: Any,
+    *,
+    languages: tuple[str, ...] = ("en-US",),
+) -> list[tuple[str, float]] | None:
     if sys.platform != "darwin":
         return None
     buf = io.BytesIO()
     pil_img.save(buf, format="PNG")
     png_bytes = buf.getvalue()
 
-    pyobjc_res = _ocr_png_bytes_pyobjc(png_bytes)
+    want_zh = any(lang.lower().startswith("zh") for lang in languages)
+    pyobjc_res = _ocr_png_bytes_pyobjc(
+        png_bytes,
+        languages=languages,
+        use_language_correction=want_zh,
+    )
     if pyobjc_res is not None:
         return pyobjc_res
 
     helper = _ensure_macos_vision_helper()
     if helper is None:
         return None
+    cmd = [str(helper), "--zh"] if want_zh else [str(helper)]
     try:
         proc = subprocess.run(
-            [str(helper)],
+            cmd,
             input=png_bytes,
             capture_output=True,
             timeout=5.0,
@@ -508,6 +555,145 @@ def extract_bg_lobby_rating(
         return None
     candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return candidates[0][2]
+
+
+_MAIN_MENU_DIRECT_TOKENS: tuple[str, ...] = (
+    "酒馆战棋",
+    "battlegrounds",
+)
+
+_MAIN_MENU_CATEGORY_TOKENS: dict[str, tuple[str, ...]] = {
+    "traditional": ("传统", "对战", "炉石传说", "hearthstone", "traditional"),
+    "battlegrounds": ("酒馆", "战棋", "馆战", "battlegrounds"),
+    "arena": ("竞技", "技模式", "arena"),
+    "modes": ("其他模式", "其他", "modes", "mercenaries"),
+}
+
+
+def _detect_main_menu_geometry(
+    rgb: Any,
+    geometry: BoardGeometry | None = None,
+) -> bool:
+    arr = np.asarray(rgb, dtype=np.float32)
+    h, w, _ = arr.shape
+    if w < 64 or h < 36:
+        return False
+
+    def _mean_rgb(rx0: float, ry0: float, rx1: float, ry1: float) -> np.ndarray | None:
+        x0, y0 = project_reference_coords(rx0, ry0, geometry)
+        x1, y1 = project_reference_coords(rx1, ry1, geometry)
+        ix0 = max(0, min(w - 1, int(math.floor(min(x0, x1) * w))))
+        ix1 = max(ix0 + 1, min(w, int(math.ceil(max(x0, x1) * w))))
+        iy0 = max(0, min(h - 1, int(math.floor(min(y0, y1) * h))))
+        iy1 = max(iy0 + 1, min(h, int(math.ceil(max(y0, y1) * h))))
+        patch = arr[iy0:iy1, ix0:ix1]
+        if patch.size == 0:
+            return None
+        return patch.mean(axis=(0, 1))
+
+    btn_lums: list[float] = []
+    for by in (0.305, 0.376, 0.448, 0.520):
+        m = _mean_rgb(0.43, by - 0.014, 0.57, by + 0.014)
+        if m is None:
+            return False
+        btn_lums.append(float(m.mean()))
+
+    gap_lums: list[float] = []
+    for gy in (0.340, 0.412, 0.484):
+        m = _mean_rgb(0.43, gy - 0.008, 0.57, gy + 0.008)
+        if m is None:
+            return False
+        gap_lums.append(float(m.mean()))
+
+    if min(btn_lums) < 130.0 or (min(btn_lums) - max(gap_lums)) < 25.0:
+        return False
+
+    wood_l = _mean_rgb(0.24, 0.25, 0.32, 0.65)
+    wood_r = _mean_rgb(0.68, 0.25, 0.76, 0.65)
+    if wood_l is None or wood_r is None:
+        return False
+    for wood in (wood_l, wood_r):
+        r, g, b = float(wood[0]), float(wood[1]), float(wood[2])
+        if not (r > g > b and (r - b) >= 40.0):
+            return False
+
+    bg_l = arr[int(0.20 * h) : int(0.70 * h), int(0.02 * w) : int(0.13 * w)]
+    bg_r = arr[int(0.20 * h) : int(0.70 * h), int(0.87 * w) : int(0.98 * w)]
+    if bg_l.size == 0 or bg_r.size == 0:
+        return False
+    for bg in (bg_l.mean(axis=(0, 1)), bg_r.mean(axis=(0, 1))):
+        r, b = float(bg[0]), float(bg[2])
+        if not (b > r + 15.0 and r <= 70.0):
+            return False
+
+    return True
+
+
+def detect_main_menu_button(
+    frame_bytes: bytes,
+    geometry: BoardGeometry | None = None,
+    *,
+    min_confidence: float = 0.25,
+    ocr_fn: Callable[[Any], list[tuple[str, float]] | None] | None = None,
+) -> tuple[float, float] | None:
+    if not frame_bytes:
+        return None
+    try:
+        from PIL import Image, ImageEnhance
+
+        with Image.open(io.BytesIO(frame_bytes)) as img:
+            rgb = img.convert("RGB")
+            w, h = rgb.size
+            if w < 64 or h < 36:
+                return None
+            if ocr_fn is None and _detect_main_menu_geometry(rgb, geometry):
+                return project_reference_coords(*BATTLEGROUNDS_MENU_COORDS, geometry)
+            nx0, ny0, nx1, ny1 = project_main_menu_box(geometry)
+            x0 = max(0, int(math.floor(nx0 * w)))
+            x1 = min(w, int(math.ceil(nx1 * w)))
+            y0 = max(0, int(math.floor(ny0 * h)))
+            y1 = min(h, int(math.ceil(ny1 * h)))
+            if x1 <= x0 + 8 or y1 <= y0 + 8:
+                return None
+            crop = rgb.crop((x0, y0, x1, y1))
+            scale = max(2, int(math.ceil(180.0 / float(max(1, crop.height)))))
+            scale = min(scale, 4)
+            resampling = getattr(Image, "Resampling", Image).BICUBIC
+            crop = crop.resize(
+                (crop.width * scale, crop.height * scale),
+                resample=resampling,
+            )
+            crop = ImageEnhance.Contrast(crop).enhance(1.6)
+    except Exception:
+        return None
+
+    try:
+        if ocr_fn is not None:
+            ocr_items = ocr_fn(crop)
+        else:
+            ocr_items = _ocr_pil_image_macos_vision(
+                crop, languages=("zh-Hans", "en-US")
+            )
+    except Exception:
+        return None
+    if not ocr_items:
+        return None
+
+    matched_categories: set[str] = set()
+    for raw_text, conf in ocr_items:
+        if conf < min_confidence:
+            continue
+        cleaned = re.sub(r"\s+", "", str(raw_text)).lower()
+        if not cleaned:
+            continue
+        if any(tok in cleaned for tok in _MAIN_MENU_DIRECT_TOKENS):
+            return project_reference_coords(*BATTLEGROUNDS_MENU_COORDS, geometry)
+        for cat, toks in _MAIN_MENU_CATEGORY_TOKENS.items():
+            if any(tok in cleaned for tok in toks):
+                matched_categories.add(cat)
+    if len(matched_categories) >= 2:
+        return project_reference_coords(*BATTLEGROUNDS_MENU_COORDS, geometry)
+    return None
 
 
 def _utc_now() -> str:
@@ -1661,6 +1847,7 @@ class DuplexStreamController:
         self._stuck_click_count: int = 0
         self._stuck_recovery_idx: int = 0
         self.consecutive_stuck_recoveries: int = 0
+        self._stuck_recovery_anchor_rgb: np.ndarray | None = None
 
         self.frames_captured = 0
         self.frames_accepted = 0
@@ -1807,12 +1994,13 @@ class DuplexStreamController:
 
         if diff_res.accepted:
             self.frames_accepted += 1
-            if (
-                self.frames_captured > 1
-                and diff_res.diff >= self.stuck_frame_diff_threshold
+            if self.frames_captured > 1 and self._has_genuine_screen_transition(
+                frame_diff=diff_res.diff,
+                frame_bytes=frame.jpeg_bytes,
             ):
                 self._stuck_recovery_idx = 0
                 self.consecutive_stuck_recoveries = 0
+                self._stuck_recovery_anchor_rgb = None
             buffered = self.frame_buffer.push(
                 frame,
                 diff=diff_res.diff,
@@ -1974,6 +2162,31 @@ class DuplexStreamController:
         self._stuck_click_count = 0
         self._stuck_recovery_idx = 0
         self.consecutive_stuck_recoveries = 0
+        self._stuck_recovery_anchor_rgb = None
+
+    def _has_genuine_screen_transition(
+        self,
+        *,
+        frame_diff: float,
+        frame_bytes: bytes | None = None,
+    ) -> bool:
+        if frame_diff < self.stuck_frame_diff_threshold:
+            return False
+        if self._stuck_recovery_anchor_rgb is not None and frame_bytes:
+            cur_rgb = _decode_downsampled_rgb(frame_bytes)
+            if (
+                cur_rgb is not None
+                and cur_rgb.shape == self._stuck_recovery_anchor_rgb.shape
+            ):
+                anchor_diff = float(
+                    np.mean(np.abs(cur_rgb - self._stuck_recovery_anchor_rgb))
+                )
+                transition_thresh = max(
+                    self.stuck_frame_diff_threshold,
+                    float(self.diff_gate.scene_cut_threshold),
+                )
+                return anchor_diff >= transition_thresh
+        return True
 
     def _apply_stuck_click_safeguard(
         self,
@@ -1982,6 +2195,10 @@ class DuplexStreamController:
         frame_diff: float,
         frame_bytes: bytes | None = None,
     ) -> tuple[ParsedUIAction, bool]:
+        genuine_transition = self._has_genuine_screen_transition(
+            frame_diff=frame_diff,
+            frame_bytes=frame_bytes,
+        )
         if (
             not action.valid
             or action.kind != "click"
@@ -1990,12 +2207,10 @@ class DuplexStreamController:
         ):
             self._last_ui_click_coords = None
             self._stuck_click_count = 0
-            if (
-                frame_diff >= self.stuck_frame_diff_threshold
-                or action.screen == "IN_MATCH"
-            ):
+            if genuine_transition or action.screen == "IN_MATCH":
                 self._stuck_recovery_idx = 0
                 self.consecutive_stuck_recoveries = 0
+                self._stuck_recovery_anchor_rgb = None
             return action, False
 
         coords = (action.x1, action.y1)
@@ -2004,18 +2219,22 @@ class DuplexStreamController:
             and abs(coords[0] - self._last_ui_click_coords[0]) <= self.stuck_coord_tol
             and abs(coords[1] - self._last_ui_click_coords[1]) <= self.stuck_coord_tol
         )
-        if same_spot and frame_diff < self.stuck_frame_diff_threshold:
+        if same_spot and not genuine_transition:
             self._stuck_click_count += 1
         else:
             self._last_ui_click_coords = coords
             self._stuck_click_count = 1
-            if frame_diff >= self.stuck_frame_diff_threshold:
+            if genuine_transition:
                 self._stuck_recovery_idx = 0
                 self.consecutive_stuck_recoveries = 0
+                self._stuck_recovery_anchor_rgb = None
             return action, False
 
         if self._stuck_click_count < self.stuck_click_threshold:
             return action, False
+
+        if self._stuck_recovery_anchor_rgb is None and frame_bytes:
+            self._stuck_recovery_anchor_rgb = _decode_downsampled_rgb(frame_bytes)
 
         geom = self.executor.geometry
         detected_play = (
@@ -2288,9 +2507,15 @@ class DuplexStreamController:
                 err_msg,
             )
             self.last_think = f"[Visual UI error] {err_msg[:240]}"
+            is_timeout = (
+                isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+                or "timeout" in type(exc).__name__.lower()
+                or "timed out" in str(exc).lower()
+            )
             return {
                 "ok": False,
                 "error": err_msg,
+                "timeout_error": is_timeout,
                 "parsed": None,
                 "execution": None,
                 "overlay": None,
@@ -2315,10 +2540,13 @@ class DuplexStreamController:
         if (
             phase in ("lobby", "game_over")
             and allow_screens is None
-            and parsed.screen in ("GAME_OVER", "BG_INTRO", "POPUP", None)
+            and parsed.screen
+            in ("GAME_OVER", "BG_INTRO", "POPUP", "COLLECTION_OR_OTHER", None)
         ):
-            detected_play = detect_bg_lobby_play_button(
-                buffered.frame.jpeg_bytes, geom
+            detected_play = (
+                detect_bg_lobby_play_button(buffered.frame.jpeg_bytes, geom)
+                if parsed.screen in ("GAME_OVER", "BG_INTRO", "POPUP", None)
+                else None
             )
             if detected_play is not None:
                 px, py = detected_play
@@ -2343,6 +2571,37 @@ class DuplexStreamController:
                     label_override="VISUAL GUARD BG_LOBBY -> Play (开始)",
                     rating=vlm_rating,
                 )
+            else:
+                detected_menu = await asyncio.to_thread(
+                    detect_main_menu_button,
+                    buffered.frame.jpeg_bytes,
+                    geom,
+                )
+                if detected_menu is not None:
+                    mx, my = detected_menu
+                    base_think = parsed.think_text.strip()
+                    note = (
+                        "[VisualGuard] MAIN_MENU detected; overriding misclassified "
+                        f"{parsed.screen or 'UNKNOWN'} -> MAIN_MENU Battlegrounds "
+                        f"(酒馆战棋) at ({mx:.3f}, {my:.3f})."
+                    )
+                    parsed = ParsedUIAction(
+                        kind="click",
+                        x1=mx,
+                        y1=my,
+                        x2=mx,
+                        y2=my,
+                        think_text=f"{base_think} | {note}" if base_think else note,
+                        valid=True,
+                        raw_action=f"CLICK {mx:.3f} {my:.3f}",
+                        error=None,
+                        screen="MAIN_MENU",
+                        guardrail_applied=True,
+                        label_override=(
+                            "VISUAL GUARD MAIN_MENU -> Battlegrounds (酒馆战棋)"
+                        ),
+                        rating=None,
+                    )
 
         rating: int | None = None
         if parsed.screen == "BG_LOBBY":
