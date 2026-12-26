@@ -8,8 +8,9 @@ import logging
 import math
 import os
 import signal
+import sys
 import time
-from collections.abc import Awaitable, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple, TypeVar
 
@@ -62,6 +63,7 @@ class MatchStep(NamedTuple):
     turn: int
     state_changed: bool = True
     action_valid: bool = True
+    info: dict[str, float] | None = None
 
 
 class CrossMatchEmaBaseline:
@@ -136,6 +138,7 @@ def build_match_steps(
     *,
     step_state_changed: Sequence[bool] | None = None,
     step_action_valid: Sequence[bool] | None = None,
+    step_info: Mapping[str, Mapping[str, float]] | None = None,
 ) -> list[MatchStep]:
     turns = list(step_turns) if len(step_turns) == len(response_ids) else []
     changed = (
@@ -154,6 +157,16 @@ def build_match_steps(
         reward = float(rewards.get(rid, 0.0))
         if not math.isfinite(reward):
             reward = 0.0
+        raw_info = step_info.get(rid) if step_info is not None else None
+        clean_info: dict[str, float] | None = None
+        if isinstance(raw_info, Mapping) and raw_info:
+            filtered = {
+                str(k): float(v)
+                for k, v in raw_info.items()
+                if math.isfinite(float(v))
+            }
+            if filtered:
+                clean_info = filtered
         steps.append(
             MatchStep(
                 rid,
@@ -161,6 +174,7 @@ def build_match_steps(
                 int(turns[idx]) if turns else 1,
                 bool(changed[idx]) if changed else True,
                 bool(valid[idx]) if valid else True,
+                clean_info,
             )
         )
     return steps
@@ -186,6 +200,8 @@ def build_group_episodes(
             "action_valid": s.action_valid,
             "decision_kind": "gameplay",
         }
+        if s.info:
+            ep["info"] = dict(s.info)
         if outcome is not None:
             ep["episode_outcome"] = outcome
         if ema_baseline is not None:
@@ -371,6 +387,16 @@ async def run_online_rl(
 
     is_live_mode = args.mode in ("vm", "local")
     eval_only = bool(getattr(args, "eval_only", False))
+    process_reward_weight = float(getattr(args, "process_reward_weight", 0.0))
+    return_gamma = float(getattr(args, "return_gamma", 1.0))
+    opd_every_matches = int(getattr(args, "opd_every_matches", 0) or 0)
+    opd_out_replay = getattr(args, "opd_out_replay_jsonl", None)
+    opd_base_sft = getattr(args, "opd_base_sft_jsonl", None)
+    opd_exclude = getattr(args, "opd_exclude_jsonl", None)
+    opd_teacher_env = getattr(args, "opd_teacher_env_file", None)
+    opd_max_turns = int(getattr(args, "opd_max_turns", 40) or 40)
+    opd_repeat = int(getattr(args, "opd_repeat", 2) or 2)
+    opd_task: asyncio.Task[None] | None = None
     use_ema_baseline = bool(getattr(args, "ema_baseline", False))
     ema_baseline = (
         CrossMatchEmaBaseline(alpha=float(getattr(args, "ema_alpha", 0.15)))
@@ -393,6 +419,8 @@ async def run_online_rl(
         "mode": args.mode,
         "eval_only": eval_only,
         "ema_baseline": use_ema_baseline,
+        "process_reward_weight": process_reward_weight,
+        "return_gamma": return_gamma,
         "algorithm": algorithm,
         "archon_url": archon.root_url,
         "model_name": None,
@@ -412,7 +440,73 @@ async def run_online_rl(
         "stopped_reason": None,
         "training_steps": [],
         "archon_status": None,
+        "opd_runs_triggered": 0,
     }
+
+    async def _run_opd_harvest_bg() -> None:
+        if opd_out_replay is None:
+            return
+        script_path = Path(__file__).resolve().parent / "harvest_bg_opd.py"
+        cmd = [
+            sys.executable,
+            "-u",
+            str(script_path),
+            "--turns-jsonl",
+            str(dataset_dir / "sft_turns.jsonl"),
+            "--dataset-dir",
+            str(dataset_dir),
+            "--out-replay-jsonl",
+            str(opd_out_replay),
+            "--max-turns",
+            str(opd_max_turns),
+            "--opd-repeat",
+            str(opd_repeat),
+        ]
+        if opd_base_sft is not None:
+            cmd.extend(["--base-sft-jsonl", str(opd_base_sft)])
+        if opd_exclude is not None:
+            cmd.extend(["--exclude-jsonl", str(opd_exclude)])
+        if opd_teacher_env is not None:
+            cmd.extend(["--teacher-env-file", str(opd_teacher_env)])
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await proc.communicate()
+        except asyncio.CancelledError:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+            raise
+        if proc.returncode == 0:
+            logger.info(
+                "Background OPD harvest completed: %s",
+                stdout.decode("utf-8", errors="replace").strip()[-400:],
+            )
+        else:
+            logger.warning(
+                "Background OPD harvest exited with rc=%s: %s",
+                proc.returncode,
+                stderr.decode("utf-8", errors="replace").strip()[-400:],
+            )
+
+    def _maybe_trigger_opd() -> None:
+        nonlocal opd_task
+        if opd_every_matches <= 0 or opd_out_replay is None:
+            return
+        if summary["matches_completed"] <= 0:
+            return
+        if summary["matches_completed"] % opd_every_matches != 0:
+            return
+        if opd_task is not None and not opd_task.done():
+            logger.info("Skipping OPD trigger: prior harvest still running")
+            return
+        summary["opd_runs_triggered"] += 1
+        opd_task = asyncio.create_task(_run_opd_harvest_bg())
 
     async def _discard(ids: Sequence[str]) -> None:
         if eval_only or not ids:
@@ -544,6 +638,8 @@ async def run_online_rl(
             stream_live_url=stream_live_url,
             max_prompt_tokens=args.max_prompt_tokens,
             max_output_tokens=args.max_output_tokens,
+            gamma=return_gamma,
+            process_reward_weight=process_reward_weight,
             start_monotonic=start_mono,
             duplex_enabled=duplex_enabled,
             multimodal_train=multimodal_train,
@@ -665,6 +761,11 @@ async def run_online_rl(
                 rewards,
                 step_state_changed=getattr(ms, "step_state_changed", None),
                 step_action_valid=getattr(ms, "step_action_valid", None),
+                step_info=(
+                    getattr(ms, "step_info", None)
+                    if process_reward_weight > 0.0
+                    else None
+                ),
             )
             selected = subsample_trajectories(steps, max_trajs_per_match)
             if len(selected) < len(steps):
@@ -743,6 +844,7 @@ async def run_online_rl(
             )
 
             await _poll_status()
+            _maybe_trigger_opd()
 
             groups_per_step = int(getattr(args, "groups_per_step", 0) or 0)
             poll_interval = float(getattr(args, "training_poll_interval_s", 15.0))
@@ -810,6 +912,14 @@ async def run_online_rl(
             current_board=_base_status_board(),
         )
     finally:
+        if opd_task is not None and not opd_task.done():
+            opd_task.cancel()
+            try:
+                await opd_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.debug("Cancelled OPD harvest task raised", exc_info=True)
         for sig in installed_signals:
             try:
                 loop.remove_signal_handler(sig)
@@ -880,6 +990,69 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.15,
         help="EMA decay factor for --ema-baseline (default: 0.15)",
+    )
+    parser.add_argument(
+        "--process-reward-weight",
+        type=float,
+        default=0.0,
+        help=(
+            "Weight for dense turn-level process reward shaping "
+            "(default: 0.0 for legacy ablation; recommended live: 0.35)"
+        ),
+    )
+    parser.add_argument(
+        "--return-gamma",
+        type=float,
+        default=1.0,
+        help=(
+            "Discount factor gamma in (0, 1] for terminal return credit assignment "
+            "(default: 1.0 for backwards compatibility; recommended live: 0.95)"
+        ),
+    )
+    parser.add_argument(
+        "--opd-every-matches",
+        type=int,
+        default=0,
+        help=(
+            "Trigger background OPD harvest every N completed matches "
+            "(0 = disabled)"
+        ),
+    )
+    parser.add_argument(
+        "--opd-out-replay-jsonl",
+        type=Path,
+        default=None,
+        help="Atomic replay JSONL output path for periodic background OPD harvest",
+    )
+    parser.add_argument(
+        "--opd-base-sft-jsonl",
+        type=Path,
+        default=None,
+        help="Optional base SFT JSONL merged into periodic OPD replay output",
+    )
+    parser.add_argument(
+        "--opd-exclude-jsonl",
+        type=Path,
+        default=None,
+        help="Optional validation JSONL whose match_ids are excluded from OPD harvest",
+    )
+    parser.add_argument(
+        "--opd-teacher-env-file",
+        type=Path,
+        default=None,
+        help="Optional Teacher credentials .env file for periodic background OPD",
+    )
+    parser.add_argument(
+        "--opd-max-turns",
+        type=int,
+        default=40,
+        help="Max new candidate turns per background OPD harvest invocation",
+    )
+    parser.add_argument(
+        "--opd-repeat",
+        type=int,
+        default=2,
+        help="Upweight repetition factor for OPD corrections in merged replay JSONL",
     )
     parser.add_argument("--vm-url", default="http://127.0.0.1:8765")
     parser.add_argument("--vm-token", default=None)
@@ -1078,6 +1251,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--max-matches must be >= 0")
     if args.max_trajs_per_match < 0:
         parser.error("--max-trajs-per-match must be >= 0")
+    if args.process_reward_weight < 0.0:
+        parser.error("--process-reward-weight must be >= 0")
+    if not 0.0 < args.return_gamma <= 1.0:
+        parser.error("--return-gamma must be in (0, 1]")
+    if args.opd_every_matches < 0:
+        parser.error("--opd-every-matches must be >= 0")
     logger.info(
         "Starting Battlegrounds online RL driver: mode=%s archon=%s algorithm=%s "
         "duplex=%s multimodal_train=%s max_matches=%d",

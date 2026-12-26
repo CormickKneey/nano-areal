@@ -832,3 +832,62 @@ def test_training_pause_and_vm_ssh_cli_flags():
     assert parsed_args.vm_ssh_target == "x@192.168.64.2"
     assert parsed_args.groups_per_step == 4
     assert parsed_args.training_poll_interval_s == 10.0
+
+
+def test_process_reward_cli_defaults_and_episode_info_propagation(tmp_path):
+    defaults = build_arg_parser().parse_args([])
+    assert defaults.process_reward_weight == 0.0
+    assert defaults.return_gamma == 1.0
+    assert defaults.opd_every_matches == 0
+
+    with FakeArchon() as fake:
+        args = runner_args(
+            fake.url,
+            tmp_path / "proc_out",
+            "--max-matches",
+            "1",
+            "--dry-run-turns",
+            "3",
+            "--process-reward-weight",
+            "0.35",
+            "--return-gamma",
+            "0.95",
+        )
+        summary = asyncio.run(run_online_rl(args))
+        [submission] = fake.submissions
+
+    assert summary["process_reward_weight"] == pytest.approx(0.35)
+    assert summary["return_gamma"] == pytest.approx(0.95)
+    episodes = submission["episodes"]
+    assert episodes
+    expected_keys = {
+        "terminal_reward",
+        "process_reward",
+        "combat_delta",
+        "tempo_bonus",
+        "blunder_penalty",
+    }
+    for ep in episodes:
+        assert "info" in ep
+        assert set(ep["info"].keys()) == expected_keys
+        assert all(math.isfinite(v) for v in ep["info"].values())
+
+
+def test_build_group_episodes_includes_info_when_present():
+    steps = build_match_steps(
+        ["r1", "r2"],
+        [2, 6],
+        {"r1": 0.2, "r2": -0.3},
+        step_info={
+            "r1": {
+                "terminal_reward": 0.15,
+                "process_reward": 0.14,
+                "combat_delta": 0.04,
+                "tempo_bonus": 0.10,
+                "blunder_penalty": 0.0,
+            }
+        },
+    )
+    episodes = build_group_episodes(steps, placement=4)
+    assert episodes[0]["info"]["tempo_bonus"] == pytest.approx(0.10)
+    assert "info" not in episodes[1]

@@ -1,8 +1,8 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
 
 use archon_core::{Backend, Error, Media, Model, Result};
 use archon_engine::MediaItem;
@@ -92,6 +92,114 @@ impl SftReplaySource for SftDataset {
             }
         }
         Ok(out)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    inode: Option<u64>,
+}
+
+fn read_file_stamp(path: &Path) -> std::io::Result<FileStamp> {
+    let meta = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        Some(meta.ino())
+    };
+    #[cfg(not(unix))]
+    let inode = None;
+    Ok(FileStamp { modified: meta.modified().ok(), len: meta.len(), inode })
+}
+
+struct ReloadState {
+    dataset: Arc<SftDataset>,
+    stamp: FileStamp,
+    reloads: u64,
+}
+
+pub struct ReloadingSftDataset {
+    jsonl_path: PathBuf,
+    dataset_dir: Option<PathBuf>,
+    processor: Arc<Processor>,
+    max_seq_len: Option<usize>,
+    state: Mutex<ReloadState>,
+}
+
+impl ReloadingSftDataset {
+    pub fn open(
+        jsonl_path: impl AsRef<Path>,
+        dataset_dir: Option<PathBuf>,
+        processor: Arc<Processor>,
+        max_seq_len: Option<usize>,
+    ) -> Result<Self> {
+        let jsonl = jsonl_path.as_ref().to_path_buf();
+        let stamp = read_file_stamp(&jsonl)?;
+        let dataset = Arc::new(SftDataset::load(&jsonl, dataset_dir.clone(), processor.clone(), max_seq_len)?);
+        Ok(Self {
+            jsonl_path: jsonl,
+            dataset_dir,
+            processor,
+            max_seq_len,
+            state: Mutex::new(ReloadState { dataset, stamp, reloads: 0 }),
+        })
+    }
+
+    pub fn reload_if_changed(&self) -> bool {
+        let Ok(next_stamp) = read_file_stamp(&self.jsonl_path) else {
+            return false;
+        };
+        {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.stamp == next_stamp {
+                return false;
+            }
+        }
+        match SftDataset::load(&self.jsonl_path, self.dataset_dir.clone(), self.processor.clone(), self.max_seq_len) {
+            Ok(fresh) => {
+                let fresh_len = fresh.len();
+                let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.dataset = Arc::new(fresh);
+                guard.stamp = next_stamp;
+                guard.reloads += 1;
+                eprintln!(
+                    "reloaded sft replay {}: {} records (reload #{})",
+                    self.jsonl_path.display(),
+                    fresh_len,
+                    guard.reloads
+                );
+                true
+            }
+            Err(err) => {
+                eprintln!(
+                    "warning: failed to reload sft replay {} (keeping cached dataset): {err}",
+                    self.jsonl_path.display()
+                );
+                false
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).dataset.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn reload_count(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).reloads
+    }
+}
+
+impl SftReplaySource for ReloadingSftDataset {
+    fn sample(&self, n: usize, seed: u64) -> Result<Vec<Sample>> {
+        self.reload_if_changed();
+        let ds = Arc::clone(&self.state.lock().unwrap_or_else(|p| p.into_inner()).dataset);
+        ds.sample(n, seed)
     }
 }
 

@@ -18,7 +18,8 @@ pub use episode::{EpisodeBuilder, EpisodeRecorder, RecorderConfig, RecorderStats
 pub use reward::{ChoiceMatch, NumberMatch, Reward, Scored, answer_tag, choice_letter};
 pub use runner::{Hooks, OnStep, RunConfig, RunSummary, StepMetrics, read_resume_metrics, run, run_with};
 pub use sft::{
-    SftConfig, SftDataset, SftEpochReport, SftRecord, SftReplaySource, SftSummary, prepare_sft_sample, run_sft,
+    ReloadingSftDataset, SftConfig, SftDataset, SftEpochReport, SftRecord, SftReplaySource, SftSummary,
+    prepare_sft_sample, run_sft,
 };
 pub use store::{MediaDir, TrajectoryLog, load_trajectories};
 pub use trajectory::{Finish, Record, Trajectory, Truncation};
