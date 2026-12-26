@@ -21,7 +21,15 @@ from openai import AsyncOpenAI
 from skydive.archon import archon_headers
 from skydive.dataset import read_jsonl_records
 from skydive.duplex import build_hybrid_multimodal_prompt, parse_ui_action
+from skydive.plugin import PolicyMode, VisualAction, normalize_policy_mode
 from skydive.state_prompt import LegalAction, parse_decision
+from skydive.vision_policy import (
+    build_vision_only_prompt,
+    find_power_log_leakage,
+    legal_action_to_vision_action,
+    match_vision_action_to_legal,
+    parse_vision_action,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +206,108 @@ def check_gate(metrics: dict[str, Any], thresholds: GateThresholds) -> list[str]
     return failures
 
 
+def _resolve_row_image_data_url(
+    row: dict[str, Any], dataset_dir: Path | None
+) -> str | None:
+    image_rel = None
+    images = row.get("images") or []
+    if isinstance(images, list) and images:
+        image_rel = str(images[0])
+    if not image_rel:
+        for m in row.get("messages") or []:
+            if isinstance(m, dict) and m.get("role") == "user":
+                content = m.get("content")
+                if isinstance(content, list):
+                    for b in content:
+                        if isinstance(b, dict) and b.get("type") == "image":
+                            if b.get("image"):
+                                image_rel = str(b["image"])
+                                break
+    if not image_rel:
+        return None
+    img_path = (
+        Path(image_rel)
+        if Path(image_rel).is_absolute()
+        else ((dataset_dir / image_rel) if dataset_dir else Path(image_rel))
+    )
+    if not img_path.is_file():
+        return None
+    mime, _ = mimetypes.guess_type(str(img_path))
+    mime = mime or "image/jpeg"
+    b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def _extract_vision_prompt_messages(
+    row: dict[str, Any], dataset_dir: Path | None
+) -> list[dict[str, Any]]:
+    data_url = _resolve_row_image_data_url(row, dataset_dir)
+    base = _extract_prompt_messages(row, dataset_dir)
+    if not find_power_log_leakage(base):
+        return base
+    action_history = row.get("action_history") or ()
+    return build_vision_only_prompt(
+        data_url or "",
+        action_history=action_history,
+        frame_changed=row.get("frame_changed"),
+    )
+
+
+def _target_visual_action_from_row(
+    row: dict[str, Any], legal_actions: list[LegalAction]
+) -> VisualAction | None:
+    raw_vis = row.get("teacher_visual_action")
+    if isinstance(raw_vis, str) and raw_vis.strip():
+        parsed = parse_vision_action(f"<action>{raw_vis.strip()}</action>")
+        if parsed.valid and parsed.action is not None:
+            return parsed.action
+    t_id = row.get("teacher_action_id")
+    if t_id is None:
+        return None
+    phase = str(
+        row.get("phase")
+        or (
+            row.get("board_state", {}).get("phase")
+            if isinstance(row.get("board_state"), dict)
+            else ""
+        )
+        or "recruiting"
+    )
+    for la in legal_actions:
+        if la.action_id == int(t_id):
+            return legal_action_to_vision_action(
+                la.action_type, la.label, la.params, phase=phase
+            )
+    return None
+
+
+def check_vision_sanity_redlines(
+    action: VisualAction | None,
+    legal_actions: list[LegalAction],
+    board_state: dict[str, Any],
+) -> dict[str, bool]:
+    if action is None:
+        return {
+            "premature_sell": False,
+            "high_gold_end_turn": False,
+            "unplayed_minion_end_turn": False,
+        }
+    phase = str(board_state.get("phase") or "recruiting")
+    matched = match_vision_action_to_legal(action, legal_actions, phase=phase)
+    if matched is not None:
+        return check_sanity_redlines(matched, legal_actions, board_state)
+    synthetic_type = (
+        action.op
+        if action.op in ("SELL", "END_TURN", "BUY", "PLAY", "UPGRADE")
+        else "REFRESH"
+    )
+    return check_sanity_redlines(
+        LegalAction(-1, synthetic_type, action.canonical_str()),  # type: ignore[arg-type]
+        legal_actions,
+        board_state,
+    )
+
+
 async def evaluate_replay(
     rows: list[dict[str, Any]],
     *,
@@ -208,12 +318,19 @@ async def evaluate_replay(
     workers: int = 8,
     max_output_tokens: int = 256,
     send_archon_headers: bool = True,
+    use_base_adapter: bool = False,
     thresholds: GateThresholds | None = None,
+    policy_mode: PolicyMode = "hybrid",
 ) -> dict[str, Any]:
     t0 = time.monotonic()
+    mode = normalize_policy_mode(policy_mode)
     sem = asyncio.Semaphore(max(1, workers))
 
-    policy_headers = archon_headers(record=False) if send_archon_headers else {}
+    policy_headers = (
+        archon_headers(base_model=use_base_adapter, record=False)
+        if send_archon_headers
+        else {}
+    )
     ui_headers = (
         archon_headers(base_model=True, record=False) if send_archon_headers else {}
     )
@@ -225,6 +342,8 @@ async def evaluate_replay(
         "teacher_labeled": 0,
         "teacher_exact": 0,
         "teacher_type": 0,
+        "legal_match": 0,
+        "zero_leakage_violations": 0,
         "premature_sell": 0,
         "high_gold_end_turn": 0,
         "unplayed_minion_end_turn": 0,
@@ -233,10 +352,15 @@ async def evaluate_replay(
 
     async def _eval_gameplay(row: dict[str, Any]) -> None:
         legal_actions = _legal_actions_from_row(row)
-        if not legal_actions:
+        if mode == "hybrid" and not legal_actions:
             return
         counts["total"] += 1
-        messages = _extract_prompt_messages(row, dataset_dir)
+        if mode == "vision-only":
+            messages = _extract_vision_prompt_messages(row, dataset_dir)
+            if find_power_log_leakage(messages):
+                counts["zero_leakage_violations"] += 1
+        else:
+            messages = _extract_prompt_messages(row, dataset_dir)
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -256,27 +380,67 @@ async def evaluate_replay(
                 return
 
         content = (resp.choices[0].message.content or "").strip()
-        parsed = parse_decision(content, legal_actions)
         if _has_explicit_think(content):
             counts["think"] += 1
-        if parsed.valid and parsed.action is not None:
-            counts["valid"] += 1
 
-        t_id = row.get("teacher_action_id")
-        t_type = row.get("teacher_action_type")
-        if t_id is not None:
-            counts["teacher_labeled"] += 1
-            if parsed.valid and parsed.action is not None:
-                if parsed.action.action_id == int(t_id):
-                    counts["teacher_exact"] += 1
-                if t_type and parsed.action.action_type == str(t_type):
-                    counts["teacher_type"] += 1
-
-        redlines = check_sanity_redlines(
-            parsed.action if parsed.valid else None,
-            legal_actions,
-            row.get("board_state") if isinstance(row.get("board_state"), dict) else {},
+        board_state = (
+            row.get("board_state") if isinstance(row.get("board_state"), dict) else {}
         )
+        if mode == "vision-only":
+            parsed_vis = parse_vision_action(content)
+            if parsed_vis.valid and parsed_vis.action is not None:
+                counts["valid"] += 1
+                phase = str(
+                    board_state.get("phase") or row.get("phase") or "recruiting"
+                )
+                if legal_actions and (
+                    match_vision_action_to_legal(
+                        parsed_vis.action, legal_actions, phase=phase
+                    )
+                    is not None
+                ):
+                    counts["legal_match"] += 1
+
+            target_vis = _target_visual_action_from_row(row, legal_actions)
+            if target_vis is not None:
+                counts["teacher_labeled"] += 1
+                if parsed_vis.valid and parsed_vis.action is not None:
+                    if parsed_vis.action.canonical_str() == target_vis.canonical_str():
+                        counts["teacher_exact"] += 1
+                    pred_op = parsed_vis.action.op.upper()
+                    tgt_op = target_vis.op.upper()
+                    if pred_op == tgt_op or (
+                        {pred_op, tgt_op} == {"PICK_HERO", "DISCOVER"}
+                    ):
+                        counts["teacher_type"] += 1
+
+            redlines = check_vision_sanity_redlines(
+                parsed_vis.action if parsed_vis.valid else None,
+                legal_actions,
+                board_state,
+            )
+        else:
+            parsed = parse_decision(content, legal_actions)
+            if parsed.valid and parsed.action is not None:
+                counts["valid"] += 1
+                counts["legal_match"] += 1
+
+            t_id = row.get("teacher_action_id")
+            t_type = row.get("teacher_action_type")
+            if t_id is not None:
+                counts["teacher_labeled"] += 1
+                if parsed.valid and parsed.action is not None:
+                    if parsed.action.action_id == int(t_id):
+                        counts["teacher_exact"] += 1
+                    if t_type and parsed.action.action_type == str(t_type):
+                        counts["teacher_type"] += 1
+
+            redlines = check_sanity_redlines(
+                parsed.action if parsed.valid else None,
+                legal_actions,
+                board_state,
+            )
+
         for k, hit in redlines.items():
             if hit:
                 counts[k] += 1
@@ -317,10 +481,13 @@ async def evaluate_replay(
     n = max(1, counts["total"])
     n_t = max(1, counts["teacher_labeled"])
     metrics: dict[str, Any] = {
+        "policy_mode": mode,
         "total": counts["total"],
         "errors": counts["errors"],
         "format_compliance_rate": round(counts["valid"] / n, 6),
         "think_rate": round(counts["think"] / n, 6),
+        "legal_match_rate": round(counts["legal_match"] / n, 6),
+        "zero_leakage_violations": counts["zero_leakage_violations"],
         "teacher_labeled": counts["teacher_labeled"],
         "teacher_agreement_rate": (
             round(counts["teacher_exact"] / n_t, 6)
@@ -372,11 +539,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "(expected_screen + messages/images)"
         ),
     )
+    parser.add_argument(
+        "--policy-mode",
+        choices=("hybrid", "vision-only"),
+        default="hybrid",
+        help="Evaluation policy mode: 'hybrid' or 'vision-only'",
+    )
     parser.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
     parser.add_argument("--api-key", default=os.environ.get("ARCHON_API_KEY", "archon"))
     parser.add_argument("--model", default="default")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--max-output-tokens", type=int, default=256)
+    parser.add_argument(
+        "--use-base-adapter",
+        action="store_true",
+        default=False,
+        help="Send x-archon-adapter: base to evaluate raw base weights without LoRA",
+    )
     parser.add_argument(
         "--no-archon-headers",
         action="store_true",
@@ -436,7 +615,9 @@ async def _run_async(args: argparse.Namespace) -> dict[str, Any]:
             workers=args.workers,
             max_output_tokens=args.max_output_tokens,
             send_archon_headers=not args.no_archon_headers,
+            use_base_adapter=args.use_base_adapter,
             thresholds=thresholds,
+            policy_mode=args.policy_mode,
         )
     finally:
         await client.close()

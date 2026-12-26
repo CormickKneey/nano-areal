@@ -123,3 +123,126 @@ def test_eval_bg_replay_redlines_and_gate() -> None:
     assert report["ui_accuracy"] == 1.0
     assert {"x-archon-record": "0"} in recorded_headers
     assert {"x-archon-adapter": "base", "x-archon-record": "0"} in recorded_headers
+
+
+def test_eval_bg_replay_vision_only_mode(tmp_path) -> None:
+    from skydive import (
+        build_vision_only_prompt,
+        find_power_log_leakage,
+        make_synthetic_jpeg_frame,
+    )
+
+    img_path = tmp_path / "frame.jpg"
+    img_path.write_bytes(make_synthetic_jpeg_frame(width=160, height=90, step=1))
+
+    legal = [
+        LegalAction(
+            0,
+            "BUY",
+            "BUY [1] Sellemental (2/2, 3g)",
+            {"shop_index": 0, "shop_count": 3},
+        ),
+        LegalAction(
+            1,
+            "SELL",
+            "SELL [1] Alleycat (1/1, +1g)",
+            {"board_index": 0, "board_count": 1},
+        ),
+        LegalAction(2, "END_TURN", "END_TURN"),
+    ]
+    board_state = {
+        "turn": 3,
+        "phase": "recruiting",
+        "gold": 5,
+        "board": [{"card_id": "CFM_315", "name": "Alleycat", "atk": 1, "health": 1}],
+        "hand": [],
+    }
+    vis_prompt = build_vision_only_prompt(
+        str(img_path),
+        action_history=("UPGRADE",),
+        frame_changed=True,
+        image_format="dataset",
+    )
+    rows = [
+        {
+            "id": "v1:t3:s0",
+            "images": [str(img_path)],
+            "messages": vis_prompt,
+            "legal_actions": [a.to_dict() for a in legal],
+            "teacher_action_id": 0,
+            "teacher_action_type": "BUY",
+            "teacher_visual_action": "BUY(0)",
+            "board_state": board_state,
+        },
+        {
+            "id": "v1:t3:s1",
+            "images": [str(img_path)],
+            "messages": [
+                {"role": "system", "content": "Legacy system"},
+                {
+                    "role": "user",
+                    "content": "T3 [recruiting] | Gold=5/5 | Shop: 1:Unit",
+                },
+            ],
+            "legal_actions": [a.to_dict() for a in legal],
+            "teacher_action_id": 0,
+            "teacher_action_type": "BUY",
+            "board_state": board_state,
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        assert find_power_log_leakage(body["messages"]) == []
+        assert request.headers.get("x-archon-adapter") == "base"
+        assert request.headers.get("x-archon-record") == "0"
+        return httpx.Response(
+            200,
+            json={
+                "id": "vis-eval-1",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "qwen3-vl-8b",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": (
+                                "<think>Buy leftmost minion.</think>\n"
+                                "<action>BUY(0)</action>"
+                            ),
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    async def _run() -> dict[str, Any]:
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        client = AsyncOpenAI(
+            base_url="http://127.0.0.1:8000/v1", api_key="archon", http_client=http
+        )
+        try:
+            return await eval_bg_replay.evaluate_replay(
+                rows,
+                client=client,
+                model="qwen3-vl-8b",
+                policy_mode="vision-only",
+                use_base_adapter=True,
+            )
+        finally:
+            await client.close()
+            await http.aclose()
+
+    report = asyncio.run(_run())
+    assert report["policy_mode"] == "vision-only"
+    assert report["passed"] is True
+    assert report["zero_leakage_violations"] == 0
+    assert report["format_compliance_rate"] == 1.0
+    assert report["think_rate"] == 1.0
+    assert report["teacher_agreement_rate"] == 1.0
+    assert report["teacher_type_agreement_rate"] == 1.0
+    assert report["legal_match_rate"] == 1.0
+
