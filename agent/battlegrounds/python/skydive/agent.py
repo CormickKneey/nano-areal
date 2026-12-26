@@ -41,6 +41,7 @@ from skydive.executor import (
     project_reference_coords,
 )
 from skydive.playbook import PlaybookStore
+from skydive.plugin import PolicyMode, VisualAction, normalize_policy_mode
 from skydive.power_log import (
     DEFAULT_UPGRADE_COSTS,
     BattlegroundsState,
@@ -65,6 +66,14 @@ from skydive.state_prompt import (
 from skydive.telemetry import (
     SupabaseTelemetryClient,
     read_live_stream_url,
+)
+from skydive.vision_policy import (
+    VISION_ONLY_SYSTEM_PROMPT,
+    build_vision_only_prompt,
+    build_vision_only_user_text,
+    ground_vision_action,
+    match_vision_action_to_legal,
+    parse_vision_action,
 )
 
 logger = logging.getLogger(__name__)
@@ -463,6 +472,8 @@ class BattlegroundsAgent(AgentBase):
         duplex_enabled: bool = False,
         multimodal_train: bool = False,
         attach_frames: bool | None = None,
+        policy_mode: PolicyMode = "hybrid",
+        action_history_window: int = 6,
         capture_hz: float = 2.5,
         frame_diff_threshold: float = 0.025,
         scene_cut_threshold: float = 0.12,
@@ -517,10 +528,22 @@ class BattlegroundsAgent(AgentBase):
         self._start_monotonic = start_monotonic or time.monotonic()
         self.duplex_enabled = bool(duplex_enabled or duplex_controller is not None)
         self.multimodal_train = bool(multimodal_train)
+        self.policy_mode: PolicyMode = normalize_policy_mode(policy_mode)
+        self.action_history_window = max(0, int(action_history_window))
         self.attach_frames = (
-            bool(self.duplex_enabled and self.multimodal_train)
-            if attach_frames is None
-            else bool(attach_frames)
+            True
+            if self.policy_mode == "vision-only"
+            else (
+                bool(self.duplex_enabled and self.multimodal_train)
+                if attach_frames is None
+                else bool(attach_frames)
+            )
+        )
+        self._vision_action_history: list[str] = []
+        self._vision_diff_gate = FrameDiffGate(
+            threshold=float(frame_diff_threshold),
+            scene_cut_threshold=float(scene_cut_threshold),
+            max_idle_interval_s=float(max_idle_interval_s),
         )
         self.capture_hz = float(capture_hz)
         self.frame_diff_threshold = float(frame_diff_threshold)
@@ -969,6 +992,8 @@ class BattlegroundsAgent(AgentBase):
         client = AsyncOpenAI(**client_kwargs)
         self.policy_response_ids = []
         self.last_match_summary = None
+        self._vision_action_history = []
+        self._vision_diff_gate.reset()
         config = data if isinstance(data, dict) else {}
         mode = config.get("mode", self.executor.mode)
 
@@ -1002,6 +1027,17 @@ class BattlegroundsAgent(AgentBase):
         if not legal_actions:
             raise RuntimeError(f"No legal actions in phase={state.phase!r}")
 
+        controller = self._active_controller if self.duplex_enabled else None
+        if self.policy_mode == "vision-only":
+            return await self._decide_and_act_vision_only(
+                client=client,
+                state=state,
+                match_id=match_id,
+                step_idx=step_idx,
+                legal_actions=legal_actions,
+                controller=controller,
+            )
+
         base_messages: list[dict[str, Any]] = build_prompt(
             state,
             legal_actions,
@@ -1014,7 +1050,6 @@ class BattlegroundsAgent(AgentBase):
             str(base_messages[1]["content"]) if len(base_messages) > 1 else ""
         )
         messages: list[dict[str, Any]] = base_messages
-        controller = self._active_controller if self.duplex_enabled else None
         visual_mode = (
             "hybrid" if (controller is not None or self.attach_frames) else "text"
         )
@@ -1167,6 +1202,223 @@ class BattlegroundsAgent(AgentBase):
             "chosen_action_id": chosen.action_id,
             "chosen_action_label": chosen.label,
             "action_probs": action_probs,
+            "combat_hp_delta": 0,
+            "latency_ms": latency_ms,
+            "policy_version": self.policy_version,
+        }
+        return outcome, chosen, turn_record
+
+    async def _decide_and_act_vision_only(
+        self,
+        *,
+        client: AsyncOpenAI,
+        state: BattlegroundsState,
+        match_id: str,
+        step_idx: int,
+        legal_actions: list[LegalAction],
+        controller: DuplexStreamController | None,
+    ) -> tuple[StepOutcome, LegalAction, dict[str, Any]]:
+        frame = None
+        if controller is not None:
+            buffered = await controller.ensure_latest_frame()
+            if buffered is not None:
+                frame = buffered.frame
+        if frame is None:
+            frame = await self.executor.capture_frame(width=640, height=360)
+        if frame is None:
+            raise RuntimeError("vision-only mode requires a captured screenshot frame")
+
+        diff_res = self._vision_diff_gate.evaluate(frame.jpeg_bytes)
+        frame_changed = diff_res.reason != "static"
+        user_text = build_vision_only_user_text(
+            self._vision_action_history,
+            frame_changed=frame_changed,
+            history_window=self.action_history_window,
+        )
+        messages = build_vision_only_prompt(
+            frame.data_url,
+            action_history=self._vision_action_history,
+            frame_changed=frame_changed,
+            history_window=self.action_history_window,
+        )
+
+        t0 = time.monotonic()
+        create_kwargs: dict[str, Any] = {
+            "model": self.model_name,
+            "messages": messages,
+            "max_tokens": self.max_output_tokens,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+        }
+        extra_body = sampling_extra_body(self.repetition_penalty)
+        if extra_body is not None:
+            create_kwargs["extra_body"] = extra_body
+        response = await client.chat.completions.create(**create_kwargs)
+        self.policy_response_ids.append(response.id)
+        latency_ms = (time.monotonic() - t0) * 1000.0
+
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        finish_reason = getattr(choice, "finish_reason", None)
+        truncated = finish_reason in ("length", "max_tokens")
+        parsed = parse_vision_action(content)
+        self._last_think = parsed.think_text
+        if controller is not None:
+            controller.last_think = parsed.think_text
+
+        end_turn_fallback = next(
+            (a for a in legal_actions if a.action_type == "END_TURN"),
+            legal_actions[0],
+        )
+        if parsed.valid and parsed.action is not None:
+            vis_action = parsed.action
+            invalid = False
+            matched_legal = match_vision_action_to_legal(
+                vis_action, legal_actions, phase=state.phase
+            )
+            if matched_legal is not None:
+                chosen = matched_legal
+            else:
+                mapped_type = (
+                    "DISCOVER"
+                    if vis_action.op == "PICK_HERO"
+                    else (
+                        vis_action.op
+                        if vis_action.op
+                        in (
+                            "BUY",
+                            "BUY_TIMEWARPED",
+                            "SELL",
+                            "PLAY",
+                            "REORDER",
+                            "UPGRADE",
+                            "REFRESH",
+                            "FREEZE",
+                            "HERO_POWER",
+                            "DISCOVER",
+                            "END_TURN",
+                        )
+                        else "END_TURN"
+                    )
+                )
+                chosen = LegalAction(
+                    action_id=-1,
+                    action_type=mapped_type,  # type: ignore[arg-type]
+                    label=vis_action.canonical_str(),
+                    params={"visual_action": vis_action.canonical_str()},
+                )
+            hist_token = vis_action.canonical_str()
+        else:
+            vis_action = VisualAction(op="END_TURN", label="END_TURN", raw="END_TURN")
+            chosen = end_turn_fallback
+            invalid = True
+            hist_token = "INVALID"
+
+        cmds = ground_vision_action(vis_action, self.executor.geometry)
+        if controller is not None:
+            async with controller.action_guard():
+                exec_res = await self.executor.execute_commands(
+                    cmds,
+                    label=vis_action.canonical_str(),
+                    pickup_drop=not vis_action.is_primitive,
+                )
+        else:
+            exec_res = await self.executor.execute_commands(
+                cmds,
+                label=vis_action.canonical_str(),
+                pickup_drop=not vis_action.is_primitive,
+            )
+
+        if self.action_history_window > 0:
+            self._vision_action_history.append(hist_token)
+            if len(self._vision_action_history) > self.action_history_window:
+                self._vision_action_history = self._vision_action_history[
+                    -self.action_history_window :
+                ]
+
+        overlay: dict[str, Any] | None = None
+        if controller is not None:
+            raw_overlay = exec_res.detail.get("normalized_overlay")
+            if isinstance(raw_overlay, dict):
+                overlay = dict(raw_overlay)
+                overlay["label"] = vis_action.canonical_str()
+                overlay["interrupted"] = bool(
+                    exec_res.interrupted or overlay.get("interrupted", False)
+                )
+            elif cmds:
+                overlay = normalize_overlay(
+                    cmds[-1],
+                    self.executor.geometry,
+                    label=vis_action.canonical_str(),
+                    interrupted=bool(exec_res.interrupted),
+                )
+            controller.last_overlay = overlay
+
+        board_snapshot = self._attach_duplex_snapshot(
+            state.snapshot(),
+            controller=controller,
+            visual_mode="visual",
+            overlay=overlay,
+            last_think=parsed.think_text,
+        )
+
+        unspent_gold = state.gold if vis_action.op == "END_TURN" else 0
+        if self.dataset_recorder is not None:
+            self.dataset_recorder.record_turn(
+                match_id=match_id,
+                turn=state.turn,
+                step_in_match=step_idx,
+                system_prompt=VISION_ONLY_SYSTEM_PROMPT,
+                user_prompt=user_text,
+                raw_response=content,
+                think_text=parsed.think_text,
+                action={
+                    **chosen.to_dict(),
+                    "visual_action": vis_action.canonical_str(),
+                    "policy_mode": "vision-only",
+                },
+                valid_action=not invalid,
+                phase=state.phase,
+                hero=state.hero,
+                board_state=state.snapshot(),
+                policy_version=self.policy_version,
+                adapter_path=self.adapter_path or None,
+                image_bytes=frame.jpeg_bytes,
+                response_id=response.id,
+            )
+
+        board_metrics = extract_board_metrics(state)
+        outcome = StepOutcome(
+            response_id=response.id,
+            turn=state.turn,
+            step_idx=step_idx,
+            action_type=chosen.action_type,
+            unspent_gold_at_end_turn=unspent_gold,
+            combat_hp_delta=0,
+            invalid_action=invalid,
+            truncated=truncated,
+            effective_hp=board_metrics["effective_hp"],
+            tavern_tier=board_metrics["tavern_tier"],
+            upgrade_cost=board_metrics["upgrade_cost"],
+            gold=board_metrics["gold"],
+            board_count=board_metrics["board_count"],
+            board_stats=board_metrics["board_stats"],
+            playable_hand_minions=board_metrics["playable_hand_minions"],
+            has_affordable_shop_buy=board_metrics["has_affordable_shop_buy"],
+            min_shop_cost=board_metrics["min_shop_cost"],
+            can_upgrade_tavern=board_metrics["can_upgrade_tavern"],
+        )
+        turn_record = {
+            "match_id": match_id,
+            "turn": state.turn,
+            "step_idx": step_idx,
+            "phase": state.phase,
+            "board_snapshot": board_snapshot,
+            "legal_actions": [a.to_dict() for a in legal_actions],
+            "think_text": parsed.think_text,
+            "chosen_action_id": chosen.action_id,
+            "chosen_action_label": vis_action.canonical_str(),
+            "action_probs": {},
             "combat_hp_delta": 0,
             "latency_ms": latency_ms,
             "policy_version": self.policy_version,

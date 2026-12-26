@@ -26,6 +26,7 @@ from skydive.duplex import (
 )
 from skydive.executor import create_executor
 from skydive.playbook import PlaybookStore
+from skydive.plugin import normalize_policy_mode
 from skydive.power_log import PowerLogTailer
 from skydive.reward import build_turn_group_ids
 from skydive.telemetry import (
@@ -342,7 +343,8 @@ async def run_online_rl(
 
     duplex_enabled = bool(getattr(args, "duplex", False))
     multimodal_train = bool(getattr(args, "multimodal_train", False))
-    attach_frames = multimodal_train
+    policy_mode = normalize_policy_mode(getattr(args, "policy_mode", "hybrid"))
+    attach_frames = multimodal_train or policy_mode == "vision-only"
     capture_hz = float(getattr(args, "capture_hz", 2.5))
     frame_diff_threshold = float(getattr(args, "frame_diff_threshold", 0.025))
     scene_cut_threshold = float(getattr(args, "scene_cut_threshold", 0.12))
@@ -377,9 +379,13 @@ async def run_online_rl(
                 capture_hz=capture_hz if duplex_enabled else 0.0,
                 multimodal_train=multimodal_train,
                 visual_mode=(
-                    ("hybrid" if attach_frames else "text")
-                    if duplex_enabled
-                    else "text"
+                    "visual"
+                    if policy_mode == "vision-only"
+                    else (
+                        ("hybrid" if attach_frames else "text")
+                        if duplex_enabled
+                        else "text"
+                    )
                 ),
                 stream=stream_telemetry,
             )
@@ -417,6 +423,7 @@ async def run_online_rl(
     attempt = 0
     summary: dict[str, Any] = {
         "mode": args.mode,
+        "policy_mode": policy_mode,
         "eval_only": eval_only,
         "ema_baseline": use_ema_baseline,
         "process_reward_weight": process_reward_weight,
@@ -644,6 +651,7 @@ async def run_online_rl(
             duplex_enabled=duplex_enabled,
             multimodal_train=multimodal_train,
             attach_frames=attach_frames,
+            policy_mode=policy_mode,
             capture_hz=capture_hz,
             frame_diff_threshold=frame_diff_threshold,
             scene_cut_threshold=scene_cut_threshold,
@@ -948,6 +956,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--mode", choices=("vm", "local", "dry-run"), default="dry-run")
+    parser.add_argument(
+        "--policy-mode",
+        choices=("hybrid", "vision-only"),
+        default="hybrid",
+        help=(
+            "Policy observation mode: 'hybrid' (Power.log text + screenshot) or "
+            "'vision-only' (screenshot + rolling recent actions, zero Power.log text)"
+        ),
+    )
     parser.add_argument(
         "--archon-url",
         "--base-url",
