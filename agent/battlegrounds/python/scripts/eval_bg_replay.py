@@ -318,6 +318,7 @@ async def evaluate_replay(
     workers: int = 8,
     max_output_tokens: int = 256,
     send_archon_headers: bool = True,
+    use_base_adapter: bool = False,
     thresholds: GateThresholds | None = None,
     policy_mode: PolicyMode = "hybrid",
 ) -> dict[str, Any]:
@@ -325,7 +326,11 @@ async def evaluate_replay(
     mode = normalize_policy_mode(policy_mode)
     sem = asyncio.Semaphore(max(1, workers))
 
-    policy_headers = archon_headers(record=False) if send_archon_headers else {}
+    policy_headers = (
+        archon_headers(base_model=use_base_adapter, record=False)
+        if send_archon_headers
+        else {}
+    )
     ui_headers = (
         archon_headers(base_model=True, record=False) if send_archon_headers else {}
     )
@@ -546,6 +551,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--max-output-tokens", type=int, default=256)
     parser.add_argument(
+        "--use-base-adapter",
+        action="store_true",
+        default=False,
+        help="Send x-archon-adapter: base to evaluate raw base weights without LoRA",
+    )
+    parser.add_argument(
         "--no-archon-headers",
         action="store_true",
         default=False,
@@ -604,6 +615,7 @@ async def _run_async(args: argparse.Namespace) -> dict[str, Any]:
             workers=args.workers,
             max_output_tokens=args.max_output_tokens,
             send_archon_headers=not args.no_archon_headers,
+            use_base_adapter=args.use_base_adapter,
             thresholds=thresholds,
             policy_mode=args.policy_mode,
         )

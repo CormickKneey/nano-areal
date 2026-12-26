@@ -194,6 +194,8 @@ def test_eval_bg_replay_vision_only_mode(tmp_path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         assert find_power_log_leakage(body["messages"]) == []
+        assert request.headers.get("x-archon-adapter") == "base"
+        assert request.headers.get("x-archon-record") == "0"
         return httpx.Response(
             200,
             json={
@@ -228,6 +230,7 @@ def test_eval_bg_replay_vision_only_mode(tmp_path) -> None:
                 client=client,
                 model="qwen3-vl-8b",
                 policy_mode="vision-only",
+                use_base_adapter=True,
             )
         finally:
             await client.close()
