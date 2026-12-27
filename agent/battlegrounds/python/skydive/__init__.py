@@ -93,7 +93,26 @@ from skydive.executor import (
     normalized_to_pixel,
     project_reference_coords,
 )
+from skydive.games import HearthstoneBGPlugin, HearthstoneBGRewardOracle
+from skydive.harness import FullDuplexHarness, VisualDiffSample, VisualFramePacer
 from skydive.playbook import PlaybookRule, PlaybookStore
+from skydive.plugin import (
+    PRIMITIVE_VISUAL_OPS,
+    VALID_POLICY_MODES,
+    EpisodeOutcome,
+    GamePlugin,
+    ParsedAction,
+    PolicyMode,
+    RewardOracle,
+    StepFeedback,
+    TelemetrySink,
+    TrajectoryStep,
+    VisualAction,
+    VisualObservation,
+    ground_primitive_action,
+    normalize_policy_mode,
+    parse_primitive_visual_action,
+)
 from skydive.power_log import (
     DEFAULT_POWER_LOG_DIRS,
     BattlegroundsState,
@@ -153,6 +172,17 @@ from skydive.telemetry import (
     normalize_telemetry_algorithm,
     read_live_stream_url,
     validate_live_stream_url,
+)
+from skydive.vision_policy import (
+    POWER_LOG_LEAK_MARKERS,
+    VISION_ONLY_SYSTEM_PROMPT,
+    build_vision_only_prompt,
+    build_vision_only_user_text,
+    find_power_log_leakage,
+    ground_vision_action,
+    legal_action_to_vision_action,
+    match_vision_action_to_legal,
+    parse_vision_action,
 )
 
 __all__ = [
@@ -295,5 +325,34 @@ __all__ = [
     "turn_bucket",
     "ui_action_to_overlay",
     "validate_bilibili_room_id",
+    "POWER_LOG_LEAK_MARKERS",
+    "PRIMITIVE_VISUAL_OPS",
+    "VALID_POLICY_MODES",
+    "VISION_ONLY_SYSTEM_PROMPT",
+    "EpisodeOutcome",
+    "FullDuplexHarness",
+    "GamePlugin",
+    "HearthstoneBGPlugin",
+    "HearthstoneBGRewardOracle",
+    "ParsedAction",
+    "PolicyMode",
+    "RewardOracle",
+    "StepFeedback",
+    "TelemetrySink",
+    "TrajectoryStep",
+    "VisualAction",
+    "VisualDiffSample",
+    "VisualFramePacer",
+    "VisualObservation",
+    "build_vision_only_prompt",
+    "build_vision_only_user_text",
+    "find_power_log_leakage",
+    "ground_primitive_action",
+    "ground_vision_action",
+    "legal_action_to_vision_action",
+    "match_vision_action_to_legal",
+    "normalize_policy_mode",
+    "parse_primitive_visual_action",
+    "parse_vision_action",
     "validate_live_stream_url",
 ]

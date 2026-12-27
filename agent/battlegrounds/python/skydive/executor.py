@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,13 +44,14 @@ class Point:
 
 @dataclass(frozen=True)
 class ExecutorCommand:
-    kind: Literal["click", "drag"]
+    kind: Literal["click", "drag", "key"]
     x1: float
     y1: float
     x2: float | None = None
     y2: float | None = None
     duration_ms: int = 240
     description: str = ""
+    key: str | None = None
 
 
 @dataclass
@@ -148,7 +149,7 @@ def _build_normalized_box(
 
 
 def normalize_overlay_coords(
-    kind: Literal["click", "drag"],
+    kind: Literal["click", "drag", "key"],
     x1: float,
     y1: float,
     x2: float | None,
@@ -851,6 +852,101 @@ class BaseExecutor(ABC):
             commands=commands,
             detail=detail,
             interrupted=bool(last_result.interrupted if last_result else False),
+        )
+
+    async def execute_commands(
+        self,
+        commands: Sequence[ExecutorCommand],
+        *,
+        label: str = "",
+        pickup_drop: bool = False,
+    ) -> ExecutionResult:
+        t0 = time.monotonic()
+        cmd_list = list(commands)
+        if not cmd_list:
+            return ExecutionResult(
+                ok=True,
+                mode=self.mode,
+                latency_ms=0.0,
+                commands=[],
+                detail={},
+                interrupted=False,
+            )
+        last_result: ExecutionResult | None = None
+        for cmd in cmd_list:
+            if cmd.kind == "click":
+                last_result = await self.click(cmd.x1, cmd.y1)
+            elif cmd.kind == "key":
+                last_result = await self.press_key(str(cmd.key or ""))
+            elif pickup_drop and self.click_pickup_drop:
+                assert cmd.x2 is not None and cmd.y2 is not None
+                pick_res = await self.click(cmd.x1, cmd.y1)
+                if not pick_res.ok:
+                    return ExecutionResult(
+                        ok=False,
+                        mode=self.mode,
+                        latency_ms=(time.monotonic() - t0) * 1000.0,
+                        commands=cmd_list,
+                        detail=pick_res.detail,
+                        error=pick_res.error,
+                        interrupted=pick_res.interrupted,
+                    )
+                if self.pickup_drop_delay_s > 0:
+                    await asyncio.sleep(self.pickup_drop_delay_s)
+                last_result = await self.click(cmd.x2, cmd.y2)
+                if last_result.ok:
+                    last_result.detail = {
+                        **last_result.detail,
+                        "pickup_drop": True,
+                        "normalized_overlay": normalize_overlay(
+                            cmd,
+                            self.geometry,
+                            label=label or cmd.description,
+                            interrupted=bool(
+                                pick_res.interrupted or last_result.interrupted
+                            ),
+                        ),
+                    }
+            else:
+                assert cmd.x2 is not None and cmd.y2 is not None
+                last_result = await self.drag(
+                    cmd.x1, cmd.y1, cmd.x2, cmd.y2, duration_ms=cmd.duration_ms
+                )
+            if not last_result.ok:
+                return ExecutionResult(
+                    ok=False,
+                    mode=self.mode,
+                    latency_ms=(time.monotonic() - t0) * 1000.0,
+                    commands=cmd_list,
+                    detail=last_result.detail,
+                    error=last_result.error,
+                    interrupted=last_result.interrupted,
+                )
+        detail = dict(last_result.detail) if last_result else {}
+        if cmd_list and "normalized_overlay" not in detail:
+            detail["normalized_overlay"] = normalize_overlay(
+                cmd_list[-1],
+                self.geometry,
+                label=label or cmd_list[-1].description,
+                interrupted=bool(last_result.interrupted if last_result else False),
+            )
+        return ExecutionResult(
+            ok=True,
+            mode=self.mode,
+            latency_ms=(time.monotonic() - t0) * 1000.0,
+            commands=cmd_list,
+            detail=detail,
+            interrupted=bool(last_result.interrupted if last_result else False),
+        )
+
+    async def press_key(self, key: str) -> ExecutionResult:
+        cmd = ExecutorCommand("key", 0.0, 0.0, description=f"KEY({key})", key=key)
+        return ExecutionResult(
+            ok=False,
+            mode=self.mode,
+            latency_ms=0.0,
+            commands=[cmd],
+            error=f"press_key({key!r}) not supported by {self.mode} executor",
         )
 
     @abstractmethod
@@ -1714,6 +1810,29 @@ class DryRunExecutor(BaseExecutor):
                     "normalized_overlay": normalize_overlay(
                         cmd, self.geometry, interrupted=interrupted
                     ),
+                },
+                interrupted=interrupted,
+            )
+        finally:
+            self._action_active = False
+
+    async def press_key(self, key: str) -> ExecutionResult:
+        t0 = time.monotonic()
+        self._cancel_event.clear()
+        self._action_active = True
+        cmd = ExecutorCommand("key", 0.0, 0.0, description=f"KEY({key})", key=key)
+        try:
+            self.history.append(cmd)
+            interrupted = await self._run_simulated_delay()
+            return ExecutionResult(
+                ok=True,
+                mode=self.mode,
+                latency_ms=max(0.1, (time.monotonic() - t0) * 1000.0),
+                commands=[cmd],
+                detail={
+                    "simulated": True,
+                    "key": key,
+                    "interrupted": interrupted,
                 },
                 interrupted=interrupted,
             )
