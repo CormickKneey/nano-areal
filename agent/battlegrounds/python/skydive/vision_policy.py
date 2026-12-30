@@ -176,7 +176,10 @@ def _extract_think(text: str, *, fallback_label: str) -> str:
 
 
 def _parse_int_arg(tok: str) -> int | None:
-    m = _INT_RE.match(tok)
+    cleaned = tok.strip().strip("[]").upper()
+    if len(cleaned) >= 2 and cleaned[0] in ("S", "B", "H", "D", "C"):
+        cleaned = cleaned[1:]
+    m = _INT_RE.match(cleaned)
     if not m:
         return None
     return int(m.group(1))

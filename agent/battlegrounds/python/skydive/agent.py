@@ -1354,13 +1354,22 @@ class BattlegroundsAgent(AgentBase):
                         ),
                     }
                 )
-                if len(self._jepa_online_buffer) >= 4:
-                    batch = self._jepa_online_buffer[:4]
-                    self._jepa_online_buffer = self._jepa_online_buffer[4:]
-                    t_res = await self.jepa_client.jepa_train_step(batch)
-                    self.jepa_train_steps += 1
-                    meta["train_step"] = int(t_res.get("step", self.jepa_train_steps))
-                    meta["train_loss"] = round(float(t_res.get("total_loss", 0.0)), 4)
+                if len(self._jepa_online_buffer) >= 16:
+                    batch = self._jepa_online_buffer[:16]
+                    has_pos = any(bool(item.get("state_changed")) for item in batch)
+                    has_neg = any(not bool(item.get("state_changed")) for item in batch)
+                    if has_pos and has_neg:
+                        self._jepa_online_buffer = self._jepa_online_buffer[16:]
+                        t_res = await self.jepa_client.jepa_train_step(batch)
+                        self.jepa_train_steps += 1
+                        meta["train_step"] = int(
+                            t_res.get("step", self.jepa_train_steps)
+                        )
+                        meta["train_loss"] = round(
+                            float(t_res.get("total_loss", 0.0)), 4
+                        )
+                    elif len(self._jepa_online_buffer) > 48:
+                        self._jepa_online_buffer = self._jepa_online_buffer[-32:]
 
             cand_actions: list[VisualAction] = [vis_action]
             seen_labels = {vis_action.canonical_str()}

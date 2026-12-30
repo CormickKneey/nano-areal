@@ -364,6 +364,20 @@ def test_dual_vision_plugin_and_action_aliases():
     assert parsed_roll.valid and parsed_roll.action is not None
     assert parsed_roll.action.op == "REFRESH"
 
+    parsed_som_buy = parse_vision_action("<action>BUY(S2)</action>")
+    assert parsed_som_buy.valid and parsed_som_buy.action is not None
+    assert parsed_som_buy.action.op == "BUY" and parsed_som_buy.action.args == (2,)
+
+    parsed_som_play = parse_vision_action("<action>PLAY([H0], [B1])</action>")
+    assert parsed_som_play.valid and parsed_som_play.action is not None
+    assert parsed_som_play.action.op == "PLAY"
+    assert parsed_som_play.action.args == (0, 1)
+
+    parsed_som_hero = parse_vision_action("<action>PICK_HERO(C3)</action>")
+    assert parsed_som_hero.valid and parsed_som_hero.action is not None
+    assert parsed_som_hero.action.op == "PICK_HERO"
+    assert parsed_som_hero.action.args == (3,)
+
     plugin = HearthstoneBGPlugin()
     jpeg = _to_jpeg(_make_synthetic_recruit_frame(shop_n=4, board_n=2, hand_n=2))
     obs = VisualObservation(
