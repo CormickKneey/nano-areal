@@ -713,7 +713,7 @@ def classify_visual_phase(
         return "DISCOVER"
     if _is_game_over_visual(arr_f):
         return "GAME_OVER"
-    return "COMBAT"
+    return "UNKNOWN"
 
 
 def _row_foreground_profile(
