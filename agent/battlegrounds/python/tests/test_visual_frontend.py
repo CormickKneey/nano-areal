@@ -24,6 +24,7 @@ from skydive.plugin import (
 )
 from skydive.vision_policy import find_power_log_leakage, parse_vision_action
 from skydive.visual_frontend import (
+    DUAL_VISION_SYSTEM_PROMPT,
     VISUAL_FRONTEND_HEIGHT,
     VISUAL_FRONTEND_WIDTH,
     VISUAL_STATE_DIM,
@@ -33,6 +34,7 @@ from skydive.visual_frontend import (
     build_dual_vision_prompt,
     build_hud_composite_strip,
     detect_som_slots,
+    extract_leaderboard_rank,
     extract_visual_hud,
     render_som_overlay,
     resolve_som_action,
@@ -616,3 +618,321 @@ def test_dual_vision_live_zero_powerlog_and_jepa_rerank():
     assert ex.executed_labels == ["UPGRADE"]
     assert agent.last_match_summary is not None
     assert agent.last_match_summary.step_state_changed == [True]
+
+
+def _paint_leaderboard_sidebar(arr: np.ndarray, player_rank: int) -> np.ndarray:
+    img = Image.fromarray(arr.copy(), mode="RGB")
+    draw = ImageDraw.Draw(img)
+    w, h = img.size
+    y_centers = [0.205 + i * 0.0875 for i in range(8)]
+    for idx, yc in enumerate(y_centers, start=1):
+        x0, x1 = int(0.090 * w), int(0.140 * w)
+        y0, y1 = int((yc - 0.028) * h), int((yc + 0.028) * h)
+        border = (20, 145, 215) if idx == player_rank else (185, 32, 32)
+        draw.rectangle([x0, y0, x1, y1], fill=(80, 75, 70), outline=border, width=5)
+    return np.asarray(img, dtype=np.uint8)
+
+
+def test_leaderboard_rank_and_pure_vision_placement_fallback():
+    base = _make_synthetic_recruit_frame(shop_n=4, board_n=2, hand_n=1, gold_cur=5)
+    for expected_rank in (1, 4, 7, 8):
+        framed = _paint_leaderboard_sidebar(base, expected_rank)
+        assert extract_leaderboard_rank(framed) == expected_rank
+        hud = extract_visual_hud(framed, enable_ocr=False)
+        assert hud.leaderboard_rank == expected_rank
+
+    oracle = VisualRewardOracle(
+        gamma=0.95, process_reward_weight=0.35, enable_ocr=False
+    )
+    rewards, infos = oracle.compute_visual_rewards(
+        [VisualHudState(phase="RECRUIT", gold_cur=5, gold_max=5, leaderboard_rank=7)],
+        [VisualAction(op="BUY", args=(0,))],
+        ["r-place"],
+        placement=7,
+    )
+    assert infos["r-place"]["terminal_reward"] != 0.0
+    assert rewards["r-place"] < 0.0
+
+
+def test_dual_vision_prompt_enforces_think_and_action_format():
+    assert "<think>" in DUAL_VISION_SYSTEM_PROMPT
+    assert "</think>" in DUAL_VISION_SYSTEM_PROMPT
+    assert "Example:" in DUAL_VISION_SYSTEM_PROMPT
+
+    frame = _make_synthetic_recruit_frame(
+        shop_n=3, board_n=1, hand_n=4, gold_cur=0, gold_max=9, tier=2
+    )
+    fe = VisualFrontend(enable_ocr=False)
+    out = fe.process_frame(frame)
+    msgs = build_dual_vision_prompt(
+        out.data_url,
+        som=out.som,
+        hud=out.hud,
+        action_history=["BUY(0)"],
+        frame_changed=False,
+    )
+    assert find_power_log_leakage(msgs) == []
+    user_txt = msgs[1]["content"][1]["text"]
+    assert "Visual HUD:" in user_txt
+    assert "coins=0/9" in user_txt
+    assert "Affordability:" in user_txt
+    assert "<think>...</think>" in user_txt
+
+
+def test_dual_vision_gold_zero_affordability_mask_reranks_buy_to_play():
+    zero_gold_a = _to_jpeg(
+        _paint_leaderboard_sidebar(
+            _make_synthetic_recruit_frame(
+                shop_n=3, board_n=1, hand_n=4, gold_cur=0, gold_max=9, tier=2
+            ),
+            player_rank=5,
+        )
+    )
+    zero_gold_b = _to_jpeg(
+        _paint_leaderboard_sidebar(
+            _make_synthetic_recruit_frame(
+                shop_n=3, board_n=2, hand_n=3, gold_cur=0, gold_max=9, tier=2
+            ),
+            player_rank=5,
+        )
+    )
+
+    class ZeroGoldExecutor(DryRunExecutor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seq = [zero_gold_a, zero_gold_a, zero_gold_b]
+            self.idx = 0
+            self.executed_labels: list[str] = []
+
+        async def capture_frame(
+            self, width: int = 640, height: int = 360, quality: int = 70
+        ) -> CapturedFrame:
+            raw = self.seq[min(self.idx, len(self.seq) - 1)]
+            self.idx += 1
+            return CapturedFrame(
+                jpeg_bytes=raw, width=width, height=height, timestamp=float(self.idx)
+            )
+
+        async def execute_commands(
+            self, commands, *, label: str = "", pickup_drop: bool = True
+        ) -> ExecutionResult:
+            self.executed_labels.append(label)
+            return ExecutionResult(ok=True, mode="vm")
+
+    seen_candidates: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "resp-z0",
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": "test-vlm",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": (
+                                    "<think>try buy</think>\n<action>BUY(0)</action>"
+                                ),
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/v1/jepa/encode":
+            return httpx.Response(
+                200,
+                json={
+                    "latent": [0.1] * 8,
+                    "vision_features": [0.1] * 16,
+                    "latency_ms": 1.0,
+                },
+            )
+        if request.url.path == "/v1/jepa/score":
+            body = json.loads(request.content)
+            cands = body["candidates"]
+            seen_candidates.append([c.get("label", "") for c in cands])
+            ranked = [
+                {
+                    "candidate_index": i,
+                    "label": c.get("label", ""),
+                    "state_changed_prob": 0.85 if c.get("op") == "PLAY" else 0.70,
+                    "score": 0.85 if c.get("op") == "PLAY" else 0.70,
+                }
+                for i, c in enumerate(cands)
+            ]
+            ranked.sort(key=lambda r: r["score"], reverse=True)
+            return httpx.Response(200, json={"ranked": ranked, "latency_ms": 1.2})
+        return httpx.Response(200, json={"step": 1, "total_loss": 0.2})
+
+    async def _run():
+        ex = ZeroGoldExecutor()
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://test.local"
+        ) as http:
+            archon = ArchonClient("http://test.local", http_client=http)
+            agent = BattlegroundsAgent(
+                executor=ex,
+                tailer=None,
+                policy_mode="dual-vision",
+                action_settle_s=0.01,
+                max_total_steps=1,
+                duplex_enabled=False,
+                visual_ui_grounding=False,
+                jepa_client=archon,
+                jepa_causal_filter=True,
+                jepa_online_train=False,
+            )
+            rewards = await agent.run(
+                {"mode": "vm", "match_id": "vis-zero-gold"},
+                base_url="http://test.local/v1",
+                api_key="test-key",
+                http_client=http,
+            )
+            return agent, ex, rewards
+
+    agent, ex, _rewards = asyncio.run(_run())
+    assert agent.jepa_causal_reranks == 1
+    assert ex.executed_labels and ex.executed_labels[0].startswith("PLAY(")
+    assert seen_candidates
+    assert all(
+        not lbl.startswith("BUY(") and lbl not in ("REFRESH", "UPGRADE")
+        for lbl in seen_candidates[0][1:]
+    )
+
+
+def test_dual_vision_online_jepa_balanced_replay_fires_train_step():
+    f_a = _to_jpeg(
+        _make_synthetic_recruit_frame(shop_n=4, board_n=2, hand_n=2, gold_cur=6)
+    )
+    f_b = _to_jpeg(
+        _make_synthetic_recruit_frame(shop_n=3, board_n=3, hand_n=1, gold_cur=3)
+    )
+
+    class AlternatingExecutor(DryRunExecutor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        async def capture_frame(
+            self, width: int = 640, height: int = 360, quality: int = 70
+        ) -> CapturedFrame:
+            self.calls += 1
+            raw = f_a if (self.calls % 3 != 0) else f_b
+            return CapturedFrame(
+                jpeg_bytes=raw, width=width, height=height, timestamp=float(self.calls)
+            )
+
+        async def execute_commands(
+            self, commands, *, label: str = "", pickup_drop: bool = True
+        ) -> ExecutionResult:
+            return ExecutionResult(ok=True, mode="vm")
+
+    train_batches: list[list[dict]] = []
+    chat_n = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            chat_n["n"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"resp-rb-{chat_n['n']}",
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": "test-vlm",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": (
+                                    "<think>play hand</think>\n<action>PLAY(0)</action>"
+                                ),
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/v1/jepa/encode":
+            return httpx.Response(
+                200,
+                json={
+                    "latent": [0.1] * 8,
+                    "vision_features": [0.1] * 16,
+                    "latency_ms": 1.0,
+                },
+            )
+        if request.url.path == "/v1/jepa/score":
+            body = json.loads(request.content)
+            ranked = [
+                {
+                    "candidate_index": i,
+                    "label": c.get("label", ""),
+                    "state_changed_prob": 0.75,
+                    "score": 0.75,
+                }
+                for i, c in enumerate(body["candidates"])
+            ]
+            return httpx.Response(200, json={"ranked": ranked, "latency_ms": 1.0})
+        if request.url.path == "/v1/jepa/train_step":
+            body = json.loads(request.content)
+            train_batches.append(body["transitions"])
+            return httpx.Response(
+                200,
+                json={
+                    "step": len(train_batches),
+                    "total_loss": 1.25,
+                    "causal_bce": 0.42,
+                    "latent_std_min": 0.31,
+                },
+            )
+        return httpx.Response(404)
+
+    async def _run():
+        ex = AlternatingExecutor()
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://test.local"
+        ) as http:
+            archon = ArchonClient("http://test.local", http_client=http)
+            agent = BattlegroundsAgent(
+                executor=ex,
+                tailer=None,
+                policy_mode="dual-vision",
+                action_settle_s=0.005,
+                max_total_steps=11,
+                max_steps_per_turn=20,
+                duplex_enabled=False,
+                visual_ui_grounding=False,
+                jepa_client=archon,
+                jepa_causal_filter=True,
+                jepa_online_train=True,
+            )
+            await agent.run(
+                {"mode": "vm", "match_id": "vis-rb-1"},
+                base_url="http://test.local/v1",
+                api_key="test-key",
+                http_client=http,
+            )
+            await agent.run(
+                {"mode": "vm", "match_id": "vis-rb-2"},
+                base_url="http://test.local/v1",
+                api_key="test-key",
+                http_client=http,
+            )
+            return agent
+
+    agent = asyncio.run(_run())
+    assert agent.jepa_train_steps >= 1
+    assert len(train_batches) >= 1
+    b0 = train_batches[0]
+    assert len(b0) == 16
+    n_pos = sum(1 for item in b0 if item["state_changed"])
+    n_neg = len(b0) - n_pos
+    assert n_pos >= 4 and n_neg >= 4

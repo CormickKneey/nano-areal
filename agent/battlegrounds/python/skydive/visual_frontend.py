@@ -96,6 +96,9 @@ DUAL_VISION_SYSTEM_PROMPT = (
     "interactive slot: [S0]..[S6] for tavern shop offers, [B0]..[B6] for your "
     "board minions, [H0]..[H9] for cards in hand, [D0]..[D2] for Discover picks, "
     "[C0]..[C3] for Hero choices, and [UPG]/[ROLL]/[FRZ]/[HP]/[END] for controls. "
+    "Strategy: level up regularly on curve, spend coins efficiently, play "
+    "minions from hand onto the board when coins are low or empty, and never "
+    "BUY when 0 coins remain. "
     "Choose the single best visual action referencing only visible SoM indices. "
     "Allowed actions inside <action>...</action>:\n"
     "- PICK_HERO(i): pick hero [Ci] during hero selection\n"
@@ -106,9 +109,14 @@ DUAL_VISION_SYSTEM_PROMPT = (
     "- DISCOVER(i): pick discover choice [Di]\n"
     "- UPGRADE / REFRESH / FREEZE / HERO_POWER / END_TURN\n"
     "- CLICK(x, y) / DRAG(x1, y1, x2, y2) / WAIT\n"
-    "Respond strictly as:\n"
-    "<think>1-2 concise sentences grounded in visible SoM tags</think>\n"
-    "<action>OP</action>"
+    "Always include brief visual reasoning in <think>...</think> before "
+    "<action>OP</action>. Respond strictly in this format:\n"
+    "<think>concise visual reasoning (1-2 sentences)</think>\n"
+    "<action>OP</action>\n\n"
+    "Example:\n"
+    "<think>3 coins visible with [S0]..[S2] in the tavern and empty board; "
+    "buying [S0] builds strong early tempo.</think>\n"
+    "<action>BUY(0)</action>"
 )
 
 _GOLD_SLASH_RE = re.compile(r"(\d{1,2})\s*[/|\\:Il;.,-]\s*(\d{1,2})")
@@ -477,6 +485,7 @@ class VisualHudState:
     timer_rope_active: bool = False
     placement: int | None = None
     mmr: int | None = None
+    leaderboard_rank: int | None = None
     latency_ms: float = 0.0
 
     def effective_hp(self) -> int | None:
@@ -493,9 +502,10 @@ class VisualHudState:
         tier = float(self.tavern_tier) / 6.0 if self.tavern_tier is not None else 0.0
         upg = float(self.upgrade_cost) / 12.0 if self.upgrade_cost is not None else 0.0
         rope = 1.0 if self.timer_rope_active else 0.0
-        place = (
-            (9.0 - float(self.placement)) / 8.0 if self.placement is not None else 0.0
+        rank_val = (
+            self.placement if self.placement is not None else self.leaderboard_rank
         )
+        place = (9.0 - float(rank_val)) / 8.0 if rank_val is not None else 0.0
         mmr = float(self.mmr) / 10000.0 if self.mmr is not None else 0.0
         counts = [
             float(self.shop_count) / 7.0,
@@ -526,6 +536,7 @@ class VisualHudState:
             "timer_rope_active": self.timer_rope_active,
             "placement": self.placement,
             "mmr": self.mmr,
+            "leaderboard_rank": self.leaderboard_rank,
             "latency_ms": round(float(self.latency_ms), 3),
         }
 
@@ -1528,6 +1539,46 @@ def _ocr_gold_from_results(
     return None, None
 
 
+def extract_leaderboard_rank(image_rgb: np.ndarray | bytes) -> int | None:
+    arr = decode_rgb_frame(image_rgb)
+    arr_f = arr.astype(np.float32)
+    h, w, _ = arr_f.shape
+    if h < 120 or w < 200:
+        return None
+    strip = arr_f[:, int(0.088 * w) : int(0.145 * w), :]
+    if strip.size == 0:
+        return None
+    r, g, b = strip[..., 0], strip[..., 1], strip[..., 2]
+    blue_bezel = (b > 82.0) & (g > 52.0) & (r < 72.0) & ((b - r) > 36.0)
+    red_bezel = (r > 115.0) & (g < 72.0) & (b < 72.0) & ((r - b) > 55.0)
+    y_centers = [0.205 + i * 0.0875 for i in range(8)]
+    scores: list[tuple[float, int, float, float]] = []
+    red_slots = 0
+    for idx, yc in enumerate(y_centers, start=1):
+        y0 = max(0, int((yc - 0.030) * h))
+        y1 = min(h, int((yc + 0.030) * h))
+        if y1 - y0 < 6:
+            return None
+        tb = blue_bezel[y0:y1, :].copy()
+        rb = red_bezel[y0:y1, :].copy()
+        ph, pw = tb.shape
+        tb[int(ph * 0.18) : int(ph * 0.82), int(pw * 0.22) : int(pw * 0.78)] = False
+        rb[int(ph * 0.18) : int(ph * 0.82), int(pw * 0.22) : int(pw * 0.78)] = False
+        t_v = float(tb.mean())
+        r_v = float(rb.mean())
+        if r_v >= 0.020:
+            red_slots += 1
+        scores.append((t_v - 0.65 * r_v, idx, t_v, r_v))
+    if red_slots < 3:
+        return None
+    scores.sort(reverse=True)
+    best_s, best_rank, best_t, _best_r = scores[0]
+    sec_s = scores[1][0]
+    if best_t >= 0.015 and best_s > 0.005 and (best_s - sec_s) >= 0.010:
+        return best_rank
+    return None
+
+
 def extract_visual_hud(
     image_rgb: np.ndarray | bytes,
     *,
@@ -1551,7 +1602,11 @@ def extract_visual_hud(
     upgrade_cost: int | None = None
     placement: int | None = None
     mmr: int | None = None
+    leaderboard_rank: int | None = None
     timer_rope_active = False
+
+    if phase in ("RECRUIT", "COMBAT", "DISCOVER", "GAME_OVER"):
+        leaderboard_rank = extract_leaderboard_rank(arr)
 
     if phase in ("RECRUIT", "COMBAT", "DISCOVER"):
         gold_cur, gold_max = _extract_gold_from_coins(arr_f)
@@ -1623,7 +1678,13 @@ def extract_visual_hud(
                                 break
 
     elif phase == "GAME_OVER" and enable_ocr:
-        center = Image.fromarray(_roi_slice(arr, 0.25, 0.15, 0.75, 0.65), mode="RGB")
+        raw_center = Image.fromarray(
+            _roi_slice(arr, 0.24, 0.14, 0.76, 0.68), mode="RGB"
+        )
+        center = raw_center.resize(
+            (raw_center.width * 2, raw_center.height * 2),
+            Image.Resampling.BICUBIC,
+        )
         if ocr_fn is not None:
             res = ocr_fn(center)
             if res:
@@ -1634,10 +1695,14 @@ def extract_visual_hud(
                 placement = extract_placement_from_text(
                     " ".join(t for _, _, _, t in stream_res)
                 )
-            else:
+            if placement is None:
                 res = _ocr_pil_image_macos_vision(center)
                 if res:
                     placement = extract_placement_from_text(" ".join(t for t, _ in res))
+        if placement is None and leaderboard_rank is not None:
+            placement = leaderboard_rank
+    elif phase == "GAME_OVER" and leaderboard_rank is not None:
+        placement = leaderboard_rank
 
     elif phase == "BG_LOBBY" and enable_ocr:
         jpeg = raw_bytes if raw_bytes is not None else _encode_jpeg(arr)
@@ -1672,6 +1737,7 @@ def extract_visual_hud(
         timer_rope_active=timer_rope_active,
         placement=placement,
         mmr=mmr,
+        leaderboard_rank=leaderboard_rank,
         latency_ms=dt_ms,
     )
 
@@ -1690,6 +1756,7 @@ def build_dual_vision_prompt(
     frame_ref: str,
     *,
     som: SomDetectionResult | None = None,
+    hud: VisualHudState | None = None,
     action_history: Sequence[str] = (),
     frame_changed: bool | None = None,
     history_window: int = 6,
@@ -1702,10 +1769,38 @@ def build_dual_vision_prompt(
     lines = ["Recent actions: " + (" -> ".join(recent) if recent else "none")]
     if frame_changed is not None:
         lines.append(f"Previous frame changed: {'yes' if frame_changed else 'no'}")
+    if hud is not None:
+        hud_parts = [f"phase={hud.phase}"]
+        if hud.gold_cur is not None or hud.gold_max is not None:
+            g_c = "?" if hud.gold_cur is None else str(hud.gold_cur)
+            g_m = "?" if hud.gold_max is None else str(hud.gold_max)
+            hud_parts.append(f"coins={g_c}/{g_m}")
+        if hud.hp_cur is not None:
+            arm_s = f"+{hud.armor_cur}" if hud.armor_cur else ""
+            hud_parts.append(f"health={hud.hp_cur}{arm_s}")
+        if hud.tavern_tier is not None:
+            hud_parts.append(f"level={hud.tavern_tier}")
+        if hud.upgrade_cost is not None:
+            hud_parts.append(f"level_cost={hud.upgrade_cost}")
+        if hud.leaderboard_rank is not None:
+            hud_parts.append(f"rank=#{hud.leaderboard_rank}")
+        lines.append("Visual HUD: " + " | ".join(hud_parts))
+        if hud.gold_cur == 0 and hud.phase == "RECRUIT":
+            if hud.hand_count > 0:
+                lines.append(
+                    "Affordability: 0 coins left; BUY/REFRESH/UPGRADE will fail. "
+                    "Play cards from hand ([H0]..) or END_TURN."
+                )
+            else:
+                lines.append(
+                    "Affordability: 0 coins left; BUY/REFRESH/UPGRADE will fail. "
+                    "Use HERO_POWER, FREEZE, REORDER, or END_TURN."
+                )
     if som is not None:
         lines.append(f"Detected marks: {som.summary_text()}")
     lines.append(
-        "Inspect the SoM-annotated 960x540 screenshot and pick the next action."
+        "Inspect the SoM-annotated screenshot, explain your reasoning briefly in "
+        "<think>...</think>, and output <action>OP</action>."
     )
     user_text = "\n".join(lines)
     if image_format == "dataset":

@@ -168,6 +168,10 @@ impl<B: Backend> JepaTrainer<B> {
         self.steps
     }
 
+    pub fn set_steps(&mut self, steps: u64) {
+        self.steps = steps;
+    }
+
     pub fn train_step(&mut self, batch: &[JepaTransition]) -> Result<JepaStepMetrics> {
         if batch.is_empty() {
             return Err(Error::invalid("train_step requires a non-empty batch"));

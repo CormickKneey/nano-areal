@@ -570,6 +570,9 @@ class BattlegroundsAgent(AgentBase):
         self.jepa_online_train = bool(jepa_online_train)
         self._jepa_prev_step: dict[str, Any] | None = None
         self._jepa_online_buffer: list[dict[str, Any]] = []
+        self._jepa_online_pos: list[dict[str, Any]] = []
+        self._jepa_online_neg: list[dict[str, Any]] = []
+        self._jepa_transitions_since_train: int = 0
         self.jepa_score_calls: int = 0
         self.jepa_causal_reranks: int = 0
         self.jepa_train_steps: int = 0
@@ -1282,6 +1285,81 @@ class BattlegroundsAgent(AgentBase):
             "label": action.canonical_str(),
         }
 
+    @staticmethod
+    def _is_visual_action_feasible(
+        action: VisualAction,
+        som: SomDetectionResult,
+        hud: VisualHudState,
+    ) -> tuple[bool, str]:
+        op = action.op.upper()
+        if op == "BUY":
+            if not som.shop or (action.args and int(action.args[0]) >= len(som.shop)):
+                return False, "empty_shop_slot"
+            if hud.gold_cur is not None and hud.gold_cur < 3:
+                return False, f"coins={hud.gold_cur}<3"
+        elif op == "BUY_TIMEWARPED":
+            if not som.shop or (action.args and int(action.args[0]) >= len(som.shop)):
+                return False, "empty_shop_slot"
+        elif op == "REFRESH":
+            if hud.gold_cur is not None and hud.gold_cur < 1:
+                return False, "coins=0<1"
+        elif op == "UPGRADE":
+            if (
+                hud.gold_cur is not None
+                and hud.upgrade_cost is not None
+                and hud.gold_cur < hud.upgrade_cost
+            ):
+                return False, f"coins={hud.gold_cur}<upg={hud.upgrade_cost}"
+            if hud.gold_cur == 0:
+                return False, "coins=0"
+        elif op == "PLAY":
+            if not som.hand or (action.args and int(action.args[0]) >= len(som.hand)):
+                return False, "empty_hand_slot"
+        elif op == "SELL":
+            if not som.board or (action.args and int(action.args[0]) >= len(som.board)):
+                return False, "empty_board_slot"
+        elif op in ("REORDER", "SWAP"):
+            if len(som.board) < 2:
+                return False, "board_lt_2"
+        elif op == "DISCOVER":
+            if not som.discover or (
+                action.args and int(action.args[0]) >= len(som.discover)
+            ):
+                return False, "empty_discover_slot"
+        elif op == "PICK_HERO":
+            if not som.hero_choices or (
+                action.args and int(action.args[0]) >= len(som.hero_choices)
+            ):
+                return False, "empty_hero_slot"
+        return True, ""
+
+    @staticmethod
+    def _synthetic_noop_candidate(som: SomDetectionResult) -> dict[str, Any]:
+        if len(som.shop) < 7:
+            k = len(som.shop)
+            return {
+                "op": "BUY",
+                "slot_index": k,
+                "target_slot_index": 0,
+                "x1": round(0.18 + 0.10 * k, 4),
+                "y1": 0.36,
+                "x2": 0.50,
+                "y2": 0.94,
+                "is_drag": True,
+                "label": f"BUY({k})",
+            }
+        return {
+            "op": "WAIT",
+            "slot_index": 0,
+            "target_slot_index": 0,
+            "x1": 0.50,
+            "y1": 0.50,
+            "x2": 0.50,
+            "y2": 0.50,
+            "is_drag": False,
+            "label": "WAIT",
+        }
+
     async def _apply_jepa_dual_vision_step(
         self,
         *,
@@ -1326,7 +1404,10 @@ class BattlegroundsAgent(AgentBase):
                         and hud.gold_cur != prev_hud.gold_cur
                     )
                 )
-                causal_changed = bool(frame_changed or hud_delta)
+                if prev.get("actual_changed") is not None:
+                    causal_changed = bool(prev["actual_changed"])
+                else:
+                    causal_changed = bool(frame_changed or hud_delta)
                 board_gain = float(hud.board_count - prev_hud.board_count)
                 tier_gain = (
                     float(hud.tavern_tier - prev_hud.tavern_tier)
@@ -1335,42 +1416,85 @@ class BattlegroundsAgent(AgentBase):
                     )
                     else 0.0
                 )
-                self._jepa_online_buffer.append(
-                    {
-                        "match_id": match_id,
-                        "vision_t": prev["vision"],
-                        "hud_t": prev["hud_features"],
-                        "action": prev["action_dict"],
-                        "vision_next": vision_feats,
-                        "hud_next": hud_features,
-                        "state_changed": causal_changed,
-                        "combat_win": (
-                            1.0
-                            if (board_gain > 0 or tier_gain > 0 or causal_changed)
-                            else 0.0
-                        ),
-                        "hp_delta": max(
-                            -1.0, min(1.0, 0.15 * board_gain + 0.25 * tier_gain)
-                        ),
-                    }
+                strong_state = bool(
+                    hud.board_count >= 3
+                    or (hud.tavern_tier is not None and hud.tavern_tier >= 3)
                 )
-                if len(self._jepa_online_buffer) >= 16:
-                    batch = self._jepa_online_buffer[:16]
-                    has_pos = any(bool(item.get("state_changed")) for item in batch)
-                    has_neg = any(not bool(item.get("state_changed")) for item in batch)
-                    if has_pos and has_neg:
-                        self._jepa_online_buffer = self._jepa_online_buffer[16:]
+                item = {
+                    "match_id": match_id,
+                    "vision_t": prev["vision"],
+                    "hud_t": prev["hud_features"],
+                    "action": prev["action_dict"],
+                    "vision_next": vision_feats,
+                    "hud_next": hud_features,
+                    "state_changed": causal_changed,
+                    "combat_win": 1.0 if strong_state else 0.0,
+                    "hp_delta": max(
+                        -1.0, min(1.0, 0.15 * board_gain + 0.25 * tier_gain)
+                    ),
+                }
+                if causal_changed:
+                    self._jepa_online_pos.append(item)
+                    if len(self._jepa_online_pos) > 256:
+                        self._jepa_online_pos = self._jepa_online_pos[-256:]
+                    if len(self._jepa_online_neg) < 8 and prev.get("som") is not None:
+                        cf = dict(item)
+                        cf["action"] = self._synthetic_noop_candidate(prev["som"])
+                        cf["vision_next"] = prev["vision"]
+                        cf["hud_next"] = prev["hud_features"]
+                        cf["state_changed"] = False
+                        self._jepa_online_neg.append(cf)
+                else:
+                    self._jepa_online_neg.append(item)
+                    if len(self._jepa_online_neg) > 256:
+                        self._jepa_online_neg = self._jepa_online_neg[-256:]
+                self._jepa_transitions_since_train += 1
+
+                total_buf = len(self._jepa_online_pos) + len(self._jepa_online_neg)
+                if (
+                    total_buf >= 16
+                    and len(self._jepa_online_pos) >= 4
+                    and len(self._jepa_online_neg) >= 4
+                    and self._jepa_transitions_since_train >= 8
+                ):
+                    n_neg = min(len(self._jepa_online_neg), 8)
+                    n_pos = min(len(self._jepa_online_pos), 16 - n_neg)
+                    if n_pos + n_neg < 16:
+                        n_neg = min(len(self._jepa_online_neg), 16 - n_pos)
+                    pos_slice = random.sample(self._jepa_online_pos, n_pos)
+                    neg_slice = random.sample(self._jepa_online_neg, n_neg)
+                    batch = pos_slice + neg_slice
+                    random.shuffle(batch)
+                    try:
                         t_res = await self.jepa_client.jepa_train_step(batch)
                         self.jepa_train_steps += 1
-                        meta["train_step"] = int(
-                            t_res.get("step", self.jepa_train_steps)
+                        self._jepa_transitions_since_train = 0
+                        step_num = int(t_res.get("step", self.jepa_train_steps))
+                        total_loss = float(t_res.get("total_loss", 0.0))
+                        causal_bce = float(t_res.get("causal_bce", 0.0))
+                        std_min = float(t_res.get("latent_std_min", 0.0))
+                        meta["train_step"] = step_num
+                        meta["train_loss"] = round(total_loss, 4)
+                        logger.info(
+                            "[dual-vision] JEPA online train_step=%d loss=%.4f "
+                            "causal_bce=%.4f std_min=%.3f (pos=%d neg=%d)",
+                            step_num,
+                            total_loss,
+                            causal_bce,
+                            std_min,
+                            n_pos,
+                            n_neg,
                         )
-                        meta["train_loss"] = round(
-                            float(t_res.get("total_loss", 0.0)), 4
+                    except Exception as train_exc:
+                        logger.warning(
+                            "JEPA online train_step failed: %s: %s",
+                            type(train_exc).__name__,
+                            train_exc,
                         )
-                    elif len(self._jepa_online_buffer) > 48:
-                        self._jepa_online_buffer = self._jepa_online_buffer[-32:]
 
+            vlm_feasible, infeasible_reason = self._is_visual_action_feasible(
+                vis_action, som, hud
+            )
             cand_actions: list[VisualAction] = [vis_action]
             seen_labels = {vis_action.canonical_str()}
             extra_cands: list[VisualAction] = []
@@ -1381,23 +1505,30 @@ class BattlegroundsAgent(AgentBase):
                 for s in som.discover[:3]:
                     extra_cands.append(VisualAction(op="DISCOVER", args=(s.index,)))
             else:
+                for s in som.hand[:6]:
+                    extra_cands.append(VisualAction(op="PLAY", args=(s.index,)))
                 for s in som.shop[:6]:
                     extra_cands.append(VisualAction(op="BUY", args=(s.index,)))
-                for s in som.hand[:4]:
-                    extra_cands.append(VisualAction(op="PLAY", args=(s.index,)))
                 extra_cands.extend(
                     [
                         VisualAction(op="UPGRADE"),
                         VisualAction(op="REFRESH"),
+                        VisualAction(op="HERO_POWER"),
+                        VisualAction(op="FREEZE"),
                         VisualAction(op="END_TURN"),
                     ]
                 )
+            feasible_indices: set[int] = {0} if vlm_feasible else set()
             for ca in extra_cands:
                 if len(cand_actions) >= 16:
                     break
+                ok_ca, _ = self._is_visual_action_feasible(ca, som, hud)
+                if not ok_ca:
+                    continue
                 lbl = ca.canonical_str()
                 if lbl not in seen_labels:
                     seen_labels.add(lbl)
+                    feasible_indices.add(len(cand_actions))
                     cand_actions.append(ca)
 
             cand_dicts = [
@@ -1410,33 +1541,72 @@ class BattlegroundsAgent(AgentBase):
             ranked = score_res.get("ranked") or []
             meta["score_ms"] = round(float(score_res.get("latency_ms", 0.0)), 2)
             meta["candidates"] = len(cand_dicts)
+            meta["vlm_feasible"] = bool(vlm_feasible)
+            if not vlm_feasible:
+                meta["infeasible_reason"] = infeasible_reason
 
             chosen_action = vis_action
             chosen_dict = cand_dicts[0]
             vlm_entry = next(
                 (r for r in ranked if int(r.get("candidate_index", -1)) == 0), None
             )
-            if vlm_entry is not None:
-                vlm_p = float(vlm_entry.get("state_changed_prob", 0.5))
-                meta["vlm_causal_prob"] = round(vlm_p, 4)
-                if (
-                    self.jepa_causal_filter
+            vlm_p = (
+                float(vlm_entry.get("state_changed_prob", 0.5))
+                if vlm_entry is not None
+                else 0.5
+            )
+            meta["vlm_causal_prob"] = round(vlm_p, 4)
+
+            if self.jepa_causal_filter and ranked:
+                feasible_ranked = [
+                    r
+                    for r in ranked
+                    if int(r.get("candidate_index", -1)) in feasible_indices
+                    and int(r.get("candidate_index", -1)) > 0
+                    and cand_actions[int(r["candidate_index"])].op.upper() != "WAIT"
+                ]
+                if not vlm_feasible and feasible_ranked:
+                    non_end = [
+                        r
+                        for r in feasible_ranked
+                        if cand_actions[int(r["candidate_index"])].op.upper()
+                        != "END_TURN"
+                    ]
+                    best = non_end[0] if non_end else feasible_ranked[0]
+                    best_idx = int(best["candidate_index"])
+                    best_p = float(best.get("state_changed_prob", 0.0))
+                    chosen_action = cand_actions[best_idx]
+                    chosen_dict = cand_dicts[best_idx]
+                    self.jepa_causal_reranks += 1
+                    meta["reranked"] = True
+                    meta["rerank_reason"] = infeasible_reason
+                    meta["rerank_from"] = vis_action.canonical_str()
+                    meta["rerank_to"] = chosen_action.canonical_str()
+                    meta["rerank_causal_prob"] = round(best_p, 4)
+                    logger.info(
+                        "JEPA affordability guard reranked %s (%s) -> "
+                        "%s (p=%.3f) in %.2fms",
+                        vis_action.canonical_str(),
+                        infeasible_reason,
+                        chosen_action.canonical_str(),
+                        best_p,
+                        meta["score_ms"],
+                    )
+                elif (
+                    vlm_entry is not None
                     and vis_action.op.upper() not in ("END_TURN", "WAIT")
                     and vlm_p < 0.25
-                    and ranked
+                    and feasible_ranked
                 ):
-                    best = ranked[0]
-                    best_idx = int(best.get("candidate_index", 0))
+                    best = feasible_ranked[0]
+                    best_idx = int(best["candidate_index"])
                     best_p = float(best.get("state_changed_prob", 0.0))
-                    if (
-                        0 < best_idx < len(cand_actions)
-                        and best_p >= 0.65
-                        and cand_actions[best_idx].op.upper() != "WAIT"
-                    ):
+                    if best_p >= 0.65:
                         chosen_action = cand_actions[best_idx]
                         chosen_dict = cand_dicts[best_idx]
                         self.jepa_causal_reranks += 1
                         meta["reranked"] = True
+                        meta["rerank_reason"] = "low_causal_prob"
                         meta["rerank_from"] = vis_action.canonical_str()
                         meta["rerank_to"] = chosen_action.canonical_str()
                         meta["rerank_causal_prob"] = round(best_p, 4)
@@ -1456,7 +1626,9 @@ class BattlegroundsAgent(AgentBase):
                     "vision": vision_feats,
                     "hud": hud,
                     "hud_features": hud_features,
+                    "som": som,
                     "action_dict": chosen_dict,
+                    "actual_changed": None,
                 }
             return chosen_action, meta
         except asyncio.CancelledError:
@@ -1508,6 +1680,7 @@ class BattlegroundsAgent(AgentBase):
             messages = build_dual_vision_prompt(
                 frontend_out.data_url,
                 som=frontend_out.som,
+                hud=frontend_out.hud,
                 action_history=self._vision_action_history,
                 frame_changed=frame_changed,
                 history_window=self.action_history_window,
@@ -3182,6 +3355,7 @@ class BattlegroundsAgent(AgentBase):
         prev_phase = "UNKNOWN"
         prev_gold_max: int | None = None
         last_recruit_hp: int | None = None
+        last_leaderboard_rank: int | None = None
         observed_placement: int | None = None
         match_mmr_before: int | None = self.current_mmr
         match_mmr_after: int | None = None
@@ -3235,10 +3409,12 @@ class BattlegroundsAgent(AgentBase):
                 fe_out = frontend.process_frame(frame.jpeg_bytes)
                 hud = fe_out.hud
                 last_hud = hud
+                if hud.leaderboard_rank is not None:
+                    last_leaderboard_rank = hud.leaderboard_rank
 
                 if hud.phase == "BG_LOBBY" and hud.mmr is not None:
                     await self._record_observed_mmr(hud.mmr)
-                    if not match_active and match_mmr_before is None:
+                    if not match_active:
                         match_mmr_before = hud.mmr
 
                 if hud.phase in ("GAME_OVER", "BG_LOBBY", "UNKNOWN"):
@@ -3246,15 +3422,33 @@ class BattlegroundsAgent(AgentBase):
                         post_match_confirms += 1
                         if hud.placement is not None:
                             observed_placement = hud.placement
+                        elif hud.leaderboard_rank is not None:
+                            observed_placement = hud.leaderboard_rank
+                        elif (
+                            observed_placement is None
+                            and last_leaderboard_rank is not None
+                        ):
+                            observed_placement = last_leaderboard_rank
                         if hud.phase == "BG_LOBBY" and hud.mmr is not None:
                             match_mmr_after = hud.mmr
-                        if post_match_confirms >= 2 or observed_placement is not None:
+                        if post_match_confirms >= 2 or (
+                            hud.phase == "GAME_OVER" and hud.placement is not None
+                        ):
+                            if (
+                                observed_placement is None
+                                and last_leaderboard_rank is not None
+                            ):
+                                observed_placement = last_leaderboard_rank
                             logger.info(
                                 "[dual-vision] match ended: match=%s phase=%s "
-                                "placement=%s turns=%d steps=%d",
+                                "placement=%s (ocr=%s lb_rank=%s) mmr_after=%s "
+                                "turns=%d steps=%d",
                                 match_id,
                                 hud.phase,
                                 observed_placement,
+                                hud.placement,
+                                last_leaderboard_rank,
+                                match_mmr_after,
                                 visual_turn,
                                 len(steps),
                             )
@@ -3341,6 +3535,12 @@ class BattlegroundsAgent(AgentBase):
                                 stop_event=stop_event,
                             )
                     await asyncio.sleep(1.2)
+                    continue
+
+                if hud.phase == "COMBAT" and not match_active and (
+                    hud.leaderboard_rank is None
+                ):
+                    await asyncio.sleep(1.0)
                     continue
 
                 post_match_confirms = 0
@@ -3467,6 +3667,8 @@ class BattlegroundsAgent(AgentBase):
                 )
                 if after_frame is not None:
                     after_out = frontend.process_frame(after_frame.jpeg_bytes)
+                    if after_out.hud.leaderboard_rank is not None:
+                        last_leaderboard_rank = after_out.hud.leaderboard_rank
                     changed = self._visual_transition_changed(
                         frame.jpeg_bytes,
                         after_frame.jpeg_bytes,
@@ -3475,6 +3677,12 @@ class BattlegroundsAgent(AgentBase):
                     )
                 else:
                     changed = False
+
+                if (
+                    self._jepa_prev_step is not None
+                    and self._jepa_prev_step.get("match_id") == match_id
+                ):
+                    self._jepa_prev_step["actual_changed"] = bool(changed)
 
                 outcome.state_changed = bool(changed)
                 steps.append(outcome)
@@ -3490,7 +3698,7 @@ class BattlegroundsAgent(AgentBase):
 
                 logger.info(
                     "[dual-vision] match=%s turn=%d step=%d phase=%s "
-                    "gold=%s/%s hp=%s+%s tier=%s som=(S%d/B%d/H%d) "
+                    "gold=%s/%s hp=%s+%s tier=%s rank=%s som=(S%d/B%d/H%d) "
                     "act=%s jepa_score=%.1fms jepa_p=%s rerank=%s changed=%s",
                     match_id,
                     visual_turn,
@@ -3501,6 +3709,7 @@ class BattlegroundsAgent(AgentBase):
                     step_fe.hud.hp_cur,
                     step_fe.hud.armor_cur,
                     step_fe.hud.tavern_tier,
+                    last_leaderboard_rank,
                     len(step_fe.som.shop),
                     len(step_fe.som.board),
                     len(step_fe.som.hand),
@@ -3615,7 +3824,9 @@ class BattlegroundsAgent(AgentBase):
         if resolved_mmr_after is not None:
             self.current_mmr = int(resolved_mmr_after)
 
-        match_persisted = not (skip_match_upsert_if_empty and not steps)
+        match_persisted = bool(steps) and not (
+            skip_match_upsert_if_empty and not steps
+        )
         if self.telemetry is not None:
             for outcome, rec in zip(steps, turn_records):
                 delta = turn_combat_deltas.get(outcome.turn, 0)
@@ -3628,7 +3839,7 @@ class BattlegroundsAgent(AgentBase):
                         combat_hp_delta=delta,
                         step_reward=reward_val,
                     )
-            if match_persisted:
+            if match_persisted and match_id not in self._finalized_match_ids:
                 await self.telemetry.upsert_match(
                     match_id=match_id,
                     started_at=started_at,
@@ -3649,6 +3860,12 @@ class BattlegroundsAgent(AgentBase):
                 )
         if match_persisted:
             self._finalized_match_ids.add(match_id)
+        if match_persisted and resolved_mmr_after is None:
+            self._pending_mmr_match_id = match_id
+            self._pending_mmr_before = resolved_mmr_before
+        elif resolved_mmr_after is not None:
+            self._pending_mmr_match_id = None
+            self._pending_mmr_before = None
         if (
             self.playbook is not None
             and final_state.placement is not None
@@ -3660,6 +3877,30 @@ class BattlegroundsAgent(AgentBase):
             if self.telemetry is not None:
                 for rule in updated_rules:
                     await self.telemetry.upsert_playbook_rule(rule.to_supabase_row())
+
+        if self.telemetry is not None:
+            controller = self._active_controller if self.duplex_enabled else None
+            final_board = self._attach_duplex_snapshot(
+                final_state.snapshot(),
+                controller=controller,
+                visual_mode="visual",
+                last_think=(
+                    self._last_think
+                    or (controller.last_think if controller is not None else "")
+                ),
+            )
+            await self.telemetry.upsert_agent_status(
+                phase="matching",
+                is_live=True,
+                stream_youtube_id=self.stream_youtube_id,
+                mmr=self.current_mmr,
+                policy_version=self.policy_version,
+                training_step=self.training_step,
+                uptime_seconds=time.monotonic() - self._start_monotonic,
+                executor_mode=self.executor.mode,
+                current_match_id=None,
+                current_board=final_board,
+            )
 
         self.last_match_summary = MatchSummary(
             match_id=match_id,

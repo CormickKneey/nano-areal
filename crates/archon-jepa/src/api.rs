@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -69,6 +70,12 @@ pub struct TrainStepRequest {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JepaCheckpointMeta {
+    pub steps: u64,
+    pub last_step: Option<JepaStepMetrics>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JepaStatus {
     pub config: JepaConfig,
     pub trainable_params: usize,
@@ -84,6 +91,7 @@ pub struct JepaApi<B: Backend> {
     engine: Option<EngineHandle>,
     processor: Option<Arc<Processor>>,
     engine_uses_grad: bool,
+    save_dir: Mutex<Option<(PathBuf, u64)>>,
 }
 
 impl<B: Backend> JepaApi<B> {
@@ -99,6 +107,7 @@ impl<B: Backend> JepaApi<B> {
             engine: None,
             processor: None,
             engine_uses_grad: false,
+            save_dir: Mutex::new(None),
         }))
     }
 
@@ -117,7 +126,41 @@ impl<B: Backend> JepaApi<B> {
             engine: Some(engine),
             processor: Some(processor),
             engine_uses_grad,
+            save_dir: Mutex::new(None),
         }))
+    }
+
+    pub fn configure_persistence(&self, dir: PathBuf, save_every: u64) {
+        *self.save_dir.lock().unwrap_or_else(|p| p.into_inner()) = Some((dir, save_every.max(1)));
+    }
+
+    pub fn seed_progress(&self, steps: u64, last_step: Option<JepaStepMetrics>) {
+        self.trainer.lock().unwrap_or_else(|p| p.into_inner()).set_steps(steps);
+        *self.last_step.lock().unwrap_or_else(|p| p.into_inner()) = last_step;
+    }
+
+    pub fn read_checkpoint_meta(dir: &Path) -> Option<JepaCheckpointMeta> {
+        let bytes = std::fs::read(dir.join("jepa_meta.json")).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn save_checkpoint_to(&self, dir: &Path) -> archon_core::Result<()> {
+        let guard = self.trainer.lock().unwrap_or_else(|p| p.into_inner());
+        let last_step = *self.last_step.lock().unwrap_or_else(|p| p.into_inner());
+        guard.model.save_checkpoint(dir)?;
+        let meta = JepaCheckpointMeta { steps: guard.steps(), last_step };
+        let meta_json = serde_json::to_string_pretty(&meta)
+            .map_err(|e| Error::invalid(format!("serialize jepa_meta.json: {e}")))?;
+        std::fs::write(dir.join("jepa_meta.json"), meta_json + "\n")?;
+        Ok(())
+    }
+
+    pub fn save_checkpoint(&self) -> archon_core::Result<()> {
+        let target = self.save_dir.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some((dir, _)) = target {
+            self.save_checkpoint_to(&dir)?;
+        }
+        Ok(())
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -241,9 +284,18 @@ impl<B: Backend> JepaApi<B> {
     }
 
     pub fn train_step(&self, req: TrainStepRequest) -> ApiResult<JepaStepMetrics> {
-        let mut guard = self.trainer.lock().unwrap_or_else(|p| p.into_inner());
-        let metrics = guard.train_step(&req.transitions).map_err(map_core_err)?;
-        *self.last_step.lock().unwrap_or_else(|p| p.into_inner()) = Some(metrics);
+        let metrics = {
+            let mut guard = self.trainer.lock().unwrap_or_else(|p| p.into_inner());
+            let m = guard.train_step(&req.transitions).map_err(map_core_err)?;
+            *self.last_step.lock().unwrap_or_else(|p| p.into_inner()) = Some(m);
+            m
+        };
+        let target = self.save_dir.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some((dir, every)) = target
+            && metrics.step % every == 0
+        {
+            self.save_checkpoint_to(&dir).map_err(map_core_err)?;
+        }
         Ok(metrics)
     }
 

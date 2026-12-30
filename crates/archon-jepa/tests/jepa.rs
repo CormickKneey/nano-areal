@@ -263,3 +263,35 @@ async fn jepa_api_encode_score_train_status() {
     assert!(step.total_loss.is_finite());
     assert_eq!(api.status().steps, 1);
 }
+
+#[test]
+fn jepa_api_checkpoint_persistence_and_step_resume() {
+    let cfg = JepaConfig::tiny();
+    let dir = std::env::temp_dir().join(format!("archon-jepa-persist-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let model = JepaWorldModel::<Reference>::new(cfg.clone(), 17).expect("init");
+    let api =
+        JepaApi::new(model, AdamWConfig { lr: 5e-5, ..AdamWConfig::default() }, LossWeights::default()).expect("api");
+    api.configure_persistence(dir.clone(), 1);
+    let batch = synthetic_batch(&cfg, 6);
+    let m1 = api.train_step(TrainStepRequest { transitions: batch.clone() }).expect("step 1");
+    let m2 = api.train_step(TrainStepRequest { transitions: batch.clone() }).expect("step 2");
+    assert_eq!(m1.step, 1);
+    assert_eq!(m2.step, 2);
+    assert!(dir.join("jepa_weights.safetensors").is_file());
+    assert!(dir.join("jepa_meta.json").is_file());
+
+    let meta = JepaApi::<Reference>::read_checkpoint_meta(&dir).expect("meta");
+    assert_eq!(meta.steps, 2);
+    assert_eq!(meta.last_step.map(|s| s.step), Some(2));
+
+    let reloaded = JepaWorldModel::<Reference>::load_checkpoint(&dir).expect("reload");
+    let api2 = JepaApi::new(reloaded, AdamWConfig { lr: 5e-5, ..AdamWConfig::default() }, LossWeights::default())
+        .expect("api2");
+    api2.seed_progress(meta.steps, meta.last_step);
+    assert_eq!(api2.status().steps, 2);
+    let m3 = api2.train_step(TrainStepRequest { transitions: batch }).expect("step 3");
+    assert_eq!(m3.step, 3);
+    assert_eq!(api2.status().steps, 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}

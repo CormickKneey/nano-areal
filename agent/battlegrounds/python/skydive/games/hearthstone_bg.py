@@ -266,6 +266,7 @@ class HearthstoneBGPlugin:
             return build_dual_vision_prompt(
                 out.data_url,
                 som=out.som,
+                hud=out.hud,
                 action_history=obs.action_history,
                 frame_changed=obs.frame_changed,
                 history_window=self.action_history_window,
