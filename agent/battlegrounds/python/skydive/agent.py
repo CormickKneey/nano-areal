@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import math
 import random
@@ -15,7 +16,7 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
-from skydive.archon import sampling_extra_body
+from skydive.archon import ArchonClient, sampling_extra_body
 from skydive.base import AgentBase
 from skydive.dataset import BattlegroundsSFTDatasetRecorder
 from skydive.duplex import (
@@ -34,6 +35,7 @@ from skydive.duplex import (
 )
 from skydive.executor import (
     BaseExecutor,
+    BoardGeometry,
     DryRunExecutor,
     action_to_commands,
     normalize_overlay,
@@ -79,8 +81,13 @@ from skydive.visual_frontend import (
     DUAL_VISION_SYSTEM_PROMPT,
     VISUAL_FRONTEND_HEIGHT,
     VISUAL_FRONTEND_WIDTH,
+    SomDetectionResult,
     VisualFrontend,
+    VisualFrontendOutput,
+    VisualHudState,
+    VisualRewardOracle,
     build_dual_vision_prompt,
+    decode_rgb_frame,
     resolve_som_action,
 )
 
@@ -509,6 +516,9 @@ class BattlegroundsAgent(AgentBase):
         relaunch_escalate_after_s: float = 35.0,
         archon_status_fn: Callable[[], Awaitable[dict[str, Any]]] | None = None,
         training_poll_interval_s: float = 15.0,
+        jepa_client: ArchonClient | None = None,
+        jepa_causal_filter: bool = True,
+        jepa_online_train: bool = True,
     ):
         self.executor = executor or DryRunExecutor()
         self.tailer = tailer
@@ -552,6 +562,17 @@ class BattlegroundsAgent(AgentBase):
             if self.policy_mode == "dual-vision"
             else None
         )
+        self._last_frontend_out: VisualFrontendOutput | None = None
+        self._last_visual_action: VisualAction | None = None
+        self._last_jepa_meta: dict[str, Any] = {}
+        self.jepa_client = jepa_client
+        self.jepa_causal_filter = bool(jepa_causal_filter)
+        self.jepa_online_train = bool(jepa_online_train)
+        self._jepa_prev_step: dict[str, Any] | None = None
+        self._jepa_online_buffer: list[dict[str, Any]] = []
+        self.jepa_score_calls: int = 0
+        self.jepa_causal_reranks: int = 0
+        self.jepa_train_steps: int = 0
         self._vision_action_history: list[str] = []
         self._vision_diff_gate = FrameDiffGate(
             threshold=float(frame_diff_threshold),
@@ -590,9 +611,7 @@ class BattlegroundsAgent(AgentBase):
             else max(0.0, float(combat_to_recruiting_grace_s))
         )
         self.post_anim_settle_s = (
-            None
-            if post_anim_settle_s is None
-            else max(0.0, float(post_anim_settle_s))
+            None if post_anim_settle_s is None else max(0.0, float(post_anim_settle_s))
         )
         self.max_combat_anim_wait_s = max(0.0, float(max_combat_anim_wait_s))
         self.noop_repeat_suppress_threshold = max(
@@ -794,8 +813,10 @@ class BattlegroundsAgent(AgentBase):
             self._consecutive_relaunch_failures += 1
 
         can_stage2 = self.recycle_bnet_fn is not None or self.vm_ssh_target is not None
-        should_stage2 = can_stage2 and stage1_failed and (
-            escalate or self._consecutive_relaunch_failures >= 2
+        should_stage2 = (
+            can_stage2
+            and stage1_failed
+            and (escalate or self._consecutive_relaunch_failures >= 2)
         )
         if should_stage2:
             ok2 = await self._recycle_battlenet_and_relaunch(
@@ -1221,6 +1242,224 @@ class BattlegroundsAgent(AgentBase):
         }
         return outcome, chosen, turn_record
 
+    @staticmethod
+    def _visual_action_to_jepa_candidate(
+        action: VisualAction, som: SomDetectionResult
+    ) -> dict[str, Any]:
+        unit_geom = BoardGeometry(width=1.0, height=1.0)
+        cmds = resolve_som_action(action, som, unit_geom)
+        x1, y1, x2, y2 = 0.5, 0.5, 0.5, 0.5
+        is_drag = False
+        if cmds:
+            cmd = cmds[0]
+            x1 = max(0.0, min(1.0, float(cmd.x1)))
+            y1 = max(0.0, min(1.0, float(cmd.y1)))
+            if cmd.kind == "drag" and cmd.x2 is not None and cmd.y2 is not None:
+                x2 = max(0.0, min(1.0, float(cmd.x2)))
+                y2 = max(0.0, min(1.0, float(cmd.y2)))
+                is_drag = True
+            else:
+                x2, y2 = x1, y1
+        slot_idx = (
+            int(action.args[0])
+            if action.args and isinstance(action.args[0], int)
+            else -1
+        )
+        target_idx = (
+            int(action.args[1])
+            if len(action.args) >= 2 and isinstance(action.args[1], int)
+            else -1
+        )
+        return {
+            "op": action.op.upper(),
+            "slot_index": slot_idx,
+            "target_slot_index": target_idx,
+            "x1": round(x1, 4),
+            "y1": round(y1, 4),
+            "x2": round(x2, 4),
+            "y2": round(y2, 4),
+            "is_drag": is_drag,
+            "label": action.canonical_str(),
+        }
+
+    async def _apply_jepa_dual_vision_step(
+        self,
+        *,
+        match_id: str,
+        vis_action: VisualAction,
+        som: SomDetectionResult,
+        hud: VisualHudState,
+        hud_features: list[float],
+        frame_jpeg: bytes,
+        frame_changed: bool,
+    ) -> tuple[VisualAction, dict[str, Any]]:
+        if self.jepa_client is None:
+            return vis_action, {}
+        meta: dict[str, Any] = {}
+        try:
+            b64 = base64.b64encode(frame_jpeg).decode("ascii")
+            enc = await self.jepa_client.jepa_encode(
+                image_base64=b64,
+                hud_features=hud_features,
+                return_vision_features=self.jepa_online_train,
+            )
+            latent = enc.get("latent")
+            vision_feats = enc.get("vision_features")
+            meta["encode_ms"] = round(float(enc.get("latency_ms", 0.0)), 2)
+
+            if (
+                self.jepa_online_train
+                and isinstance(vision_feats, list)
+                and self._jepa_prev_step is not None
+                and self._jepa_prev_step.get("match_id") == match_id
+            ):
+                prev = self._jepa_prev_step
+                prev_hud: VisualHudState = prev["hud"]
+                hud_delta = (
+                    hud.phase != prev_hud.phase
+                    or hud.shop_count != prev_hud.shop_count
+                    or hud.board_count != prev_hud.board_count
+                    or hud.hand_count != prev_hud.hand_count
+                    or (
+                        hud.gold_cur is not None
+                        and prev_hud.gold_cur is not None
+                        and hud.gold_cur != prev_hud.gold_cur
+                    )
+                )
+                causal_changed = bool(frame_changed or hud_delta)
+                board_gain = float(hud.board_count - prev_hud.board_count)
+                tier_gain = (
+                    float(hud.tavern_tier - prev_hud.tavern_tier)
+                    if (
+                        hud.tavern_tier is not None and prev_hud.tavern_tier is not None
+                    )
+                    else 0.0
+                )
+                self._jepa_online_buffer.append(
+                    {
+                        "match_id": match_id,
+                        "vision_t": prev["vision"],
+                        "hud_t": prev["hud_features"],
+                        "action": prev["action_dict"],
+                        "vision_next": vision_feats,
+                        "hud_next": hud_features,
+                        "state_changed": causal_changed,
+                        "combat_win": (
+                            1.0
+                            if (board_gain > 0 or tier_gain > 0 or causal_changed)
+                            else 0.0
+                        ),
+                        "hp_delta": max(
+                            -1.0, min(1.0, 0.15 * board_gain + 0.25 * tier_gain)
+                        ),
+                    }
+                )
+                if len(self._jepa_online_buffer) >= 4:
+                    batch = self._jepa_online_buffer[:4]
+                    self._jepa_online_buffer = self._jepa_online_buffer[4:]
+                    t_res = await self.jepa_client.jepa_train_step(batch)
+                    self.jepa_train_steps += 1
+                    meta["train_step"] = int(t_res.get("step", self.jepa_train_steps))
+                    meta["train_loss"] = round(float(t_res.get("total_loss", 0.0)), 4)
+
+            cand_actions: list[VisualAction] = [vis_action]
+            seen_labels = {vis_action.canonical_str()}
+            extra_cands: list[VisualAction] = []
+            if hud.phase == "HERO_SELECT":
+                for s in som.hero_choices[:4]:
+                    extra_cands.append(VisualAction(op="PICK_HERO", args=(s.index,)))
+            elif hud.phase == "DISCOVER":
+                for s in som.discover[:3]:
+                    extra_cands.append(VisualAction(op="DISCOVER", args=(s.index,)))
+            else:
+                for s in som.shop[:6]:
+                    extra_cands.append(VisualAction(op="BUY", args=(s.index,)))
+                for s in som.hand[:4]:
+                    extra_cands.append(VisualAction(op="PLAY", args=(s.index,)))
+                extra_cands.extend(
+                    [
+                        VisualAction(op="UPGRADE"),
+                        VisualAction(op="REFRESH"),
+                        VisualAction(op="END_TURN"),
+                    ]
+                )
+            for ca in extra_cands:
+                if len(cand_actions) >= 16:
+                    break
+                lbl = ca.canonical_str()
+                if lbl not in seen_labels:
+                    seen_labels.add(lbl)
+                    cand_actions.append(ca)
+
+            cand_dicts = [
+                self._visual_action_to_jepa_candidate(a, som) for a in cand_actions
+            ]
+            score_res = await self.jepa_client.jepa_score(
+                latent=latent, candidates=cand_dicts
+            )
+            self.jepa_score_calls += 1
+            ranked = score_res.get("ranked") or []
+            meta["score_ms"] = round(float(score_res.get("latency_ms", 0.0)), 2)
+            meta["candidates"] = len(cand_dicts)
+
+            chosen_action = vis_action
+            chosen_dict = cand_dicts[0]
+            vlm_entry = next(
+                (r for r in ranked if int(r.get("candidate_index", -1)) == 0), None
+            )
+            if vlm_entry is not None:
+                vlm_p = float(vlm_entry.get("state_changed_prob", 0.5))
+                meta["vlm_causal_prob"] = round(vlm_p, 4)
+                if (
+                    self.jepa_causal_filter
+                    and vis_action.op.upper() not in ("END_TURN", "WAIT")
+                    and vlm_p < 0.25
+                    and ranked
+                ):
+                    best = ranked[0]
+                    best_idx = int(best.get("candidate_index", 0))
+                    best_p = float(best.get("state_changed_prob", 0.0))
+                    if (
+                        0 < best_idx < len(cand_actions)
+                        and best_p >= 0.65
+                        and cand_actions[best_idx].op.upper() != "WAIT"
+                    ):
+                        chosen_action = cand_actions[best_idx]
+                        chosen_dict = cand_dicts[best_idx]
+                        self.jepa_causal_reranks += 1
+                        meta["reranked"] = True
+                        meta["rerank_from"] = vis_action.canonical_str()
+                        meta["rerank_to"] = chosen_action.canonical_str()
+                        meta["rerank_causal_prob"] = round(best_p, 4)
+                        logger.info(
+                            "JEPA causal filter reranked %s (p=%.3f) -> "
+                            "%s (p=%.3f) in %.2fms",
+                            vis_action.canonical_str(),
+                            vlm_p,
+                            chosen_action.canonical_str(),
+                            best_p,
+                            meta["score_ms"],
+                        )
+
+            if self.jepa_online_train and isinstance(vision_feats, list):
+                self._jepa_prev_step = {
+                    "match_id": match_id,
+                    "vision": vision_feats,
+                    "hud": hud,
+                    "hud_features": hud_features,
+                    "action_dict": chosen_dict,
+                }
+            return chosen_action, meta
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "JEPA dual-vision step skipped: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            return vis_action, {"error": type(exc).__name__}
+
     async def _decide_and_act_vision_only(
         self,
         *,
@@ -1240,7 +1479,10 @@ class BattlegroundsAgent(AgentBase):
             if buffered is not None:
                 frame = buffered.frame
         if frame is None:
-            frame = await self.executor.capture_frame(width=cap_w, height=cap_h)
+            cap_q = 85 if is_dual else 70
+            frame = await self.executor.capture_frame(
+                width=cap_w, height=cap_h, quality=cap_q
+            )
         if frame is None:
             raise RuntimeError(
                 f"{self.policy_mode} mode requires a captured screenshot frame"
@@ -1351,6 +1593,25 @@ class BattlegroundsAgent(AgentBase):
             invalid = True
             hist_token = "INVALID"
 
+        if frontend_out is not None and self.jepa_client is not None:
+            vis_action, jepa_meta = await self._apply_jepa_dual_vision_step(
+                match_id=match_id,
+                vis_action=vis_action,
+                som=frontend_out.som,
+                hud=frontend_out.hud,
+                hud_features=list(frontend_out.feature_vector),
+                frame_jpeg=recorded_image_bytes,
+                frame_changed=frame_changed,
+            )
+            if jepa_meta.get("reranked"):
+                hist_token = vis_action.canonical_str()
+        else:
+            jepa_meta = {}
+
+        self._last_frontend_out = frontend_out
+        self._last_visual_action = vis_action
+        self._last_jepa_meta = dict(jepa_meta)
+
         if frontend_out is not None:
             cmds = resolve_som_action(
                 vis_action, frontend_out.som, self.executor.geometry
@@ -1414,6 +1675,8 @@ class BattlegroundsAgent(AgentBase):
             if frontend_out is not None:
                 extra_action["visual_hud"] = frontend_out.hud.to_dict()
                 extra_action["som_slots"] = frontend_out.som.to_dict()
+            if jepa_meta:
+                extra_action["jepa"] = jepa_meta
             self.dataset_recorder.record_turn(
                 match_id=match_id,
                 turn=state.turn,
@@ -1480,9 +1743,7 @@ class BattlegroundsAgent(AgentBase):
         prev_mmr = self.current_mmr
         self.current_mmr = value
         if prev_mmr != value:
-            logger.info(
-                "Observed Battlegrounds rating: %d (prev=%s)", value, prev_mmr
-            )
+            logger.info("Observed Battlegrounds rating: %d (prev=%s)", value, prev_mmr)
         if self._pending_mmr_match_id is not None:
             pending_mid = self._pending_mmr_match_id
             pending_before = self._pending_mmr_before
@@ -1528,9 +1789,7 @@ class BattlegroundsAgent(AgentBase):
             mmr_before
             if mmr_before is not None
             else (
-                state.mmr_before
-                if state.mmr_before is not None
-                else self.current_mmr
+                state.mmr_before if state.mmr_before is not None else self.current_mmr
             )
         )
         await self.telemetry.upsert_match(
@@ -1703,9 +1962,12 @@ class BattlegroundsAgent(AgentBase):
             if started_controller and controller is not None:
                 await controller.stop()
 
+
     async def _run_live(
         self, client: AsyncOpenAI, config: dict[str, Any]
     ) -> dict[str, float]:
+        if self.policy_mode == "dual-vision" and self.tailer is None:
+            return await self._run_live_dual_vision(client, config)
         if self.tailer is None:
             raise RuntimeError("Live mode requires a PowerLogTailer")
 
@@ -1904,9 +2166,7 @@ class BattlegroundsAgent(AgentBase):
                                             frame_streak
                                             >= self.frame_failure_relaunch_threshold
                                             and missing_dur
-                                            >= min(
-                                                self.missing_window_relaunch_s, 15.0
-                                            )
+                                            >= min(self.missing_window_relaunch_s, 15.0)
                                         )
                                     )
                                     if should_relaunch:
@@ -2028,9 +2288,8 @@ class BattlegroundsAgent(AgentBase):
                         controller.reset_stuck_state()
                     if not explicit_match_id:
                         match_id = state.game_id
-                    if (
-                        match_id in registered_match_ids
-                        or _is_match_ready_to_register(state)
+                    if match_id in registered_match_ids or _is_match_ready_to_register(
+                        state
                     ):
                         await _sync_match_row(match_id, state)
 
@@ -2763,8 +3022,7 @@ class BattlegroundsAgent(AgentBase):
                             await self._maybe_relaunch_hearthstone(
                                 force_restart=True,
                                 reason=(
-                                    "stuck UI deadman "
-                                    f"({recoveries} failed recoveries)"
+                                    f"stuck UI deadman ({recoveries} failed recoveries)"
                                 ),
                                 stop_event=stop_event,
                                 throttle_s=self.stuck_force_restart_throttle_s,
@@ -2790,6 +3048,629 @@ class BattlegroundsAgent(AgentBase):
         finally:
             if started_controller and controller is not None:
                 await controller.stop()
+
+    @staticmethod
+    def _hud_to_visual_state(
+        match_id: str,
+        hud: VisualHudState,
+        turn: int,
+        placement: int | None = None,
+    ) -> BattlegroundsState:
+        phase_map = {
+            "HERO_SELECT": "hero_select",
+            "RECRUIT": "recruiting",
+            "DISCOVER": "recruiting",
+            "COMBAT": "combat",
+            "GAME_OVER": "game_over",
+            "BG_LOBBY": "lobby",
+            "UNKNOWN": "lobby",
+        }
+        hp = int(hud.hp_cur) if hud.hp_cur is not None else 30
+        armor = int(hud.armor_cur) if hud.armor_cur is not None else 0
+        tier = int(hud.tavern_tier) if hud.tavern_tier is not None else 1
+        gold_max = int(hud.gold_max) if hud.gold_max is not None else min(10, turn + 2)
+        gold_cur = int(hud.gold_cur) if hud.gold_cur is not None else gold_max
+        upg = (
+            int(hud.upgrade_cost)
+            if hud.upgrade_cost is not None
+            else DEFAULT_UPGRADE_COSTS.get(tier, 5)
+        )
+        return BattlegroundsState(
+            game_id=match_id,
+            turn=max(1, int(turn)),
+            phase=phase_map.get(hud.phase, "lobby"),
+            hero=HeroState(
+                entity_id=1,
+                card_id="VISUAL_HERO",
+                name="Visual Hero",
+                health=hp,
+                max_health=max(30, hp),
+                armor=armor,
+            ),
+            gold=gold_cur,
+            max_gold=gold_max,
+            tavern_tier=tier,
+            upgrade_cost=upg,
+            refresh_cost=1,
+            placement=placement if placement is not None else hud.placement,
+        )
+
+    @staticmethod
+    def _visual_transition_changed(
+        before_jpeg: bytes,
+        after_jpeg: bytes,
+        before_hud: VisualHudState,
+        after_hud: VisualHudState,
+    ) -> bool:
+        if (
+            before_hud.phase != after_hud.phase
+            or before_hud.shop_count != after_hud.shop_count
+            or before_hud.board_count != after_hud.board_count
+            or before_hud.hand_count != after_hud.hand_count
+            or (
+                before_hud.gold_cur is not None
+                and after_hud.gold_cur is not None
+                and before_hud.gold_cur != after_hud.gold_cur
+            )
+            or (
+                before_hud.tavern_tier is not None
+                and after_hud.tavern_tier is not None
+                and before_hud.tavern_tier != after_hud.tavern_tier
+            )
+        ):
+            return True
+        try:
+            a = decode_rgb_frame(before_jpeg, target_size=(160, 90)).astype(float)
+            b = decode_rgb_frame(after_jpeg, target_size=(160, 90)).astype(float)
+            diff = float(abs(a[22:88, 28:138] - b[22:88, 28:138]).mean()) / 255.0
+            return diff >= 0.028
+        except Exception:
+            return False
+
+    async def _run_live_dual_vision(
+        self, client: AsyncOpenAI, config: dict[str, Any]
+    ) -> dict[str, float]:
+        started_at = _utc_now()
+        stop_event: asyncio.Event | None = config.get("stop_event")
+        match_id = str(config.get("match_id") or f"bg-vis-{uuid.uuid4().hex[:10]}")
+        active_rules = self.playbook.get_active_rules() if self.playbook else []
+        active_rule_ids = [r.id for r in active_rules]
+
+        if self.current_mmr is None and self.telemetry is not None:
+            self.current_mmr = await self.telemetry.fetch_latest_mmr()
+
+        frontend = self._visual_frontend or VisualFrontend(
+            width=VISUAL_FRONTEND_WIDTH, height=VISUAL_FRONTEND_HEIGHT
+        )
+        self._visual_frontend = frontend
+        reward_oracle = VisualRewardOracle(
+            gamma=self.gamma,
+            process_reward_weight=self.process_reward_weight,
+            enable_ocr=False,
+        )
+
+        controller = self._get_or_create_controller()
+        started_controller = False
+        if controller is not None and not controller.running:
+            await controller.start()
+            started_controller = True
+
+        steps: list[StepOutcome] = []
+        turn_records: list[dict[str, Any]] = []
+        vis_huds: list[VisualHudState] = []
+        vis_actions: list[VisualAction] = []
+        vis_rids: list[str] = []
+        vis_turns: list[int] = []
+        vis_changed: list[bool] = []
+        vis_valid: list[bool] = []
+        turn_combat_deltas: dict[int, int] = {}
+
+        match_active = False
+        registered = False
+        visual_turn = 1
+        steps_in_turn = 0
+        step_idx = 0
+        prev_phase = "UNKNOWN"
+        prev_gold_max: int | None = None
+        last_recruit_hp: int | None = None
+        observed_placement: int | None = None
+        match_mmr_before: int | None = self.current_mmr
+        match_mmr_after: int | None = None
+        post_match_confirms = 0
+        consecutive_errors = 0
+        consecutive_frame_failures = 0
+        last_heartbeat_ts = 0.0
+        last_hud = VisualHudState(phase="BG_LOBBY")
+
+        try:
+            while step_idx < self.max_total_steps:
+                if stop_event is not None and stop_event.is_set():
+                    break
+
+                try:
+                    frame = await self.executor.capture_frame(
+                        width=VISUAL_FRONTEND_WIDTH,
+                        height=VISUAL_FRONTEND_HEIGHT,
+                        quality=85,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    consecutive_frame_failures += 1
+                    logger.warning(
+                        "[dual-vision] frame capture failed (%d): %s: %s",
+                        consecutive_frame_failures,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    if (
+                        consecutive_frame_failures
+                        >= self.frame_failure_relaunch_threshold
+                    ):
+                        consecutive_frame_failures = 0
+                        await self._maybe_relaunch_hearthstone(
+                            force_restart=False,
+                            reason="consecutive /frame failures (dual-vision)",
+                            stop_event=stop_event,
+                        )
+                    else:
+                        await asyncio.sleep(1.5)
+                    continue
+
+                if frame is None:
+                    consecutive_frame_failures += 1
+                    await asyncio.sleep(1.5)
+                    continue
+                consecutive_frame_failures = 0
+
+                fe_out = frontend.process_frame(frame.jpeg_bytes)
+                hud = fe_out.hud
+                last_hud = hud
+
+                if hud.phase == "BG_LOBBY" and hud.mmr is not None:
+                    await self._record_observed_mmr(hud.mmr)
+                    if not match_active and match_mmr_before is None:
+                        match_mmr_before = hud.mmr
+
+                if hud.phase in ("GAME_OVER", "BG_LOBBY", "UNKNOWN"):
+                    if match_active and hud.phase in ("GAME_OVER", "BG_LOBBY"):
+                        post_match_confirms += 1
+                        if hud.placement is not None:
+                            observed_placement = hud.placement
+                        if hud.phase == "BG_LOBBY" and hud.mmr is not None:
+                            match_mmr_after = hud.mmr
+                        if post_match_confirms >= 2 or observed_placement is not None:
+                            logger.info(
+                                "[dual-vision] match ended: match=%s phase=%s "
+                                "placement=%s turns=%d steps=%d",
+                                match_id,
+                                hud.phase,
+                                observed_placement,
+                                visual_turn,
+                                len(steps),
+                            )
+                            if hud.phase == "GAME_OVER":
+                                gx, gy = project_reference_coords(
+                                    *GAME_OVER_CONTINUE_COORDS,
+                                    self.executor.geometry,
+                                )
+                                dismiss = ParsedUIAction(
+                                    kind="click",
+                                    x1=gx,
+                                    y1=gy,
+                                    x2=gx,
+                                    y2=gy,
+                                    think_text="",
+                                    valid=True,
+                                    raw_action=f"CLICK {gx:.2f} {gy:.2f}",
+                                    screen="GAME_OVER",
+                                    guardrail_applied=True,
+                                )
+                                if controller is not None:
+                                    await controller.execute_ui_action(dismiss)
+                            break
+                        await asyncio.sleep(1.2)
+                        continue
+
+                    post_match_confirms = 0
+                    if controller is not None and self.visual_ui_grounding:
+                        ui_phase = (
+                            "game_over" if hud.phase == "GAME_OVER" else "lobby"
+                        )
+                        ui_hint = (
+                            "Navigate Hearthstone menus (MAIN_MENU 酒馆战棋, "
+                            "BG_INTRO 出发！, BG_LOBBY 开始/Play, or dismiss "
+                            "TUTORIAL_POPUP 好！/GAME_OVER banners) to enter "
+                            "and start a Battlegrounds match. If disconnected, "
+                            "output DISCONNECT_POPUP."
+                        )
+                        try:
+                            ui_res = await controller.step_visual_ui_grounding(
+                                client,
+                                self.model_name,
+                                max_tokens=min(self.max_output_tokens, 120),
+                                phase=ui_phase,
+                                context_hint=ui_hint,
+                                skip_rl_record=self.send_archon_headers,
+                                use_base_model=self.send_archon_headers,
+                            )
+                            if (
+                                ui_res.get("ok")
+                                and ui_res.get("screen") == "BG_LOBBY"
+                                and ui_res.get("rating") is not None
+                            ):
+                                await self._record_observed_mmr(ui_res.get("rating"))
+                                if match_mmr_before is None:
+                                    match_mmr_before = int(ui_res["rating"])
+                            if ui_res.get("screen") == "DISCONNECT_POPUP":
+                                await self._maybe_relaunch_hearthstone(
+                                    force_restart=True,
+                                    reason="DISCONNECT_POPUP (dual-vision)",
+                                    stop_event=stop_event,
+                                )
+                            if not ui_res.get("ok"):
+                                await self._maybe_handle_training_pause(
+                                    is_timeout=bool(ui_res.get("timeout_error"))
+                                    or self._is_timeout_error(ui_res.get("error")),
+                                    controller=controller,
+                                    state=self._hud_to_visual_state(
+                                        match_id, hud, visual_turn
+                                    ),
+                                    match_id=match_id if registered else None,
+                                    stop_event=stop_event,
+                                )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            await self._maybe_handle_training_pause(
+                                is_timeout=self._is_timeout_error(exc),
+                                controller=controller,
+                                state=self._hud_to_visual_state(
+                                    match_id, hud, visual_turn
+                                ),
+                                match_id=match_id if registered else None,
+                                stop_event=stop_event,
+                            )
+                    await asyncio.sleep(1.2)
+                    continue
+
+                post_match_confirms = 0
+                match_active = True
+
+                if (prev_phase == "COMBAT" and hud.phase == "RECRUIT") or (
+                    prev_gold_max is not None
+                    and hud.gold_max is not None
+                    and hud.gold_max > prev_gold_max
+                    and prev_phase != "HERO_SELECT"
+                ):
+                    eff_now = hud.effective_hp()
+                    if last_recruit_hp is not None and eff_now is not None:
+                        turn_combat_deltas[visual_turn] = int(eff_now - last_recruit_hp)
+                    visual_turn += 1
+                    steps_in_turn = 0
+                    self._vision_action_history.clear()
+
+                if hud.gold_max is not None:
+                    prev_gold_max = hud.gold_max
+                if hud.phase == "RECRUIT" and hud.effective_hp() is not None:
+                    last_recruit_hp = hud.effective_hp()
+                prev_phase = hud.phase
+
+                vis_state = self._hud_to_visual_state(
+                    match_id, hud, visual_turn, placement=observed_placement
+                )
+                if not registered:
+                    await self._upsert_match_start(
+                        match_id=match_id,
+                        started_at=started_at,
+                        state=vis_state,
+                        mmr_before=match_mmr_before,
+                    )
+                    registered = True
+                    logger.info(
+                        "[dual-vision] Match registered: match_id=%s phase=%s turn=%d",
+                        match_id,
+                        hud.phase,
+                        visual_turn,
+                    )
+
+                if hud.phase == "COMBAT":
+                    now_ts = time.monotonic()
+                    if (
+                        self.telemetry is not None
+                        and (now_ts - last_heartbeat_ts) >= 5.0
+                    ):
+                        last_heartbeat_ts = now_ts
+                        await self.telemetry.upsert_agent_status(
+                            phase="combat",
+                            is_live=True,
+                            stream_youtube_id=self.stream_youtube_id,
+                            mmr=self.current_mmr,
+                            policy_version=self.policy_version,
+                            training_step=self.training_step,
+                            uptime_seconds=now_ts - self._start_monotonic,
+                            executor_mode=self.executor.mode,
+                            current_match_id=match_id,
+                            current_board=self._attach_duplex_snapshot(
+                                vis_state.snapshot(),
+                                controller=controller,
+                                visual_mode="visual",
+                                last_think=self._last_think,
+                            ),
+                        )
+                    await asyncio.sleep(1.0)
+                    continue
+
+                if steps_in_turn >= self.max_steps_per_turn:
+                    await asyncio.sleep(1.0)
+                    continue
+
+                legal_actions = [
+                    LegalAction(
+                        action_id=0,
+                        action_type="END_TURN",
+                        label="END_TURN",
+                        params={},
+                    )
+                ]
+                try:
+                    outcome, _chosen, turn_record = (
+                        await self._decide_and_act_vision_only(
+                            client=client,
+                            state=vis_state,
+                            match_id=match_id,
+                            step_idx=step_idx,
+                            legal_actions=legal_actions,
+                            controller=controller,
+                        )
+                    )
+                    consecutive_errors = 0
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if await self._maybe_handle_training_pause(
+                        is_timeout=self._is_timeout_error(exc),
+                        controller=controller,
+                        state=vis_state,
+                        match_id=match_id,
+                        stop_event=stop_event,
+                    ):
+                        continue
+                    consecutive_errors += 1
+                    logger.warning(
+                        "[dual-vision] step failed (errs=%d): %s: %s",
+                        consecutive_errors,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    await asyncio.sleep(min(10.0, 1.5 * consecutive_errors))
+                    continue
+
+                step_fe = self._last_frontend_out or fe_out
+                step_act = self._last_visual_action or VisualAction(op="END_TURN")
+                step_jepa = self._last_jepa_meta
+
+                await asyncio.sleep(self.action_settle_s)
+                after_frame = await self.executor.capture_frame(
+                    width=VISUAL_FRONTEND_WIDTH,
+                    height=VISUAL_FRONTEND_HEIGHT,
+                    quality=85,
+                )
+                if after_frame is not None:
+                    after_out = frontend.process_frame(after_frame.jpeg_bytes)
+                    changed = self._visual_transition_changed(
+                        frame.jpeg_bytes,
+                        after_frame.jpeg_bytes,
+                        step_fe.hud,
+                        after_out.hud,
+                    )
+                else:
+                    changed = False
+
+                outcome.state_changed = bool(changed)
+                steps.append(outcome)
+                turn_records.append(turn_record)
+                vis_huds.append(step_fe.hud)
+                vis_actions.append(step_act)
+                vis_rids.append(outcome.response_id)
+                vis_turns.append(visual_turn)
+                vis_changed.append(bool(changed))
+                vis_valid.append(not bool(outcome.invalid_action))
+                step_idx += 1
+                steps_in_turn += 1
+
+                logger.info(
+                    "[dual-vision] match=%s turn=%d step=%d phase=%s "
+                    "gold=%s/%s hp=%s+%s tier=%s som=(S%d/B%d/H%d) "
+                    "act=%s jepa_score=%.1fms jepa_p=%s rerank=%s changed=%s",
+                    match_id,
+                    visual_turn,
+                    step_idx,
+                    step_fe.hud.phase,
+                    step_fe.hud.gold_cur,
+                    step_fe.hud.gold_max,
+                    step_fe.hud.hp_cur,
+                    step_fe.hud.armor_cur,
+                    step_fe.hud.tavern_tier,
+                    len(step_fe.som.shop),
+                    len(step_fe.som.board),
+                    len(step_fe.som.hand),
+                    step_act.canonical_str(),
+                    float(step_jepa.get("score_ms", 0.0)),
+                    step_jepa.get("vlm_causal_prob"),
+                    bool(step_jepa.get("reranked", False)),
+                    changed,
+                )
+
+                if self.telemetry is not None:
+                    await self.telemetry.insert_turn(
+                        match_id=turn_record["match_id"],
+                        turn=turn_record["turn"],
+                        step_idx=turn_record["step_idx"],
+                        phase=turn_record["phase"],
+                        board_snapshot=turn_record["board_snapshot"],
+                        legal_actions=turn_record["legal_actions"],
+                        think_text=turn_record["think_text"],
+                        chosen_action_id=turn_record["chosen_action_id"],
+                        chosen_action_label=turn_record["chosen_action_label"],
+                        action_probs=turn_record["action_probs"],
+                        combat_hp_delta=0,
+                        step_reward=0.0,
+                        latency_ms=turn_record["latency_ms"],
+                        policy_version=turn_record["policy_version"],
+                    )
+                    turn_record["_persisted"] = True
+
+            final_state = self._hud_to_visual_state(
+                match_id, last_hud, visual_turn, placement=observed_placement
+            )
+            step_rewards, step_info = reward_oracle.compute_visual_rewards(
+                vis_huds,
+                vis_actions,
+                vis_rids,
+                turns=vis_turns,
+                state_changed=vis_changed,
+                action_valid=vis_valid,
+                placement=observed_placement,
+            )
+            return await self._finalize_dual_vision_match(
+                match_id=match_id,
+                started_at=started_at,
+                final_state=final_state,
+                steps=steps,
+                turn_records=turn_records,
+                step_rewards=step_rewards,
+                step_info=step_info,
+                turn_combat_deltas=turn_combat_deltas,
+                active_rule_ids=active_rule_ids,
+                skip_match_upsert_if_empty=(not registered),
+                mmr_before_override=match_mmr_before,
+                mmr_after_override=match_mmr_after,
+            )
+        finally:
+            if started_controller and controller is not None:
+                await controller.stop()
+
+    async def _finalize_dual_vision_match(
+        self,
+        *,
+        match_id: str,
+        started_at: str,
+        final_state: BattlegroundsState,
+        steps: list[StepOutcome],
+        turn_records: list[dict[str, Any]],
+        step_rewards: dict[str, float],
+        step_info: dict[str, dict[str, float]],
+        turn_combat_deltas: dict[int, int],
+        active_rule_ids: list[str],
+        skip_match_upsert_if_empty: bool = False,
+        mmr_before_override: int | None = None,
+        mmr_after_override: int | None = None,
+    ) -> dict[str, float]:
+        ended_at = _utc_now()
+        total_reward = (
+            placement_reward(final_state.placement)
+            if final_state.placement is not None
+            else (sum(step_rewards.values()) / max(1, len(step_rewards)))
+        )
+        hero_name = final_state.hero.name if final_state.hero else "Visual Hero"
+        hero_card_id = final_state.hero.card_id if final_state.hero else "VISUAL_HERO"
+        archetype = "PureVision"
+
+        if self.dataset_recorder is not None and (
+            steps or self.dataset_recorder.has_live_match(match_id)
+        ):
+            turn_rewards = {
+                outcome.step_idx: float(step_rewards.get(outcome.response_id, 0.0))
+                for outcome in steps
+            }
+            self.dataset_recorder.finalize_match(
+                match_id=match_id,
+                started_at=started_at,
+                ended_at=ended_at,
+                hero=hero_name,
+                placement=final_state.placement,
+                final_turn=final_state.turn,
+                final_reward=total_reward,
+                turn_rewards=turn_rewards,
+                policy_version=self.policy_version,
+                adapter_path=self.adapter_path or None,
+            )
+
+        resolved_mmr_before = (
+            mmr_before_override
+            if mmr_before_override is not None
+            else self.current_mmr
+        )
+        resolved_mmr_after = mmr_after_override
+        if resolved_mmr_after is not None:
+            self.current_mmr = int(resolved_mmr_after)
+
+        match_persisted = not (skip_match_upsert_if_empty and not steps)
+        if self.telemetry is not None:
+            for outcome, rec in zip(steps, turn_records):
+                delta = turn_combat_deltas.get(outcome.turn, 0)
+                reward_val = step_rewards.get(outcome.response_id, 0.0)
+                if rec.get("_persisted"):
+                    await self.telemetry.update_turn_reward(
+                        match_id=rec["match_id"],
+                        turn=rec["turn"],
+                        step_idx=rec["step_idx"],
+                        combat_hp_delta=delta,
+                        step_reward=reward_val,
+                    )
+            if match_persisted:
+                await self.telemetry.upsert_match(
+                    match_id=match_id,
+                    started_at=started_at,
+                    ended_at=ended_at,
+                    hero_name=hero_name,
+                    hero_card_id=hero_card_id,
+                    placement=final_state.placement,
+                    mmr_before=resolved_mmr_before,
+                    mmr_after=resolved_mmr_after,
+                    turns_played=final_state.turn,
+                    total_reward=total_reward,
+                    policy_version=self.policy_version,
+                    archetype_tag=archetype,
+                    is_milestone=(final_state.placement == 1),
+                    milestone_note=(
+                        "1st place victory" if final_state.placement == 1 else None
+                    ),
+                )
+        if match_persisted:
+            self._finalized_match_ids.add(match_id)
+        if (
+            self.playbook is not None
+            and final_state.placement is not None
+            and active_rule_ids
+        ):
+            updated_rules = self.playbook.record_match_outcome(
+                active_rule_ids, placement=final_state.placement
+            )
+            if self.telemetry is not None:
+                for rule in updated_rules:
+                    await self.telemetry.upsert_playbook_rule(rule.to_supabase_row())
+
+        self.last_match_summary = MatchSummary(
+            match_id=match_id,
+            started_at=started_at,
+            ended_at=ended_at,
+            hero_name=hero_name,
+            hero_card_id=hero_card_id,
+            placement=final_state.placement,
+            turns_played=final_state.turn,
+            total_reward=total_reward,
+            policy_version=self.policy_version,
+            archetype_tag=archetype,
+            response_ids=[s.response_id for s in steps],
+            step_turns=[s.turn for s in steps],
+            step_rewards=step_rewards,
+            step_info=step_info,
+            step_state_changed=[bool(s.state_changed) for s in steps],
+            step_action_valid=[not bool(s.invalid_action) for s in steps],
+        )
+        return step_rewards
 
     async def _finalize_match(
         self,
@@ -2866,9 +3747,7 @@ class BattlegroundsAgent(AgentBase):
             self.current_mmr = int(resolved_mmr_after)
 
         match_persisted = not (
-            skip_match_upsert_if_empty
-            and not steps
-            and final_state.turn == 0
+            skip_match_upsert_if_empty and not steps and final_state.turn == 0
         )
         if self.telemetry is not None:
             for outcome, rec in zip(steps, turn_records):

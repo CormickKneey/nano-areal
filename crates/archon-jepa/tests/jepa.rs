@@ -237,10 +237,12 @@ async fn jepa_api_encode_score_train_status() {
             vision_features: Some(batch[0].vision_t.clone()),
             image_base64: None,
             hud_features: batch[0].hud_t.clone(),
+            return_vision_features: true,
         })
         .await
         .expect("encode");
     assert_eq!(enc.latent.len(), cfg.latent_dim);
+    assert_eq!(enc.vision_features.as_ref().map(Vec::len), Some(cfg.vision_dim));
 
     let scored = api
         .score(ScoreRequest {

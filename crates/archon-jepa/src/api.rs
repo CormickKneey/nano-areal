@@ -25,7 +25,10 @@ pub struct EncodeRequest {
     pub vision_features: Option<Vec<f32>>,
     #[serde(default)]
     pub image_base64: Option<String>,
+    #[serde(default)]
     pub hud_features: Vec<f32>,
+    #[serde(default)]
+    pub return_vision_features: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -33,6 +36,8 @@ pub struct EncodeResponse {
     pub latent: Vec<f32>,
     pub value: ValueEstimate,
     pub latency_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_features: Option<Vec<f32>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -196,6 +201,7 @@ impl<B: Backend> JepaApi<B> {
                 expected_hp_delta: vh[2],
             },
             latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            vision_features: if req.return_vision_features { Some(vision) } else { None },
         })
     }
 

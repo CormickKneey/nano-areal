@@ -130,7 +130,7 @@ pub struct TrainArgs {
     #[arg(long)]
     #[arg(help = "Serve a LoRA policy and train it on the episodes the agent rewards over `/v1/rl/groups`")]
     train: bool,
-    #[arg(long, requires = "train")]
+    #[arg(long, alias = "rl-output-dir", requires = "train")]
     #[arg(help = "Run directory: config, metrics.jsonl, trajectories, adapter")]
     out: Option<PathBuf>,
     #[arg(long, requires = "train")]

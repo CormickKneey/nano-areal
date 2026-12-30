@@ -1,16 +1,26 @@
 from __future__ import annotations
 
+import atexit
 import base64
+import hashlib
 import io
 import math
+import os
 import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont
 
 from skydive.duplex import (
     _ocr_pil_image_macos_vision,
@@ -101,13 +111,252 @@ DUAL_VISION_SYSTEM_PROMPT = (
     "<action>OP</action>"
 )
 
-_GOLD_SLASH_RE = re.compile(r"(\d{1,2})\s*[/|\\:I]\s*(\d{1,2})")
+_GOLD_SLASH_RE = re.compile(r"(\d{1,2})\s*[/|\\:Il;.,-]\s*(\d{1,2})")
 _INT_TOKEN_RE = re.compile(r"\d{1,2}")
 _WOOD_RGB = np.array([196.0, 140.0, 94.0], dtype=np.float32)
-_NAVY_RGB = np.array([42.0, 48.0, 74.0], dtype=np.float32)
 _GOLD_COIN_X0 = 0.713
 _GOLD_COIN_DX = 0.0167
 _GOLD_COIN_Y = 0.928
+
+_STREAM_OCR_OBJC_SRC = (
+    r"""
+#import <Foundation/Foundation.h>
+#import <Vision/Vision.h>
+#import <stdio.h>
+#import <stdlib.h>
+
+int main(int argc, const char * argv[]) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
+    req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    req.usesLanguageCorrection = NO;
+    req.recognitionLanguages = @[@"en-US"];
+    req.minimumTextHeight = 0.02f;
+
+    unsigned int len = 0;
+    while (fread(&len, sizeof(unsigned int), 1, stdin) == 1) {
+        if (len == 0 || len > 32 * 1024 * 1024) break;
+        void *buf = malloc(len);
+        if (!buf || fread(buf, 1, len, stdin) != len) {
+            free(buf);
+            break;
+        }
+        @autoreleasepool {
+            NSData *data = [NSData dataWithBytesNoCopy:buf length:len freeWhenDone:YES];
+            NSError *err = nil;
+            VNImageRequestHandler *handler =
+                [[VNImageRequestHandler alloc] initWithData:data options:@{}];
+            BOOL ok = [handler performRequests:@[req] error:&err];
+            if (!ok || err) {
+                printf("0\n");
+            } else {
+                NSArray *res = req.results;
+                printf("%lu\n", (unsigned long)res.count);
+                for (VNRecognizedTextObservation *obs in res) {
+                    NSArray<VNRecognizedText *> *cands = [obs topCandidates:1];
+                    if (cands.count > 0) {
+                        VNRecognizedText *top = cands[0];
+                        CGRect bb = obs.boundingBox;
+                        double y_top = 1.0 - (bb.origin.y + bb.size.height * 0.5);
+                        double x_mid = bb.origin.x + bb.size.width * 0.5;
+                        NSString *s1 =
+                            [top.string stringByReplacingOccurrencesOfString:@"\n"
+                                                                  withString:@" "];
+                        NSString *clean =
+                            [s1 stringByReplacingOccurrencesOfString:@"\t"
+                                                          withString:@" "];
+                        printf("%.4f\t%.4f\t%.4f\t%s\n",
+                               y_top, x_mid, top.confidence, [clean UTF8String]);
+                    } else {
+                        printf("0.0000\t0.0000\t0.0000\t\n");
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+""".strip()
+    + "\n"
+)
+
+_STREAM_OCR_LOCK = threading.Lock()
+_STREAM_OCR_BIN: Path | None = None
+_STREAM_OCR_PROC: subprocess.Popen[bytes] | None = None
+_STREAM_OCR_FAILED: bool = False
+_COMPOSITE_FONT: Any | None = None
+
+
+def _close_stream_ocr_proc() -> None:
+    global _STREAM_OCR_PROC
+    proc = _STREAM_OCR_PROC
+    _STREAM_OCR_PROC = None
+    if proc is not None:
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+atexit.register(_close_stream_ocr_proc)
+
+
+def _ensure_stream_ocr_binary() -> Path | None:
+    global _STREAM_OCR_BIN, _STREAM_OCR_FAILED
+    if sys.platform != "darwin":
+        return None
+    if _STREAM_OCR_BIN is not None and _STREAM_OCR_BIN.is_file():
+        return _STREAM_OCR_BIN
+    if _STREAM_OCR_FAILED:
+        return None
+    digest = hashlib.sha256(_STREAM_OCR_OBJC_SRC.encode("utf-8")).hexdigest()[:12]
+    cache_dir = Path.home() / ".cache" / "nano-areal"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        cache_dir = Path(tempfile.gettempdir())
+    target = cache_dir / f"skydive-vision-ocr-stream-{digest}"
+    if target.is_file() and os.access(target, os.X_OK):
+        _STREAM_OCR_BIN = target
+        return target
+    clang = shutil.which("clang")
+    if not clang:
+        _STREAM_OCR_FAILED = True
+        return None
+    tmp_src: Path | None = None
+    tmp_bin: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix=".m",
+            dir=str(cache_dir),
+            delete=False,
+        ) as sf:
+            sf.write(_STREAM_OCR_OBJC_SRC)
+            tmp_src = Path(sf.name)
+        tmp_bin = cache_dir / f"skydive-vision-ocr-stream-{digest}.{os.getpid()}.tmp"
+        proc = subprocess.run(
+            [
+                clang,
+                "-O2",
+                "-fobjc-arc",
+                "-framework",
+                "Foundation",
+                "-framework",
+                "Vision",
+                str(tmp_src),
+                "-o",
+                str(tmp_bin),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not tmp_bin.is_file():
+            _STREAM_OCR_FAILED = True
+            return None
+        os.chmod(tmp_bin, 0o755)
+        os.replace(tmp_bin, target)
+        tmp_bin = None
+        _STREAM_OCR_BIN = target
+        return target
+    except Exception:
+        _STREAM_OCR_FAILED = True
+        return None
+    finally:
+        for p in (tmp_src, tmp_bin):
+            if p is not None:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def _run_stream_vision_ocr(
+    pil_img: Image.Image,
+) -> list[tuple[float, float, float, str]] | None:
+    global _STREAM_OCR_PROC
+    if sys.platform != "darwin":
+        return None
+    buf = io.BytesIO()
+    pil_img.save(buf, format="PNG", compress_level=1)
+    data = buf.getvalue()
+    with _STREAM_OCR_LOCK:
+        binary = _ensure_stream_ocr_binary()
+        if binary is None:
+            return None
+        for _attempt in range(2):
+            if _STREAM_OCR_PROC is None or _STREAM_OCR_PROC.poll() is not None:
+                try:
+                    _STREAM_OCR_PROC = subprocess.Popen(
+                        [str(binary)],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except OSError:
+                    _STREAM_OCR_PROC = None
+                    return None
+            proc = _STREAM_OCR_PROC
+            if proc.stdin is None or proc.stdout is None:
+                _close_stream_ocr_proc()
+                continue
+            try:
+                proc.stdin.write(struct.pack("<I", len(data)))
+                proc.stdin.write(data)
+                proc.stdin.flush()
+                count_line = proc.stdout.readline()
+                if not count_line:
+                    _close_stream_ocr_proc()
+                    continue
+                n = int(count_line.decode("utf-8", errors="replace").strip())
+                items: list[tuple[float, float, float, str]] = []
+                for _ in range(max(0, n)):
+                    raw_line = proc.stdout.readline().decode("utf-8", errors="replace")
+                    parts = raw_line.rstrip("\r\n").split("\t")
+                    if len(parts) >= 4:
+                        items.append(
+                            (
+                                float(parts[0]),
+                                float(parts[1]),
+                                float(parts[2]),
+                                parts[3].strip(),
+                            )
+                        )
+                return items
+            except Exception:
+                _close_stream_ocr_proc()
+                continue
+    return None
+
+
+def _get_composite_font() -> Any:
+    global _COMPOSITE_FONT
+    if _COMPOSITE_FONT is not None:
+        return _COMPOSITE_FONT
+    for path in (
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/SFNS.ttf",
+    ):
+        if os.path.isfile(path):
+            try:
+                _COMPOSITE_FONT = ImageFont.truetype(path, 34)
+                return _COMPOSITE_FONT
+            except Exception:
+                pass
+    _COMPOSITE_FONT = ImageFont.load_default()
+    return _COMPOSITE_FONT
 
 
 @dataclass(frozen=True)
@@ -464,7 +713,7 @@ def classify_visual_phase(
         return "DISCOVER"
     if _is_game_over_visual(arr_f):
         return "GAME_OVER"
-    return "RECRUIT"
+    return "COMBAT"
 
 
 def _row_foreground_profile(
@@ -472,33 +721,41 @@ def _row_foreground_profile(
     *,
     y0: float,
     y1: float,
-    x0: float = 0.20,
-    x1: float = 0.80,
-) -> tuple[np.ndarray, float, float]:
+    x0: float = 0.218,
+    x1: float = 0.782,
+) -> tuple[np.ndarray, np.ndarray, float, float]:
     strip = _roi_slice(arr_f, x0, y0, x1, y1)
     r, g, b = strip[..., 0], strip[..., 1], strip[..., 2]
     is_wood_hue = (
-        (r > 108.0)
-        & (r < 242.0)
-        & (g > 72.0)
-        & (g < 198.0)
-        & (b > 38.0)
-        & (b < 148.0)
-        & ((r - g) > 16.0)
-        & ((r - g) < 80.0)
-        & ((g - b) > 16.0)
-        & ((g - b) < 74.0)
+        (r > 106.0)
+        & (r < 244.0)
+        & (g > 70.0)
+        & (g < 200.0)
+        & (b > 36.0)
+        & (b < 150.0)
+        & ((r - g) > 15.0)
+        & ((r - g) < 82.0)
+        & ((g - b) > 15.0)
+        & ((g - b) < 76.0)
     )
     gx = np.abs(np.diff(strip, axis=1, prepend=strip[:, :1, :])).mean(axis=-1)
     gy = np.abs(np.diff(strip, axis=0, prepend=strip[:1, :, :])).mean(axis=-1)
     edge = gx + gy
-    fg = ((~is_wood_hue) | (edge > 26.0)).astype(np.float32)
-    profile = fg.mean(axis=0)
-    return profile, x0, x1
+    fg = ((~is_wood_hue) | (edge > 25.0)).astype(np.float32)
+
+    sh = strip.shape[0]
+    bot = strip[int(sh * 0.65) :, :, :]
+    br, bg, bb = bot[..., 0], bot[..., 1], bot[..., 2]
+    red_gem = (br > 135.0) & (br > bg + 40.0) & (br > bb + 40.0)
+    gold_gem = (br > 165.0) & (bg > 120.0) & (bb < 85.0) & ((br - bb) > 70.0)
+    dark_rim = (br < 55.0) & (bg < 55.0) & (bb < 65.0)
+    anchor = (red_gem | gold_gem | dark_rim).astype(np.float32).mean(axis=0)
+    return fg.mean(axis=0), anchor, x0, x1
 
 
 def _centered_row_slots(
     profile: np.ndarray,
+    anchor: np.ndarray,
     *,
     x0: float,
     x1: float,
@@ -510,19 +767,19 @@ def _centered_row_slots(
     card_half_w: float,
     prefix: str,
     category: str,
-    min_occ: float = 0.26,
+    min_occ: float = 0.27,
 ) -> list[SomSlot]:
     n_cols = len(profile)
     if n_cols < 8:
         return []
     span = x1 - x0
 
-    def _window_occ(cx: float, hw: float) -> float:
+    def _window_mean(arr: np.ndarray, cx: float, hw: float) -> float:
         i0 = max(0, int(((cx - hw) - x0) / span * n_cols))
         i1 = min(n_cols, int(((cx + hw) - x0) / span * n_cols))
         if i1 <= i0:
             return 0.0
-        return float(profile[i0:i1].mean())
+        return float(arr[i0:i1].mean())
 
     def _centers_for(count: int) -> list[float]:
         if count <= 0:
@@ -533,7 +790,7 @@ def _centered_row_slots(
         start = 0.50 - 0.5 * (count - 1) * sp
         return [start + i * sp for i in range(count)]
 
-    empty_score = float(np.maximum(0.0, 0.24 - profile).mean())
+    empty_score = float(np.maximum(0.0, 0.24 - profile).mean()) + 0.04
     best_n = 0
     best_score = empty_score
     best_centers: list[float] = []
@@ -544,9 +801,13 @@ def _centered_row_slots(
 
     for cand_n in range(1, max_n + 1):
         centers = _centers_for(cand_n)
-        occs = [_window_occ(c, card_half_w * 0.85) for c in centers]
-        if min(occs) < min_occ * 0.82 or (sum(occs) / cand_n) < min_occ:
+        occs = [_window_mean(profile, c, card_half_w * 0.82) for c in centers]
+        if min(occs) < min_occ * 0.80 or (sum(occs) / cand_n) < min_occ:
             continue
+        ancs = [_window_mean(anchor, c, card_half_w * 0.90) for c in centers]
+        if max(ancs) < 0.025 and (sum(occs) / cand_n) < 0.55:
+            continue
+
         mask = np.zeros(n_cols, dtype=np.float32)
         for c in centers:
             mask[(xs >= c - card_half_w) & (xs <= c + card_half_w)] = 1.0
@@ -557,7 +818,23 @@ def _centered_row_slots(
         iou = float((fg_bin * mask).sum()) / max(
             1.0, float(np.maximum(fg_bin, mask).sum())
         )
-        score = 0.55 * iou + 0.45 * inside_hit - 0.35 * outside_fp
+        anchor_bonus = min(0.12, 0.40 * (sum(ancs) / cand_n))
+        valley_bonus = 0.0
+        if cand_n >= 2:
+            gaps = [
+                _window_mean(profile, 0.5 * (centers[i] + centers[i + 1]), 0.008)
+                for i in range(cand_n - 1)
+            ]
+            dip = max(0.0, (sum(occs) / cand_n) - (sum(gaps) / len(gaps)))
+            valley_bonus = min(0.10, 0.25 * dip)
+
+        score = (
+            0.52 * iou
+            + 0.40 * inside_hit
+            + anchor_bonus
+            + valley_bonus
+            - 0.38 * outside_fp
+        )
         if score > best_score:
             best_score = score
             best_n = cand_n
@@ -777,38 +1054,44 @@ def detect_som_slots(
         hero_choices = _detect_hero_choice_slots(arr_f)
     elif phase == "DISCOVER":
         discover = _detect_discover_slots(arr_f)
-    elif phase in ("RECRUIT", "COMBAT"):
+    elif phase in ("RECRUIT", "COMBAT") and _is_wood_board_visible(arr_f):
         if phase == "RECRUIT":
-            shop_prof, sx0, sx1 = _row_foreground_profile(arr_f, y0=0.285, y1=0.435)
+            shop_prof, shop_anc, sx0, sx1 = _row_foreground_profile(
+                arr_f, y0=0.285, y1=0.435, x0=0.218, x1=0.782
+            )
             shop = _centered_row_slots(
                 shop_prof,
+                shop_anc,
                 x0=sx0,
                 x1=sx1,
                 y_center=0.362,
                 half_h=0.078,
                 max_n=7,
-                spacing_small=0.082,
-                spacing_large=0.074,
-                card_half_w=0.036,
+                spacing_small=0.0815,
+                spacing_large=0.0735,
+                card_half_w=0.035,
                 prefix="S",
                 category="shop",
                 min_occ=0.28,
             )
             hand = _detect_hand_slots(arr_f)
-        board_prof, bx0, bx1 = _row_foreground_profile(arr_f, y0=0.485, y1=0.635)
+        board_prof, board_anc, bx0, bx1 = _row_foreground_profile(
+            arr_f, y0=0.485, y1=0.635, x0=0.218, x1=0.782
+        )
         board = _centered_row_slots(
             board_prof,
+            board_anc,
             x0=bx0,
             x1=bx1,
             y_center=0.555,
             half_h=0.078,
             max_n=7,
-            spacing_small=0.084,
-            spacing_large=0.075,
-            card_half_w=0.037,
+            spacing_small=0.0785,
+            spacing_large=0.0725,
+            card_half_w=0.035,
             prefix="B",
             category="board",
-            min_occ=0.26,
+            min_occ=0.27,
         )
 
     buttons = _build_fixed_buttons()
@@ -1036,10 +1319,10 @@ def _extract_tavern_tier_from_stars(arr_f: np.ndarray) -> int | None:
     if float(purple.mean()) < 0.10:
         return None
     yellow = (
-        (patch[..., 0] > 165.0)
-        & (patch[..., 1] > 125.0)
-        & (patch[..., 2] < 95.0)
-        & ((patch[..., 0] - patch[..., 2]) > 85.0)
+        (patch[..., 0] > 150.0)
+        & (patch[..., 1] > 110.0)
+        & (patch[..., 2] < 105.0)
+        & ((patch[..., 0] - patch[..., 2]) > 65.0)
     )
     h, w = yellow.shape
     vis = np.zeros((h, w), dtype=bool)
@@ -1062,7 +1345,7 @@ def _extract_tavern_tier_from_stars(arr_f: np.ndarray) -> int | None:
         if sz >= 1:
             comps += 1
     y_frac = float(yellow.mean())
-    if comps >= 1 and comps <= 6:
+    if 1 <= comps <= 6:
         if comps == 1 and y_frac > 0.045:
             return min(6, max(2, int(round(y_frac / 0.018))))
         return comps
@@ -1096,32 +1379,122 @@ def _has_armor_shield(arr_f: np.ndarray) -> bool:
     return float(silver.mean()) > 0.16
 
 
-def _prepare_glyph_crop(
+def _smooth_digit_patch(
     rgb: np.ndarray,
     box: tuple[float, float, float, float],
-    *,
-    mode: Literal["white", "red_white", "green_white"],
+    kind: Literal["white", "hp", "upg"],
 ) -> Image.Image:
-    patch = _roi_slice(rgb.astype(np.float32), *box)
-    r, g, b = patch[..., 0], patch[..., 1], patch[..., 2]
+    patch = _roi_slice(rgb, *box)
+    im_raw = Image.fromarray(patch, mode="RGB")
+    scale = max(3, int(round(68.0 / max(1, im_raw.height))))
+    up = im_raw.resize(
+        (im_raw.width * scale, im_raw.height * scale), Image.Resampling.BICUBIC
+    )
+    arr = np.asarray(up, dtype=np.float32)
+    r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
     lum = 0.299 * r + 0.587 * g + 0.114 * b
     mx = np.maximum(np.maximum(r, g), b)
     mn = np.minimum(np.minimum(r, g), b)
     sat = (mx - mn) / np.maximum(mx, 1.0)
-    white_fg = (lum > 170.0) & (sat < 0.35)
-    if mode == "red_white":
-        red_fg = (r > 165.0) & (g < 85.0) & (b < 85.0)
-        fg = white_fg | red_fg
-    elif mode == "green_white":
-        green_fg = (g > 155.0) & (r < 120.0) & (b < 110.0)
-        fg = white_fg | green_fg
+    white = np.clip((lum - 140.0) / 80.0, 0.0, 1.0) * np.clip(
+        (0.48 - sat) / 0.25, 0.0, 1.0
+    )
+    if kind == "hp":
+        red = (
+            np.clip((r - 140.0) / 75.0, 0.0, 1.0)
+            * np.clip((105.0 - g) / 60.0, 0.0, 1.0)
+            * np.clip((105.0 - b) / 60.0, 0.0, 1.0)
+        )
+        score = np.maximum(white, red)
+    elif kind == "upg":
+        green = (
+            np.clip((g - 150.0) / 75.0, 0.0, 1.0)
+            * np.clip((g - r - 20.0) / 50.0, 0.0, 1.0)
+            * np.clip((g - b - 35.0) / 60.0, 0.0, 1.0)
+        )
+        score = np.maximum(white, green)
     else:
-        fg = white_fg
-    mask = np.where(fg, 0, 255).astype(np.uint8)
-    im = Image.fromarray(mask, mode="L").convert("RGB")
-    scale = max(3, int(math.ceil(72.0 / max(1, im.height))))
-    im = im.resize((im.width * scale, im.height * scale), Image.Resampling.BICUBIC)
-    return ImageOps.expand(im, border=20, fill=(255, 255, 255))
+        score = white
+    gray = np.clip(255.0 * (1.0 - score), 0.0, 255.0).astype(np.uint8)
+    return Image.fromarray(gray, mode="L").convert("RGB")
+
+
+def build_hud_composite_strip(
+    rgb: np.ndarray,
+    *,
+    include_armor: bool = True,
+    include_upgrade: bool = True,
+) -> tuple[Image.Image, list[str]]:
+    specs: list[
+        tuple[str, tuple[float, float, float, float], Literal["white", "hp", "upg"]]
+    ] = [
+        ("GOLD", (0.646, 0.908, 0.703, 0.949), "white"),
+        ("HP", (0.524, 0.802, 0.562, 0.854), "hp"),
+    ]
+    if include_armor:
+        specs.append(("ARM", (0.524, 0.742, 0.562, 0.796), "white"))
+    if include_upgrade:
+        specs.append(("UPG", (0.384, 0.114, 0.417, 0.160), "upg"))
+
+    row_h = 80
+    canvas = Image.new("RGB", (390, row_h * len(specs) + 16), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+    font = _get_composite_font()
+    keys: list[str] = []
+    for i, (tag, box, kind) in enumerate(specs):
+        keys.append(tag)
+        patch = _smooth_digit_patch(rgb, box, kind)
+        scale = min(210.0 / max(1, patch.width), 62.0 / max(1, patch.height))
+        pw = max(1, int(round(patch.width * scale)))
+        ph = max(1, int(round(patch.height * scale)))
+        patch = patch.resize((pw, ph), Image.Resampling.BICUBIC)
+        y_off = 8 + i * row_h
+        draw.text((12, y_off + 20), f"{tag}:", fill=(10, 10, 10), font=font)
+        canvas.paste(patch, (148, y_off + (row_h - ph) // 2))
+    return canvas, keys
+
+
+def _clean_ocr_digits(text: str) -> str:
+    return (
+        text.replace("O", "0")
+        .replace("o", "0")
+        .replace("l", "1")
+        .replace("I", "1")
+        .replace("S", "5")
+        .replace("B", "8")
+    )
+
+
+def _parse_int_candidate(text: str, *, lo: int, hi: int) -> int | None:
+    cleaned = _clean_ocr_digits(text)
+    m = _INT_TOKEN_RE.search(cleaned)
+    if not m:
+        return None
+    val = int(m.group(0))
+    return val if lo <= val <= hi else None
+
+
+def _parse_gold_candidate(text: str) -> tuple[int | None, int | None]:
+    cleaned = _clean_ocr_digits(text)
+    m = _GOLD_SLASH_RE.search(cleaned)
+    if m:
+        c, mx = int(m.group(1)), int(m.group(2))
+        if 0 <= c <= 30 and 1 <= mx <= 30 and c <= mx + 10:
+            return c, mx
+    digits = re.sub(r"\D+", "", cleaned)
+    if len(digits) == 2:
+        c, mx = int(digits[0]), int(digits[1])
+        if 0 <= c <= mx and 1 <= mx <= 9:
+            return c, mx
+    if len(digits) == 4 and digits.endswith("10"):
+        c = int(digits[:2])
+        if 0 <= c <= 20:
+            return c, 10
+    if len(digits) == 3 and digits.endswith("10"):
+        c = int(digits[0])
+        if 0 <= c <= 10:
+            return c, 10
+    return None, None
 
 
 def _ocr_int_from_results(
@@ -1135,19 +1508,9 @@ def _ocr_int_from_results(
     for text, conf in sorted(results, key=lambda x: x[1], reverse=True):
         if conf < 0.25:
             continue
-        cleaned = (
-            text.replace("O", "0")
-            .replace("o", "0")
-            .replace("l", "1")
-            .replace("I", "1")
-            .replace("S", "5")
-            .replace("B", "8")
-        )
-        m = _INT_TOKEN_RE.search(cleaned)
-        if m:
-            val = int(m.group(0))
-            if lo <= val <= hi:
-                return val
+        val = _parse_int_candidate(text, lo=lo, hi=hi)
+        if val is not None:
+            return val
     return None
 
 
@@ -1159,12 +1522,9 @@ def _ocr_gold_from_results(
     for text, conf in sorted(results, key=lambda x: x[1], reverse=True):
         if conf < 0.25:
             continue
-        cleaned = text.replace("O", "0").replace("o", "0").replace("l", "1")
-        m = _GOLD_SLASH_RE.search(cleaned)
-        if m:
-            c, mx = int(m.group(1)), int(m.group(2))
-            if 0 <= c <= 30 and 1 <= mx <= 30 and c <= mx + 10:
-                return c, mx
+        c, mx = _parse_gold_candidate(text)
+        if c is not None and mx is not None:
+            return c, mx
     return None, None
 
 
@@ -1193,8 +1553,6 @@ def extract_visual_hud(
     mmr: int | None = None
     timer_rope_active = False
 
-    runner = ocr_fn if ocr_fn is not None else _ocr_pil_image_macos_vision
-
     if phase in ("RECRUIT", "COMBAT", "DISCOVER"):
         gold_cur, gold_max = _extract_gold_from_coins(arr_f)
         tavern_tier = _extract_tavern_tier_from_stars(arr_f)
@@ -1203,39 +1561,99 @@ def extract_visual_hud(
         if not has_arm:
             armor_cur = 0
 
-        if enable_ocr:
-            if gold_cur is None or (gold_max is not None and gold_max >= 10):
-                g_img = _prepare_glyph_crop(
-                    arr, (0.642, 0.905, 0.706, 0.952), mode="white"
+        if enable_ocr and _is_wood_board_visible(arr_f):
+            if ocr_fn is not None:
+                if gold_cur is None or (gold_max is not None and gold_max >= 10):
+                    g_img = _smooth_digit_patch(
+                        arr, (0.646, 0.908, 0.703, 0.949), "white"
+                    )
+                    oc, om = _ocr_gold_from_results(ocr_fn(g_img))
+                    if oc is not None and om is not None:
+                        gold_cur, gold_max = oc, om
+                hp_img = _smooth_digit_patch(arr, (0.524, 0.802, 0.562, 0.854), "hp")
+                hp_cur = _ocr_int_from_results(ocr_fn(hp_img), lo=0, hi=99)
+                if has_arm:
+                    arm_img = _smooth_digit_patch(
+                        arr, (0.524, 0.742, 0.562, 0.796), "white"
+                    )
+                    armor_cur = _ocr_int_from_results(ocr_fn(arm_img), lo=0, hi=99)
+                if phase == "RECRUIT":
+                    upg_img = _smooth_digit_patch(
+                        arr, (0.384, 0.114, 0.417, 0.160), "upg"
+                    )
+                    upgrade_cost = _ocr_int_from_results(ocr_fn(upg_img), lo=0, hi=15)
+            else:
+                comp_img, keys = build_hud_composite_strip(
+                    arr,
+                    include_armor=has_arm,
+                    include_upgrade=(phase == "RECRUIT"),
                 )
-                oc, om = _ocr_gold_from_results(runner(g_img))
-                if oc is not None and om is not None:
-                    gold_cur, gold_max = oc, om
-            hp_img = _prepare_glyph_crop(
-                arr, (0.520, 0.795, 0.568, 0.858), mode="red_white"
-            )
-            hp_cur = _ocr_int_from_results(runner(hp_img), lo=0, hi=99)
-            if has_arm:
-                arm_img = _prepare_glyph_crop(
-                    arr, (0.520, 0.738, 0.568, 0.800), mode="white"
-                )
-                armor_cur = _ocr_int_from_results(runner(arm_img), lo=0, hi=99)
-            if phase == "RECRUIT":
-                upg_img = _prepare_glyph_crop(
-                    arr, (0.376, 0.110, 0.424, 0.168), mode="green_white"
-                )
-                upgrade_cost = _ocr_int_from_results(runner(upg_img), lo=0, hi=15)
+                rows_res = _run_stream_vision_ocr(comp_img)
+                if rows_res:
+                    n_rows = len(keys)
+                    by_key: dict[str, list[tuple[float, str]]] = {k: [] for k in keys}
+                    for y_top, x_mid, conf, txt in rows_res:
+                        if x_mid < 0.30 or conf < 0.20:
+                            continue
+                        row_idx = min(
+                            n_rows - 1, max(0, int(math.floor(y_top * n_rows)))
+                        )
+                        by_key[keys[row_idx]].append((conf, txt))
+                    for conf_txt in sorted(by_key.get("GOLD", []), reverse=True):
+                        oc, om = _parse_gold_candidate(conf_txt[1])
+                        if oc is not None and om is not None:
+                            gold_cur, gold_max = oc, om
+                            break
+                    for conf_txt in sorted(by_key.get("HP", []), reverse=True):
+                        val = _parse_int_candidate(conf_txt[1], lo=0, hi=99)
+                        if val is not None:
+                            hp_cur = val
+                            break
+                    if has_arm:
+                        for conf_txt in sorted(by_key.get("ARM", []), reverse=True):
+                            val = _parse_int_candidate(conf_txt[1], lo=0, hi=99)
+                            if val is not None:
+                                armor_cur = val
+                                break
+                    if phase == "RECRUIT":
+                        for conf_txt in sorted(by_key.get("UPG", []), reverse=True):
+                            val = _parse_int_candidate(conf_txt[1], lo=0, hi=15)
+                            if val is not None:
+                                upgrade_cost = val
+                                break
 
     elif phase == "GAME_OVER" and enable_ocr:
         center = Image.fromarray(_roi_slice(arr, 0.25, 0.15, 0.75, 0.65), mode="RGB")
-        res = runner(center)
-        if res:
-            joined = " ".join(t for t, _ in res)
-            placement = extract_placement_from_text(joined)
+        if ocr_fn is not None:
+            res = ocr_fn(center)
+            if res:
+                placement = extract_placement_from_text(" ".join(t for t, _ in res))
+        else:
+            stream_res = _run_stream_vision_ocr(center)
+            if stream_res:
+                placement = extract_placement_from_text(
+                    " ".join(t for _, _, _, t in stream_res)
+                )
+            else:
+                res = _ocr_pil_image_macos_vision(center)
+                if res:
+                    placement = extract_placement_from_text(" ".join(t for t, _ in res))
 
     elif phase == "BG_LOBBY" and enable_ocr:
         jpeg = raw_bytes if raw_bytes is not None else _encode_jpeg(arr)
-        mmr = extract_bg_lobby_rating(jpeg, screen="BG_LOBBY", ocr_fn=ocr_fn)
+        if ocr_fn is not None:
+            mmr = extract_bg_lobby_rating(jpeg, screen="BG_LOBBY", ocr_fn=ocr_fn)
+        else:
+
+            def _stream_adapter(crop: Any) -> list[tuple[str, float]] | None:
+                sr = _run_stream_vision_ocr(crop)
+                if sr is None:
+                    return _ocr_pil_image_macos_vision(crop)
+                return [(t, c) for _, _, c, t in sr]
+
+            mmr = extract_bg_lobby_rating(
+                jpeg, screen="BG_LOBBY", ocr_fn=_stream_adapter
+            )
 
     dt_ms = (time.perf_counter() - t0) * 1000.0
     return VisualHudState(

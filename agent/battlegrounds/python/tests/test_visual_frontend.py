@@ -1,11 +1,21 @@
 from __future__ import annotations
 
+import asyncio
 import io
+import json
 
+import httpx
 import numpy as np
 from PIL import Image, ImageDraw
 
-from skydive.executor import BoardGeometry, ExecutionResult
+from skydive.agent import BattlegroundsAgent
+from skydive.archon import ArchonClient
+from skydive.executor import (
+    BoardGeometry,
+    CapturedFrame,
+    DryRunExecutor,
+    ExecutionResult,
+)
 from skydive.games import HearthstoneBGPlugin
 from skydive.plugin import (
     VisualAction,
@@ -21,6 +31,7 @@ from skydive.visual_frontend import (
     VisualHudState,
     VisualRewardOracle,
     build_dual_vision_prompt,
+    build_hud_composite_strip,
     detect_som_slots,
     extract_visual_hud,
     render_som_overlay,
@@ -378,3 +389,216 @@ def test_dual_vision_plugin_and_action_aliases():
         ExecutionResult(ok=True, mode="dry-run"),
     )
     assert fb.action_valid is True
+
+
+def test_hud_composite_strip_and_single_call_ocr():
+    frame = _make_synthetic_recruit_frame(
+        shop_n=4, board_n=3, hand_n=2, gold_cur=6, gold_max=8, tier=3
+    )
+    strip_img, labels = build_hud_composite_strip(
+        frame, include_armor=True, include_upgrade=True
+    )
+    assert strip_img.width >= 180 and strip_img.height >= 120
+    assert labels == ["GOLD", "HP", "ARM", "UPG"]
+
+    strip_no_arm, labels_no_arm = build_hud_composite_strip(
+        frame, include_armor=False, include_upgrade=False
+    )
+    assert labels_no_arm == ["GOLD", "HP"]
+    assert strip_no_arm.height < strip_img.height
+
+
+def test_archon_client_jepa_http_endpoints():
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path == "/v1/jepa/status":
+            return httpx.Response(200, json={"steps": 3, "shared_vit_attached": True})
+        if request.url.path == "/v1/jepa/encode":
+            body = json.loads(request.content)
+            assert body.get("return_vision_features") is True
+            return httpx.Response(
+                200,
+                json={
+                    "latent": [0.1] * 8,
+                    "vision_features": [0.2] * 16,
+                    "latency_ms": 1.5,
+                },
+            )
+        if request.url.path == "/v1/jepa/score":
+            body = json.loads(request.content)
+            n = len(body["candidates"])
+            return httpx.Response(
+                200,
+                json={
+                    "ranked": [
+                        {
+                            "index": i,
+                            "label": body["candidates"][i]["label"],
+                            "state_changed_prob": 0.9 if i == 1 else 0.1,
+                            "score": 0.9 if i == 1 else 0.1,
+                        }
+                        for i in reversed(range(n))
+                    ],
+                    "latency_ms": 1.2,
+                },
+            )
+        if request.url.path == "/v1/jepa/train_step":
+            return httpx.Response(200, json={"step": 4, "total_loss": 0.42})
+        return httpx.Response(404)
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://test.local"
+        ) as http:
+            client = ArchonClient("http://test.local", http_client=http)
+            st = await client.jepa_status()
+            assert st["shared_vit_attached"] is True
+            enc = await client.jepa_encode(
+                image_base64="AA==",
+                hud_features=[0.0] * 4,
+                return_vision_features=True,
+            )
+            assert len(enc["latent"]) == 8
+            sc = await client.jepa_score(
+                latent=enc["latent"],
+                candidates=[
+                    {"op": "BUY", "label": "BUY(0)"},
+                    {"op": "UPGRADE", "label": "UPGRADE"},
+                ],
+            )
+            assert sc["ranked"][0]["index"] == 1
+            tr = await client.jepa_train_step([{"match_id": "m1"}])
+            assert tr["step"] == 4
+
+    asyncio.run(_run())
+    assert seen_paths == [
+        "/v1/jepa/status",
+        "/v1/jepa/encode",
+        "/v1/jepa/score",
+        "/v1/jepa/train_step",
+    ]
+
+
+def test_dual_vision_live_zero_powerlog_and_jepa_rerank():
+    recruit_a = _to_jpeg(
+        _make_synthetic_recruit_frame(shop_n=4, board_n=2, hand_n=1, gold_cur=6)
+    )
+    recruit_b = _to_jpeg(
+        _make_synthetic_recruit_frame(shop_n=3, board_n=3, hand_n=1, gold_cur=3)
+    )
+    lobby_rgb = np.full((540, 960, 3), 24, dtype=np.uint8)
+    lobby_jpeg = _to_jpeg(lobby_rgb)
+
+    class SequenceExecutor(DryRunExecutor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seq = [recruit_a, recruit_a, recruit_b, lobby_jpeg, lobby_jpeg]
+            self.idx = 0
+            self.executed_labels: list[str] = []
+
+        async def capture_frame(
+            self, width: int = 640, height: int = 360, quality: int = 70
+        ) -> CapturedFrame:
+            raw = self.seq[min(self.idx, len(self.seq) - 1)]
+            self.idx += 1
+            return CapturedFrame(
+                jpeg_bytes=raw,
+                width=width,
+                height=height,
+                timestamp=float(self.idx),
+            )
+
+        async def execute_commands(
+            self, commands, *, label: str = "", pickup_drop: bool = True
+        ) -> ExecutionResult:
+            self.executed_labels.append(label)
+            return ExecutionResult(ok=True, mode="vm")
+
+    chat_calls = {"n": 0}
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            chat_calls["n"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"resp-{chat_calls['n']}",
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": "test-vlm",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": (
+                                    "<think>buy S0</think><action>BUY(0)</action>"
+                                ),
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/v1/jepa/encode":
+            return httpx.Response(
+                200,
+                json={
+                    "latent": [0.1] * 8,
+                    "vision_features": [0.1] * 16,
+                    "latency_ms": 1.0,
+                },
+            )
+        if request.url.path == "/v1/jepa/score":
+            body = json.loads(request.content)
+            cands = body["candidates"]
+            ranked = []
+            for i, cand in enumerate(cands):
+                p = 0.12 if i == 0 else (0.88 if cand.get("op") == "UPGRADE" else 0.40)
+                ranked.append(
+                    {
+                        "candidate_index": i,
+                        "label": cand.get("label", ""),
+                        "state_changed_prob": p,
+                        "score": p,
+                    }
+                )
+            ranked.sort(key=lambda r: r["score"], reverse=True)
+            return httpx.Response(200, json={"ranked": ranked, "latency_ms": 1.1})
+        return httpx.Response(200, json={"step": 1, "total_loss": 0.1})
+
+    async def _run() -> tuple[BattlegroundsAgent, SequenceExecutor, dict[str, float]]:
+        ex = SequenceExecutor()
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(http_handler), base_url="http://test.local"
+        ) as http:
+            archon = ArchonClient("http://test.local", http_client=http)
+            agent = BattlegroundsAgent(
+                executor=ex,
+                tailer=None,
+                policy_mode="dual-vision",
+                action_settle_s=0.01,
+                max_total_steps=1,
+                duplex_enabled=False,
+                visual_ui_grounding=False,
+                jepa_client=archon,
+                jepa_causal_filter=True,
+                jepa_online_train=True,
+            )
+            rewards = await agent.run(
+                {"mode": "vm", "match_id": "vis-e2e-1"},
+                base_url="http://test.local/v1",
+                api_key="test-key",
+                http_client=http,
+            )
+            return agent, ex, rewards
+
+    agent, ex, rewards = asyncio.run(_run())
+    assert len(rewards) == 1
+    assert agent.jepa_score_calls == 1
+    assert agent.jepa_causal_reranks == 1
+    assert ex.executed_labels == ["UPGRADE"]
+    assert agent.last_match_summary is not None
+    assert agent.last_match_summary.step_state_changed == [True]
