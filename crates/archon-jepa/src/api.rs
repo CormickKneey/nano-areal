@@ -1,0 +1,297 @@
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use archon_core::{Backend, Error, Media, Tensor};
+use archon_engine::{Engine, EngineHandle, MediaItem};
+use archon_media::decode_image;
+use archon_models::Processor;
+use archon_server::{ApiError, ApiResult};
+use archon_train::{AdamWConfig, Grad};
+use axum::extract::State;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+
+use crate::config::{
+    ActionInput, CandidateScore, JepaConfig, JepaStepMetrics, JepaTransition, LossWeights, ScoreWeights, ValueEstimate,
+};
+use crate::model::{JepaWorldModel, sigmoid_f32};
+use crate::train::JepaTrainer;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EncodeRequest {
+    #[serde(default)]
+    pub vision_features: Option<Vec<f32>>,
+    #[serde(default)]
+    pub image_base64: Option<String>,
+    pub hud_features: Vec<f32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EncodeResponse {
+    pub latent: Vec<f32>,
+    pub value: ValueEstimate,
+    pub latency_ms: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScoreRequest {
+    #[serde(default)]
+    pub latent: Option<Vec<f32>>,
+    #[serde(default)]
+    pub vision_features: Option<Vec<f32>>,
+    #[serde(default)]
+    pub image_base64: Option<String>,
+    #[serde(default)]
+    pub hud_features: Vec<f32>,
+    pub candidates: Vec<ActionInput>,
+    #[serde(default)]
+    pub goal_embed: Option<Vec<f32>>,
+    #[serde(default)]
+    pub weights: Option<ScoreWeights>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScoreResponse {
+    pub ranked: Vec<CandidateScore>,
+    pub latency_ms: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TrainStepRequest {
+    pub transitions: Vec<JepaTransition>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JepaStatus {
+    pub config: JepaConfig,
+    pub trainable_params: usize,
+    pub total_params: usize,
+    pub steps: u64,
+    pub last_step: Option<JepaStepMetrics>,
+    pub shared_vit_attached: bool,
+}
+
+pub struct JepaApi<B: Backend> {
+    trainer: Mutex<JepaTrainer<B>>,
+    last_step: Mutex<Option<JepaStepMetrics>>,
+    engine: Option<EngineHandle>,
+    processor: Option<Arc<Processor>>,
+    engine_uses_grad: bool,
+}
+
+impl<B: Backend> JepaApi<B> {
+    pub fn new(
+        model: JepaWorldModel<B>,
+        optim_cfg: AdamWConfig,
+        loss_weights: LossWeights,
+    ) -> archon_core::Result<Arc<Self>> {
+        let trainer = JepaTrainer::new(model, optim_cfg, loss_weights)?;
+        Ok(Arc::new(Self {
+            trainer: Mutex::new(trainer),
+            last_step: Mutex::new(None),
+            engine: None,
+            processor: None,
+            engine_uses_grad: false,
+        }))
+    }
+
+    pub fn with_shared_vit(
+        model: JepaWorldModel<B>,
+        optim_cfg: AdamWConfig,
+        loss_weights: LossWeights,
+        engine: EngineHandle,
+        processor: Arc<Processor>,
+        engine_uses_grad: bool,
+    ) -> archon_core::Result<Arc<Self>> {
+        let trainer = JepaTrainer::new(model, optim_cfg, loss_weights)?;
+        Ok(Arc::new(Self {
+            trainer: Mutex::new(trainer),
+            last_step: Mutex::new(None),
+            engine: Some(engine),
+            processor: Some(processor),
+            engine_uses_grad,
+        }))
+    }
+
+    pub fn router(self: &Arc<Self>) -> Router {
+        Router::new()
+            .route("/v1/jepa/encode", post(handle_encode::<B>))
+            .route("/v1/jepa/score", post(handle_score::<B>))
+            .route("/v1/jepa/train_step", post(handle_train_step::<B>))
+            .route("/v1/jepa/status", get(handle_status::<B>))
+            .with_state(self.clone())
+    }
+
+    async fn extract_vit_pooled(&self, b64: &str, expected_dim: usize) -> ApiResult<Vec<f32>> {
+        let (Some(engine), Some(processor)) = (&self.engine, &self.processor) else {
+            return Err(ApiError::invalid(
+                "image_base64 requires a shared EngineHandle + Processor; pass vision_features otherwise",
+            ));
+        };
+        let payload = b64.split_once(',').map_or(b64, |(_, tail)| tail).trim();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .map_err(|e| ApiError::invalid(format!("invalid image_base64: {e}")))?;
+        let img = decode_image(&bytes).map_err(|e| ApiError::invalid(format!("decode image: {e}")))?;
+        let processed = processor
+            .media()
+            .process(&Media::Image(img))
+            .map_err(|e| ApiError::invalid(format!("prepare media: {e}")))?;
+        let item = MediaItem::new(processed.input);
+
+        let pooled = if self.engine_uses_grad {
+            engine
+                .job(move |e: &mut Engine<Grad<B>>| -> archon_core::Result<Vec<f32>> {
+                    let emb = e.encode_media_cached(&item)?;
+                    let mean = emb.embeds.mean(0, false)?;
+                    mean.to_vec_f32()
+                })
+                .wait()
+                .await
+                .map_err(|e| ApiError::invalid(format!("vit job: {e}")))?
+                .map_err(|e| ApiError::invalid(format!("vit encode: {e}")))?
+        } else {
+            engine
+                .job(move |e: &mut Engine<B>| -> archon_core::Result<Vec<f32>> {
+                    let emb = e.encode_media_cached(&item)?;
+                    let mean = emb.embeds.mean(0, false)?;
+                    mean.to_vec_f32()
+                })
+                .wait()
+                .await
+                .map_err(|e| ApiError::invalid(format!("vit job: {e}")))?
+                .map_err(|e| ApiError::invalid(format!("vit encode: {e}")))?
+        };
+        Ok(fit_feature_dim(pooled, expected_dim))
+    }
+
+    pub async fn encode(&self, req: EncodeRequest) -> ApiResult<EncodeResponse> {
+        let t0 = Instant::now();
+        let (vis_dim, hud_dim) = {
+            let guard = self.trainer.lock().unwrap_or_else(|p| p.into_inner());
+            (guard.model.cfg.vision_dim, guard.model.cfg.hud_dim)
+        };
+        let vision = match (req.vision_features, req.image_base64) {
+            (Some(v), _) => fit_feature_dim(v, vis_dim),
+            (None, Some(b64)) => self.extract_vit_pooled(&b64, vis_dim).await?,
+            (None, None) => return Err(ApiError::invalid("provide vision_features or image_base64")),
+        };
+        let hud = fit_feature_dim(req.hud_features, hud_dim);
+        let guard = self.trainer.lock().unwrap_or_else(|p| p.into_inner());
+        let vt = Tensor::<B>::from_f32(&vision, &[1, vis_dim]).map_err(map_core_err)?;
+        let ht = Tensor::<B>::from_f32(&hud, &[1, hud_dim]).map_err(map_core_err)?;
+        let z = guard.model.encode(&vt, &ht).map_err(map_core_err)?;
+        let v = guard.model.predict_value(&z).map_err(map_core_err)?;
+        B::eval(&[z.inner(), v.inner()]).map_err(map_core_err)?;
+        let latent = z.to_vec_f32().map_err(map_core_err)?;
+        let vh = v.to_vec_f32().map_err(map_core_err)?;
+        Ok(EncodeResponse {
+            latent,
+            value: ValueEstimate {
+                expected_placement_norm: vh[0],
+                combat_win_logit: vh[1],
+                combat_win_prob: sigmoid_f32(vh[1]),
+                expected_hp_delta: vh[2],
+            },
+            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    pub async fn score(&self, req: ScoreRequest) -> ApiResult<ScoreResponse> {
+        let t0 = Instant::now();
+        let (vis_dim, hud_dim, lat_dim) = {
+            let guard = self.trainer.lock().unwrap_or_else(|p| p.into_inner());
+            (guard.model.cfg.vision_dim, guard.model.cfg.hud_dim, guard.model.cfg.latent_dim)
+        };
+        let vision_opt = match (req.latent.is_some(), req.vision_features, req.image_base64) {
+            (true, _, _) => None,
+            (false, Some(v), _) => Some(fit_feature_dim(v, vis_dim)),
+            (false, None, Some(b64)) => Some(self.extract_vit_pooled(&b64, vis_dim).await?),
+            (false, None, None) => {
+                return Err(ApiError::invalid("provide latent, vision_features, or image_base64"));
+            }
+        };
+        let guard = self.trainer.lock().unwrap_or_else(|p| p.into_inner());
+        let z_t = if let Some(lat) = req.latent {
+            if lat.len() != lat_dim {
+                return Err(ApiError::invalid(format!("latent len {} != {}", lat.len(), lat_dim)));
+            }
+            Tensor::<B>::from_f32(&lat, &[1, lat_dim]).map_err(map_core_err)?
+        } else {
+            let vis = vision_opt.expect("checked");
+            let hud = fit_feature_dim(req.hud_features, hud_dim);
+            let vt = Tensor::<B>::from_f32(&vis, &[1, vis_dim]).map_err(map_core_err)?;
+            let ht = Tensor::<B>::from_f32(&hud, &[1, hud_dim]).map_err(map_core_err)?;
+            guard.model.encode(&vt, &ht).map_err(map_core_err)?
+        };
+        let weights = req.weights.unwrap_or_default();
+        let ranked = guard
+            .model
+            .score_candidates(&z_t, &req.candidates, req.goal_embed.as_deref(), &weights)
+            .map_err(map_core_err)?;
+        Ok(ScoreResponse { ranked, latency_ms: t0.elapsed().as_secs_f64() * 1000.0 })
+    }
+
+    pub fn train_step(&self, req: TrainStepRequest) -> ApiResult<JepaStepMetrics> {
+        let mut guard = self.trainer.lock().unwrap_or_else(|p| p.into_inner());
+        let metrics = guard.train_step(&req.transitions).map_err(map_core_err)?;
+        *self.last_step.lock().unwrap_or_else(|p| p.into_inner()) = Some(metrics);
+        Ok(metrics)
+    }
+
+    pub fn status(&self) -> JepaStatus {
+        let guard = self.trainer.lock().unwrap_or_else(|p| p.into_inner());
+        let last_step = *self.last_step.lock().unwrap_or_else(|p| p.into_inner());
+        JepaStatus {
+            config: guard.model.cfg.clone(),
+            trainable_params: guard.model.trainable_param_count(),
+            total_params: guard.model.total_param_count(),
+            steps: guard.steps(),
+            last_step,
+            shared_vit_attached: self.engine.is_some(),
+        }
+    }
+}
+
+fn fit_feature_dim(mut v: Vec<f32>, expected: usize) -> Vec<f32> {
+    if v.len() > expected {
+        v.truncate(expected);
+    } else if v.len() < expected {
+        v.resize(expected, 0.0);
+    }
+    v
+}
+
+fn map_core_err(err: Error) -> ApiError {
+    ApiError::invalid(err.to_string())
+}
+
+async fn handle_encode<B: Backend>(
+    State(api): State<Arc<JepaApi<B>>>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<EncodeResponse>> {
+    let req: EncodeRequest = serde_json::from_slice(&body)?;
+    Ok(Json(api.encode(req).await?))
+}
+
+async fn handle_score<B: Backend>(
+    State(api): State<Arc<JepaApi<B>>>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<ScoreResponse>> {
+    let req: ScoreRequest = serde_json::from_slice(&body)?;
+    Ok(Json(api.score(req).await?))
+}
+
+async fn handle_train_step<B: Backend>(
+    State(api): State<Arc<JepaApi<B>>>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<JepaStepMetrics>> {
+    let req: TrainStepRequest = serde_json::from_slice(&body)?;
+    Ok(Json(api.train_step(req)?))
+}
+
+async fn handle_status<B: Backend>(State(api): State<Arc<JepaApi<B>>>) -> Json<JepaStatus> {
+    Json(api.status())
+}

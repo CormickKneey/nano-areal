@@ -140,6 +140,7 @@ dependencies = [
  "archon-conformance",
  "archon-core",
  "archon-engine",
+ "archon-jepa",
  "archon-media",
  "archon-mlx",
  "archon-models",
@@ -148,6 +149,7 @@ dependencies = [
  "archon-server",
  "archon-tokenizer",
  "archon-train",
+ "axum",
  "clap",
  "parquet",
  "serde_json",
@@ -196,6 +198,27 @@ dependencies = [
  "rayon",
  "serde_json",
  "sha2",
+ "tokio",
+]
+
+[[package]]
+name = "archon-jepa"
+version = "0.3.0-dev"
+dependencies = [
+ "archon-core",
+ "archon-engine",
+ "archon-media",
+ "archon-mlx",
+ "archon-models",
+ "archon-reference",
+ "archon-server",
+ "archon-train",
+ "axum",
+ "base64 0.23.1",
+ "bytemuck",
+ "safetensors",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

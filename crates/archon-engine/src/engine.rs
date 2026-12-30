@@ -418,6 +418,27 @@ impl<B: Backend> Engine<B> {
         self.encoder.get(hash)
     }
 
+    pub fn encode_media_cached(&mut self, item: &crate::request::MediaItem) -> Result<Arc<MediaEmbedding<B>>> {
+        let hash = item.hash;
+        if let Some(hit) = self.encoder.get(&hash) {
+            self.stats.encode_cache_hits += 1;
+            return Ok(hit);
+        }
+        let t = Instant::now();
+        let mut embeds = self.model.encode_media(&[&item.input])?;
+        if embeds.len() != 1 {
+            return Err(Error::invalid(format!("expected 1 media embedding, got {}", embeds.len())));
+        }
+        let emb = embeds.pop().expect("checked");
+        let ts: Vec<&B::Tensor> = std::iter::once(&emb.embeds).chain(&emb.extra).map(|x| x.inner()).collect();
+        B::eval(&ts)?;
+        self.stats.time.encode_us += t.elapsed().as_micros() as u64;
+        self.stats.media_encoded += 1;
+        let arc = Arc::new(emb);
+        self.encoder.insert(hash, arc.clone());
+        Ok(arc)
+    }
+
     pub fn step(&mut self) -> Result<Vec<Output>> {
         let mut out = Vec::new();
         let t0 = Instant::now();

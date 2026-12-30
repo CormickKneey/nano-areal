@@ -1,0 +1,1686 @@
+from __future__ import annotations
+
+import base64
+import io
+import math
+import re
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+from skydive.duplex import (
+    _ocr_pil_image_macos_vision,
+    detect_bg_lobby_play_button,
+    extract_bg_lobby_rating,
+    extract_placement_from_text,
+)
+from skydive.executor import (
+    BoardGeometry,
+    ExecutionResult,
+    ExecutorCommand,
+    clamp01,
+    normalized_to_pixel,
+)
+from skydive.plugin import (
+    PRIMITIVE_VISUAL_OPS,
+    EpisodeOutcome,
+    StepFeedback,
+    TrajectoryStep,
+    VisualAction,
+    VisualObservation,
+    ground_primitive_action,
+)
+from skydive.reward import (
+    BLUNDER_PENALTY_MIN,
+    COMBAT_DELTA_MAX,
+    COMBAT_DELTA_MIN,
+    PROCESS_REWARD_MAX,
+    PROCESS_REWARD_MIN,
+    TEMPO_BONUS_MAX,
+    TIMELY_UPGRADE_MAX_TURN,
+    TOTAL_REWARD_MAX,
+    TOTAL_REWARD_MIN,
+    combat_survival_shaping,
+    placement_reward,
+)
+from skydive.vision_policy import ground_vision_action
+
+VISUAL_FRONTEND_WIDTH: int = 960
+VISUAL_FRONTEND_HEIGHT: int = 540
+VISUAL_STATE_DIM: int = 64
+
+VISUAL_PHASES: tuple[str, ...] = (
+    "HERO_SELECT",
+    "RECRUIT",
+    "DISCOVER",
+    "COMBAT",
+    "GAME_OVER",
+    "BG_LOBBY",
+)
+
+SOM_COLORS: dict[str, tuple[int, int, int]] = {
+    "shop": (0, 230, 255),
+    "board": (80, 255, 110),
+    "hand": (255, 185, 30),
+    "discover": (255, 90, 230),
+    "hero": (100, 195, 255),
+    "button": (255, 240, 140),
+}
+
+FIXED_BUTTON_BOXES: dict[str, tuple[float, float, float, float, float, float]] = {
+    "UPGRADE": (0.398, 0.180, 0.368, 0.112, 0.428, 0.248),
+    "ROLL": (0.594, 0.180, 0.566, 0.118, 0.622, 0.242),
+    "FREEZE": (0.660, 0.165, 0.634, 0.105, 0.686, 0.228),
+    "HERO_POWER": (0.604, 0.765, 0.568, 0.695, 0.640, 0.835),
+    "END_TURN": (0.840, 0.460, 0.796, 0.420, 0.884, 0.500),
+    "CONFIRM_HERO": (0.500, 0.785, 0.454, 0.745, 0.546, 0.825),
+}
+
+DUAL_VISION_SYSTEM_PROMPT = (
+    "You are an autonomous pure-vision Hearthstone Battlegrounds AI agent. "
+    "The 960x540 screenshot has Set-of-Mark (SoM) tags overlaid on every detected "
+    "interactive slot: [S0]..[S6] for tavern shop offers, [B0]..[B6] for your "
+    "board minions, [H0]..[H9] for cards in hand, [D0]..[D2] for Discover picks, "
+    "[C0]..[C3] for Hero choices, and [UPG]/[ROLL]/[FRZ]/[HP]/[END] for controls. "
+    "Choose the single best visual action referencing only visible SoM indices. "
+    "Allowed actions inside <action>...</action>:\n"
+    "- PICK_HERO(i): pick hero [Ci] during hero selection\n"
+    "- BUY(i): buy shop card [Si]\n"
+    "- PLAY(h) or PLAY(h, b): play hand card [Hh] (optionally onto/near [Bb])\n"
+    "- SELL(b): sell board minion [Bb]\n"
+    "- SWAP(b1, b2) / REORDER(b1, b2): swap board minions [Bb1] and [Bb2]\n"
+    "- DISCOVER(i): pick discover choice [Di]\n"
+    "- UPGRADE / REFRESH / FREEZE / HERO_POWER / END_TURN\n"
+    "- CLICK(x, y) / DRAG(x1, y1, x2, y2) / WAIT\n"
+    "Respond strictly as:\n"
+    "<think>1-2 concise sentences grounded in visible SoM tags</think>\n"
+    "<action>OP</action>"
+)
+
+_GOLD_SLASH_RE = re.compile(r"(\d{1,2})\s*[/|\\:I]\s*(\d{1,2})")
+_INT_TOKEN_RE = re.compile(r"\d{1,2}")
+_WOOD_RGB = np.array([196.0, 140.0, 94.0], dtype=np.float32)
+_NAVY_RGB = np.array([42.0, 48.0, 74.0], dtype=np.float32)
+_GOLD_COIN_X0 = 0.713
+_GOLD_COIN_DX = 0.0167
+_GOLD_COIN_Y = 0.928
+
+
+@dataclass(frozen=True)
+class SomSlot:
+    tag: str
+    category: str
+    index: int
+    cx: float
+    cy: float
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    confidence: float = 1.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tag": self.tag,
+            "category": self.category,
+            "index": self.index,
+            "cx": round(float(self.cx), 4),
+            "cy": round(float(self.cy), 4),
+            "bbox": [
+                round(float(self.x1), 4),
+                round(float(self.y1), 4),
+                round(float(self.x2), 4),
+                round(float(self.y2), 4),
+            ],
+            "confidence": round(float(self.confidence), 4),
+        }
+
+
+@dataclass(frozen=True)
+class SomDetectionResult:
+    width: int
+    height: int
+    slots: tuple[SomSlot, ...]
+    shop: tuple[SomSlot, ...]
+    board: tuple[SomSlot, ...]
+    hand: tuple[SomSlot, ...]
+    discover: tuple[SomSlot, ...]
+    hero_choices: tuple[SomSlot, ...]
+    buttons: dict[str, SomSlot]
+    latency_ms: float
+
+    def by_tag(self, tag: str) -> SomSlot | None:
+        key = str(tag or "").strip().upper()
+        if key in self.buttons:
+            return self.buttons[key]
+        for s in self.slots:
+            if s.tag.upper() == key:
+                return s
+        return None
+
+    def summary_text(self) -> str:
+        parts: list[str] = []
+        if self.hero_choices:
+            parts.append("Heroes:" + ",".join(s.tag for s in self.hero_choices))
+        if self.discover:
+            parts.append("Discover:" + ",".join(s.tag for s in self.discover))
+        if self.shop:
+            parts.append("Offers:" + ",".join(s.tag for s in self.shop))
+        if self.board:
+            parts.append("Slots:" + ",".join(s.tag for s in self.board))
+        if self.hand:
+            parts.append("Cards:" + ",".join(s.tag for s in self.hand))
+        return (
+            " | ".join(parts)
+            if parts
+            else "Controls:UPGRADE,ROLL,FREEZE,HERO_POWER,END_TURN"
+        )
+
+    def to_feature_vector(self) -> list[float]:
+        vec: list[float] = [
+            len(self.shop) / 7.0,
+            len(self.board) / 7.0,
+            len(self.hand) / 10.0,
+            len(self.discover) / 4.0,
+            len(self.hero_choices) / 4.0,
+        ]
+        for group, cap in ((self.shop, 7), (self.board, 7), (self.hand, 6)):
+            for i in range(cap):
+                if i < len(group):
+                    s = group[i]
+                    vec.extend([float(s.cx), float(s.cy)])
+                else:
+                    vec.extend([0.0, 0.0])
+        return vec
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "width": self.width,
+            "height": self.height,
+            "shop": [s.to_dict() for s in self.shop],
+            "board": [s.to_dict() for s in self.board],
+            "hand": [s.to_dict() for s in self.hand],
+            "discover": [s.to_dict() for s in self.discover],
+            "hero_choices": [s.to_dict() for s in self.hero_choices],
+            "buttons": {k: v.to_dict() for k, v in self.buttons.items()},
+            "latency_ms": round(float(self.latency_ms), 3),
+        }
+
+
+@dataclass(frozen=True)
+class VisualHudState:
+    phase: str
+    gold_cur: int | None = None
+    gold_max: int | None = None
+    hp_cur: int | None = None
+    armor_cur: int | None = None
+    tavern_tier: int | None = None
+    upgrade_cost: int | None = None
+    shop_count: int = 0
+    board_count: int = 0
+    hand_count: int = 0
+    discover_count: int = 0
+    hero_choice_count: int = 0
+    timer_rope_active: bool = False
+    placement: int | None = None
+    mmr: int | None = None
+    latency_ms: float = 0.0
+
+    def effective_hp(self) -> int | None:
+        if self.hp_cur is None:
+            return None
+        return max(0, int(self.hp_cur) + max(0, int(self.armor_cur or 0)))
+
+    def to_feature_vector(self) -> list[float]:
+        phase_one_hot = [1.0 if self.phase == ph else 0.0 for ph in VISUAL_PHASES]
+        g_cur = float(self.gold_cur) / 10.0 if self.gold_cur is not None else 0.0
+        g_max = float(self.gold_max) / 10.0 if self.gold_max is not None else 0.0
+        hp = float(self.hp_cur) / 40.0 if self.hp_cur is not None else 0.0
+        arm = float(self.armor_cur) / 25.0 if self.armor_cur is not None else 0.0
+        tier = float(self.tavern_tier) / 6.0 if self.tavern_tier is not None else 0.0
+        upg = float(self.upgrade_cost) / 12.0 if self.upgrade_cost is not None else 0.0
+        rope = 1.0 if self.timer_rope_active else 0.0
+        place = (
+            (9.0 - float(self.placement)) / 8.0 if self.placement is not None else 0.0
+        )
+        mmr = float(self.mmr) / 10000.0 if self.mmr is not None else 0.0
+        counts = [
+            float(self.shop_count) / 7.0,
+            float(self.board_count) / 7.0,
+            float(self.hand_count) / 10.0,
+            float(self.discover_count) / 4.0,
+        ]
+        return (
+            phase_one_hot
+            + [g_cur, g_max, hp, arm, tier, upg, rope, place, mmr]
+            + counts
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "phase": self.phase,
+            "gold_cur": self.gold_cur,
+            "gold_max": self.gold_max,
+            "hp_cur": self.hp_cur,
+            "armor_cur": self.armor_cur,
+            "tavern_tier": self.tavern_tier,
+            "upgrade_cost": self.upgrade_cost,
+            "shop_count": self.shop_count,
+            "board_count": self.board_count,
+            "hand_count": self.hand_count,
+            "discover_count": self.discover_count,
+            "hero_choice_count": self.hero_choice_count,
+            "timer_rope_active": self.timer_rope_active,
+            "placement": self.placement,
+            "mmr": self.mmr,
+            "latency_ms": round(float(self.latency_ms), 3),
+        }
+
+
+@dataclass(frozen=True)
+class VisualFrontendOutput:
+    frame_rgb: np.ndarray
+    annotated_rgb: np.ndarray
+    annotated_jpeg: bytes
+    som: SomDetectionResult
+    hud: VisualHudState
+    feature_vector: tuple[float, ...]
+
+    @property
+    def data_url(self) -> str:
+        encoded = base64.b64encode(self.annotated_jpeg).decode("ascii")
+        return f"data:image/jpeg;base64,{encoded}"
+
+
+def decode_rgb_frame(
+    image_or_bytes: Any,
+    *,
+    target_size: tuple[int, int] | None = None,
+) -> np.ndarray:
+    if isinstance(image_or_bytes, np.ndarray):
+        arr = image_or_bytes
+        if arr.ndim == 2:
+            arr = np.stack([arr, arr, arr], axis=-1)
+        elif arr.ndim == 3 and arr.shape[2] == 4:
+            arr = arr[:, :, :3]
+        if arr.dtype != np.uint8:
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+        if target_size is not None and (arr.shape[1], arr.shape[0]) != target_size:
+            im = Image.fromarray(arr, mode="RGB").resize(
+                target_size, Image.Resampling.BILINEAR
+            )
+            return np.asarray(im, dtype=np.uint8)
+        return np.ascontiguousarray(arr)
+
+    if isinstance(image_or_bytes, Image.Image):
+        im = image_or_bytes.convert("RGB")
+        if target_size is not None and im.size != target_size:
+            im = im.resize(target_size, Image.Resampling.BILINEAR)
+        return np.asarray(im, dtype=np.uint8)
+
+    if isinstance(image_or_bytes, (bytes, bytearray, memoryview)):
+        with Image.open(io.BytesIO(bytes(image_or_bytes))) as img:
+            im = img.convert("RGB")
+            if target_size is not None and im.size != target_size:
+                im = im.resize(target_size, Image.Resampling.BILINEAR)
+            return np.asarray(im, dtype=np.uint8)
+
+    raise TypeError(f"Unsupported image input type: {type(image_or_bytes).__name__}")
+
+
+def _encode_jpeg(rgb: np.ndarray, *, quality: int = 82) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(rgb, mode="RGB").save(
+        buf, format="JPEG", quality=max(30, min(95, int(quality)))
+    )
+    return buf.getvalue()
+
+
+def _roi_slice(
+    arr: np.ndarray, x0: float, y0: float, x1: float, y1: float
+) -> np.ndarray:
+    h, w = arr.shape[:2]
+    ix0 = max(0, min(w - 1, int(round(x0 * w))))
+    ix1 = max(ix0 + 1, min(w, int(round(x1 * w))))
+    iy0 = max(0, min(h - 1, int(round(y0 * h))))
+    iy1 = max(iy0 + 1, min(h, int(round(y1 * h))))
+    return arr[iy0:iy1, ix0:ix1]
+
+
+def _is_wood_board_visible(arr_f: np.ndarray) -> bool:
+    left_wood = _roi_slice(arr_f, 0.19, 0.44, 0.28, 0.52)
+    right_wood = _roi_slice(arr_f, 0.72, 0.44, 0.80, 0.52)
+    r_m = 0.5 * (float(left_wood[..., 0].mean()) + float(right_wood[..., 0].mean()))
+    g_m = 0.5 * (float(left_wood[..., 1].mean()) + float(right_wood[..., 1].mean()))
+    b_m = 0.5 * (float(left_wood[..., 2].mean()) + float(right_wood[..., 2].mean()))
+    return r_m > 125.0 and g_m > 80.0 and (r_m - b_m) > 45.0 and r_m > g_m > b_m
+
+
+def _is_hero_select_visual(arr_f: np.ndarray) -> bool:
+    if _is_wood_board_visible(arr_f):
+        return False
+    banner = _roi_slice(arr_f, 0.34, 0.08, 0.66, 0.24)
+    purple_frac = float(
+        (
+            (banner[..., 0] > 70.0)
+            & (banner[..., 2] > 80.0)
+            & (banner[..., 1] < banner[..., 2] * 0.85)
+        ).mean()
+    )
+    gold_oval = float(_roi_slice(arr_f, 0.64, 0.905, 0.70, 0.95).mean())
+    dark_bg = float(_roi_slice(arr_f, 0.18, 0.62, 0.40, 0.72).mean())
+    return purple_frac > 0.22 and gold_oval < 55.0 and dark_bg < 75.0
+
+
+def _is_discover_visual(arr_f: np.ndarray) -> bool:
+    if _is_hero_select_visual(arr_f):
+        return False
+    center_cards = _roi_slice(arr_f, 0.22, 0.32, 0.78, 0.66)
+    center_std = float(center_cards.std())
+    if _is_wood_board_visible(arr_f):
+        mid_row = _roi_slice(arr_f, 0.26, 0.445, 0.74, 0.485)
+        r, g, b = mid_row[..., 0], mid_row[..., 1], mid_row[..., 2]
+        wood_hue = (r > 108.0) & (r > g + 16.0) & (g > b + 16.0)
+        wood_frac = float(wood_hue.mean())
+        return wood_frac < 0.20 and center_std > 50.0
+    gold_oval = float(_roi_slice(arr_f, 0.64, 0.905, 0.70, 0.95).mean())
+    side = _roi_slice(arr_f, 0.075, 0.20, 0.145, 0.80)
+    blue_bar = float(
+        ((side[..., 2] > 115.0) & (side[..., 2] > side[..., 0] + 25.0)).mean()
+    )
+    return gold_oval >= 55.0 and blue_bar >= 0.06 and center_std > 35.0
+
+
+def _is_combat_visual(arr_f: np.ndarray) -> bool:
+    if not _is_wood_board_visible(arr_f):
+        return False
+    upg = _roi_slice(arr_f, 0.37, 0.13, 0.43, 0.23)
+    upg_purple = float(
+        (
+            (upg[..., 0] > 75.0)
+            & (upg[..., 2] > 75.0)
+            & (upg[..., 1] < upg[..., 0] * 0.78)
+        ).mean()
+    )
+    roll = _roi_slice(arr_f, 0.57, 0.14, 0.62, 0.23)
+    roll_purple = float(
+        (
+            (roll[..., 0] > 75.0)
+            & (roll[..., 2] > 75.0)
+            & (roll[..., 1] < roll[..., 0] * 0.78)
+        ).mean()
+    )
+    gold_oval = _roi_slice(arr_f, 0.64, 0.905, 0.70, 0.95)
+    gold_mean = float(gold_oval.mean())
+    return upg_purple < 0.08 and roll_purple < 0.08 and gold_mean < 85.0
+
+
+def _is_bg_lobby_visual(arr_f: np.ndarray, raw_bytes: bytes | None = None) -> bool:
+    if raw_bytes is not None:
+        if detect_bg_lobby_play_button(raw_bytes) is not None:
+            return True
+    play_btn = _roi_slice(arr_f, 0.71, 0.73, 0.81, 0.86)
+    blue_glow = float(
+        (
+            (play_btn[..., 2] > 140.0)
+            & (play_btn[..., 2] > play_btn[..., 0] + 35.0)
+            & (play_btn[..., 1] > 85.0)
+        ).mean()
+    )
+    return blue_glow > 0.24 and not _is_wood_board_visible(arr_f)
+
+
+def _is_game_over_visual(arr_f: np.ndarray) -> bool:
+    if _is_wood_board_visible(arr_f) or _is_hero_select_visual(arr_f):
+        return False
+    outer = _roi_slice(arr_f, 0.06, 0.15, 0.20, 0.75)
+    center = _roi_slice(arr_f, 0.35, 0.25, 0.65, 0.70)
+    outer_sat = float((outer.max(axis=-1) - outer.min(axis=-1)).mean())
+    center_sat = float((center.max(axis=-1) - center.min(axis=-1)).mean())
+    outer_lum = float(outer.mean())
+    return outer_lum < 95.0 and outer_sat < 26.0 and center_sat > outer_sat + 8.0
+
+
+def classify_visual_phase(
+    arr_f: np.ndarray,
+    *,
+    raw_bytes: bytes | None = None,
+) -> str:
+    if _is_bg_lobby_visual(arr_f, raw_bytes=raw_bytes):
+        return "BG_LOBBY"
+    if _is_hero_select_visual(arr_f):
+        return "HERO_SELECT"
+    if _is_wood_board_visible(arr_f):
+        if _is_discover_visual(arr_f):
+            return "DISCOVER"
+        if _is_combat_visual(arr_f):
+            return "COMBAT"
+        return "RECRUIT"
+    if _is_discover_visual(arr_f):
+        return "DISCOVER"
+    if _is_game_over_visual(arr_f):
+        return "GAME_OVER"
+    return "RECRUIT"
+
+
+def _row_foreground_profile(
+    arr_f: np.ndarray,
+    *,
+    y0: float,
+    y1: float,
+    x0: float = 0.20,
+    x1: float = 0.80,
+) -> tuple[np.ndarray, float, float]:
+    strip = _roi_slice(arr_f, x0, y0, x1, y1)
+    r, g, b = strip[..., 0], strip[..., 1], strip[..., 2]
+    is_wood_hue = (
+        (r > 108.0)
+        & (r < 242.0)
+        & (g > 72.0)
+        & (g < 198.0)
+        & (b > 38.0)
+        & (b < 148.0)
+        & ((r - g) > 16.0)
+        & ((r - g) < 80.0)
+        & ((g - b) > 16.0)
+        & ((g - b) < 74.0)
+    )
+    gx = np.abs(np.diff(strip, axis=1, prepend=strip[:, :1, :])).mean(axis=-1)
+    gy = np.abs(np.diff(strip, axis=0, prepend=strip[:1, :, :])).mean(axis=-1)
+    edge = gx + gy
+    fg = ((~is_wood_hue) | (edge > 26.0)).astype(np.float32)
+    profile = fg.mean(axis=0)
+    return profile, x0, x1
+
+
+def _centered_row_slots(
+    profile: np.ndarray,
+    *,
+    x0: float,
+    x1: float,
+    y_center: float,
+    half_h: float,
+    max_n: int,
+    spacing_small: float,
+    spacing_large: float,
+    card_half_w: float,
+    prefix: str,
+    category: str,
+    min_occ: float = 0.26,
+) -> list[SomSlot]:
+    n_cols = len(profile)
+    if n_cols < 8:
+        return []
+    span = x1 - x0
+
+    def _window_occ(cx: float, hw: float) -> float:
+        i0 = max(0, int(((cx - hw) - x0) / span * n_cols))
+        i1 = min(n_cols, int(((cx + hw) - x0) / span * n_cols))
+        if i1 <= i0:
+            return 0.0
+        return float(profile[i0:i1].mean())
+
+    def _centers_for(count: int) -> list[float]:
+        if count <= 0:
+            return []
+        if count == 1:
+            return [0.50]
+        sp = spacing_small if count <= 6 else spacing_large
+        start = 0.50 - 0.5 * (count - 1) * sp
+        return [start + i * sp for i in range(count)]
+
+    empty_score = float(np.maximum(0.0, 0.24 - profile).mean())
+    best_n = 0
+    best_score = empty_score
+    best_centers: list[float] = []
+    best_confs: list[float] = []
+
+    xs = x0 + (np.arange(n_cols, dtype=np.float32) + 0.5) / float(n_cols) * span
+    fg_bin = (profile >= min_occ).astype(np.float32)
+
+    for cand_n in range(1, max_n + 1):
+        centers = _centers_for(cand_n)
+        occs = [_window_occ(c, card_half_w * 0.85) for c in centers]
+        if min(occs) < min_occ * 0.82 or (sum(occs) / cand_n) < min_occ:
+            continue
+        mask = np.zeros(n_cols, dtype=np.float32)
+        for c in centers:
+            mask[(xs >= c - card_half_w) & (xs <= c + card_half_w)] = 1.0
+        inside_hit = float((profile * mask).sum() / max(1.0, float(mask.sum())))
+        outside_fp = float(
+            (fg_bin * (1.0 - mask)).sum() / max(1.0, float((1.0 - mask).sum()))
+        )
+        iou = float((fg_bin * mask).sum()) / max(
+            1.0, float(np.maximum(fg_bin, mask).sum())
+        )
+        score = 0.55 * iou + 0.45 * inside_hit - 0.35 * outside_fp
+        if score > best_score:
+            best_score = score
+            best_n = cand_n
+            best_centers = centers
+            best_confs = occs
+
+    if best_n == 0:
+        return []
+
+    slots: list[SomSlot] = []
+    for idx, (cx, conf) in enumerate(zip(best_centers, best_confs)):
+        i0 = max(0, int(((cx - card_half_w) - x0) / span * n_cols))
+        i1 = min(n_cols, int(((cx + card_half_w) - x0) / span * n_cols))
+        seg = profile[i0:i1]
+        if len(seg) >= 3 and float(seg.sum()) > 1e-4:
+            seg_xs = xs[i0:i1]
+            refined_cx = float((seg * seg_xs).sum() / seg.sum())
+            cx = float(0.65 * cx + 0.35 * refined_cx)
+        slots.append(
+            SomSlot(
+                tag=f"{prefix}{idx}",
+                category=category,
+                index=idx,
+                cx=clamp01(cx),
+                cy=clamp01(y_center),
+                x1=clamp01(cx - card_half_w),
+                y1=clamp01(y_center - half_h),
+                x2=clamp01(cx + card_half_w),
+                y2=clamp01(y_center + half_h),
+                confidence=min(1.0, max(0.0, conf)),
+            )
+        )
+    return slots
+
+
+def _detect_hand_slots(arr_f: np.ndarray) -> list[SomSlot]:
+    x0, x1 = 0.295, 0.635
+    y0, y1 = 0.890, 0.995
+    strip = _roi_slice(arr_f, x0, y0, x1, y1)
+    r, g, b = strip[..., 0], strip[..., 1], strip[..., 2]
+    is_wood_border = (
+        (r > 70.0) & (r < 175.0) & (r > g + 8.0) & (g > b + 4.0) & ((r - b) < 70.0)
+    )
+    is_dark_bg = (r < 75.0) & (g < 80.0) & (b < 95.0)
+    green_glow = (g > 135.0) & (g > r + 35.0)
+    gx = np.abs(np.diff(strip, axis=1, prepend=strip[:, :1, :])).mean(axis=-1)
+    gy = np.abs(np.diff(strip, axis=0, prepend=strip[:1, :, :])).mean(axis=-1)
+    textured = (gx + gy) > 20.0
+    fg = (
+        (~is_wood_border) & (~is_dark_bg) & (textured | (strip.max(axis=-1) > 130.0))
+    ) | green_glow
+    profile = fg.mean(axis=0)
+    n_cols = len(profile)
+    if n_cols < 8:
+        return []
+    active = np.where(profile > 0.24)[0]
+    if len(active) < max(3, int(n_cols * 0.08)):
+        return []
+
+    span_px = int(active[-1] - active[0] + 1)
+    span_norm = (span_px / float(n_cols)) * (x1 - x0)
+    if span_norm < 0.050:
+        return []
+
+    if span_norm <= 0.115:
+        est_n = 1
+    elif span_norm <= 0.185:
+        est_n = 2
+    elif span_norm <= 0.255:
+        est_n = 3
+    elif span_norm <= 0.305:
+        est_n = 4
+    else:
+        est_n = max(4, min(10, int(round(span_norm / 0.062))))
+    left_norm = x0 + (float(active[0]) / float(n_cols)) * (x1 - x0)
+    right_norm = x0 + (float(active[-1]) / float(n_cols)) * (x1 - x0)
+    card_hw = min(0.042, max(0.022, (right_norm - left_norm) / max(2.0, est_n * 2.0)))
+
+    slots: list[SomSlot] = []
+    if est_n == 1:
+        centers = [0.5 * (left_norm + right_norm)]
+    else:
+        inner_l = left_norm + card_hw * 0.85
+        inner_r = right_norm - card_hw * 0.85
+        if inner_r <= inner_l:
+            inner_l, inner_r = left_norm, right_norm
+        centers = [
+            inner_l + (inner_r - inner_l) * (i / float(est_n - 1)) for i in range(est_n)
+        ]
+
+    for idx, cx in enumerate(centers):
+        i0 = max(0, int(((cx - card_hw) - x0) / (x1 - x0) * n_cols))
+        i1 = min(n_cols, int(((cx + card_hw) - x0) / (x1 - x0) * n_cols))
+        conf = float(profile[i0:i1].mean()) if i1 > i0 else 0.5
+        slots.append(
+            SomSlot(
+                tag=f"H{idx}",
+                category="hand",
+                index=idx,
+                cx=clamp01(cx),
+                cy=0.935,
+                x1=clamp01(cx - card_hw),
+                y1=0.880,
+                x2=clamp01(cx + card_hw),
+                y2=0.992,
+                confidence=min(1.0, max(0.0, conf)),
+            )
+        )
+    return slots
+
+
+def _detect_hero_choice_slots(arr_f: np.ndarray) -> list[SomSlot]:
+    four_xs = (0.205, 0.405, 0.605, 0.805)
+    two_xs = (0.400, 0.600)
+
+    def _portrait_energy(cx: float) -> float:
+        p = _roi_slice(arr_f, cx - 0.055, 0.34, cx + 0.055, 0.54)
+        return float(p.std())
+
+    outer_e = 0.5 * (_portrait_energy(four_xs[0]) + _portrait_energy(four_xs[3]))
+    inner_e = 0.5 * (_portrait_energy(four_xs[1]) + _portrait_energy(four_xs[2]))
+    xs = four_xs if outer_e > max(22.0, inner_e * 0.45) else two_xs
+
+    slots: list[SomSlot] = []
+    for idx, cx in enumerate(xs):
+        e = _portrait_energy(cx)
+        slots.append(
+            SomSlot(
+                tag=f"C{idx}",
+                category="hero",
+                index=idx,
+                cx=cx,
+                cy=0.450,
+                x1=clamp01(cx - 0.075),
+                y1=0.295,
+                x2=clamp01(cx + 0.075),
+                y2=0.615,
+                confidence=min(1.0, e / 60.0),
+            )
+        )
+    return slots
+
+
+def _detect_discover_slots(arr_f: np.ndarray) -> list[SomSlot]:
+    three_xs = (0.290, 0.500, 0.710)
+    slots: list[SomSlot] = []
+    for idx, cx in enumerate(three_xs):
+        patch = _roi_slice(arr_f, cx - 0.075, 0.34, cx + 0.075, 0.64)
+        conf = min(1.0, float(patch.std()) / 55.0)
+        if conf >= 0.30:
+            slots.append(
+                SomSlot(
+                    tag=f"D{idx}",
+                    category="discover",
+                    index=idx,
+                    cx=cx,
+                    cy=0.500,
+                    x1=clamp01(cx - 0.088),
+                    y1=0.300,
+                    x2=clamp01(cx + 0.088),
+                    y2=0.680,
+                    confidence=conf,
+                )
+            )
+    return slots
+
+
+def _build_fixed_buttons() -> dict[str, SomSlot]:
+    out: dict[str, SomSlot] = {}
+    for idx, (name, (cx, cy, x1, y1, x2, y2)) in enumerate(FIXED_BUTTON_BOXES.items()):
+        out[name] = SomSlot(
+            tag=name,
+            category="button",
+            index=idx,
+            cx=cx,
+            cy=cy,
+            x1=x1,
+            y1=y1,
+            x2=x2,
+            y2=y2,
+            confidence=1.0,
+        )
+    return out
+
+
+def detect_som_slots(
+    image_rgb: np.ndarray | bytes,
+    *,
+    phase_hint: str | None = None,
+) -> SomDetectionResult:
+    t0 = time.perf_counter()
+    raw_bytes = image_rgb if isinstance(image_rgb, (bytes, bytearray)) else None
+    arr = decode_rgb_frame(image_rgb)
+    h, w = arr.shape[:2]
+    work = arr
+    if w > 640 or h > 360:
+        step_x = max(1, w // 480)
+        step_y = max(1, h // 270)
+        work = arr[::step_y, ::step_x]
+    arr_f = work.astype(np.float32)
+
+    phase = (
+        phase_hint.strip().upper()
+        if isinstance(phase_hint, str) and phase_hint.strip()
+        else classify_visual_phase(
+            arr_f, raw_bytes=bytes(raw_bytes) if raw_bytes else None
+        )
+    )
+
+    shop: list[SomSlot] = []
+    board: list[SomSlot] = []
+    hand: list[SomSlot] = []
+    discover: list[SomSlot] = []
+    hero_choices: list[SomSlot] = []
+
+    if phase == "HERO_SELECT":
+        hero_choices = _detect_hero_choice_slots(arr_f)
+    elif phase == "DISCOVER":
+        discover = _detect_discover_slots(arr_f)
+    elif phase in ("RECRUIT", "COMBAT"):
+        if phase == "RECRUIT":
+            shop_prof, sx0, sx1 = _row_foreground_profile(arr_f, y0=0.285, y1=0.435)
+            shop = _centered_row_slots(
+                shop_prof,
+                x0=sx0,
+                x1=sx1,
+                y_center=0.362,
+                half_h=0.078,
+                max_n=7,
+                spacing_small=0.082,
+                spacing_large=0.074,
+                card_half_w=0.036,
+                prefix="S",
+                category="shop",
+                min_occ=0.28,
+            )
+            hand = _detect_hand_slots(arr_f)
+        board_prof, bx0, bx1 = _row_foreground_profile(arr_f, y0=0.485, y1=0.635)
+        board = _centered_row_slots(
+            board_prof,
+            x0=bx0,
+            x1=bx1,
+            y_center=0.555,
+            half_h=0.078,
+            max_n=7,
+            spacing_small=0.084,
+            spacing_large=0.075,
+            card_half_w=0.037,
+            prefix="B",
+            category="board",
+            min_occ=0.26,
+        )
+
+    buttons = _build_fixed_buttons()
+    all_slots = tuple(hero_choices + discover + shop + board + hand)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    return SomDetectionResult(
+        width=w,
+        height=h,
+        slots=all_slots,
+        shop=tuple(shop),
+        board=tuple(board),
+        hand=tuple(hand),
+        discover=tuple(discover),
+        hero_choices=tuple(hero_choices),
+        buttons=buttons,
+        latency_ms=dt_ms,
+    )
+
+
+def _draw_som_badge(
+    draw: ImageDraw.ImageDraw,
+    font: Any,
+    text: str,
+    x: int,
+    y: int,
+    color: tuple[int, int, int],
+) -> None:
+    label = f"[{text}]"
+    bbox = draw.textbbox((0, 0), label, font=font)
+    tw = max(12, bbox[2] - bbox[0])
+    th = max(10, bbox[3] - bbox[1])
+    pad_x, pad_y = 4, 2
+    rx0 = max(2, x - tw // 2 - pad_x)
+    ry0 = max(2, y - th // 2 - pad_y)
+    rx1 = rx0 + tw + 2 * pad_x
+    ry1 = ry0 + th + 2 * pad_y
+    draw.rounded_rectangle(
+        [rx0, ry0, rx1, ry1],
+        radius=4,
+        fill=(12, 14, 20),
+        outline=color,
+        width=2,
+    )
+    draw.text((rx0 + pad_x, ry0 + pad_y - 1), label, fill=color, font=font)
+
+
+def render_som_overlay(
+    image_rgb: np.ndarray | bytes,
+    som: SomDetectionResult,
+    *,
+    target_size: tuple[int, int] = (VISUAL_FRONTEND_WIDTH, VISUAL_FRONTEND_HEIGHT),
+    draw_buttons: bool = True,
+) -> np.ndarray:
+    arr = decode_rgb_frame(image_rgb, target_size=target_size)
+    im = Image.fromarray(arr, mode="RGB")
+    draw = ImageDraw.Draw(im)
+    w, h = im.size
+    font = ImageFont.load_default()
+
+    for slot in som.slots:
+        color = SOM_COLORS.get(slot.category, (255, 255, 255))
+        x1 = int(round(slot.x1 * w))
+        y1 = int(round(slot.y1 * h))
+        x2 = int(round(slot.x2 * w))
+        y2 = int(round(slot.y2 * h))
+        cx = int(round(slot.cx * w))
+        badge_y = max(12, y1 + 10) if slot.category != "hand" else max(12, y1 - 6)
+        draw.rectangle([x1, y1, x2, y2], outline=color, width=2)
+        _draw_som_badge(draw, font, slot.tag, cx, badge_y, color)
+
+    if draw_buttons and not som.hero_choices:
+        short_names = {
+            "UPGRADE": "UPG",
+            "ROLL": "ROLL",
+            "FREEZE": "FRZ",
+            "HERO_POWER": "HP",
+            "END_TURN": "END",
+        }
+        btn_color = SOM_COLORS["button"]
+        for key, short in short_names.items():
+            btn = som.buttons.get(key)
+            if btn is None:
+                continue
+            bx = int(round(btn.cx * w))
+            by = int(round(btn.y1 * h)) + 8
+            _draw_som_badge(draw, font, short, bx, by, btn_color)
+
+    return np.asarray(im, dtype=np.uint8)
+
+
+def resolve_som_action(
+    action: VisualAction,
+    som: SomDetectionResult,
+    geometry: BoardGeometry | None = None,
+) -> list[ExecutorCommand]:
+    geom = geometry or BoardGeometry()
+    op = action.op.upper()
+    if op == "ROLL":
+        op = "REFRESH"
+    if op == "SWAP":
+        op = "REORDER"
+    label = action.label or action.canonical_str()
+
+    if op in PRIMITIVE_VISUAL_OPS:
+        return ground_primitive_action(action, geom)
+
+    def _pt(slot: SomSlot) -> tuple[float, float]:
+        p = normalized_to_pixel(slot.cx, slot.cy, geom)
+        return (p.x, p.y)
+
+    if op == "PICK_HERO" and action.args:
+        idx = int(action.args[0])
+        slot = som.by_tag(f"C{idx}")
+        confirm = som.buttons.get("CONFIRM_HERO")
+        if slot is not None and confirm is not None:
+            sx, sy = _pt(slot)
+            cx, cy = _pt(confirm)
+            return [
+                ExecutorCommand("click", sx, sy, description=label),
+                ExecutorCommand("click", cx, cy, description="Confirm hero"),
+            ]
+
+    if op == "DISCOVER" and action.args:
+        idx = int(action.args[0])
+        slot = som.by_tag(f"D{idx}")
+        if slot is not None:
+            sx, sy = _pt(slot)
+            return [ExecutorCommand("click", sx, sy, description=label)]
+
+    if op == "BUY" and action.args:
+        idx = int(action.args[0])
+        slot = som.by_tag(f"S{idx}")
+        if slot is not None:
+            sx, sy = _pt(slot)
+            dst = geom.hand_buy_drop_zone()
+            return [ExecutorCommand("drag", sx, sy, dst.x, dst.y, 380, label)]
+
+    if op == "PLAY" and action.args:
+        h_idx = int(action.args[0])
+        h_slot = som.by_tag(f"H{h_idx}")
+        if h_slot is not None:
+            hx, hy = _pt(h_slot)
+            if len(action.args) >= 2:
+                b_slot = som.by_tag(f"B{int(action.args[1])}")
+                if b_slot is not None:
+                    bx, by = _pt(b_slot)
+                    return [ExecutorCommand("drag", hx, hy, bx, by, 380, label)]
+            dst = geom.board_drop_slot(1, len(som.board))
+            return [ExecutorCommand("drag", hx, hy, dst.x, dst.y, 380, label)]
+
+    if op == "SELL" and action.args:
+        b_idx = int(action.args[0])
+        b_slot = som.by_tag(f"B{b_idx}")
+        if b_slot is not None:
+            bx, by = _pt(b_slot)
+            dst = geom.bob_sell_zone()
+            return [ExecutorCommand("drag", bx, by, dst.x, dst.y, 380, label)]
+
+    if op == "REORDER" and len(action.args) == 2:
+        s1 = som.by_tag(f"B{int(action.args[0])}")
+        s2 = som.by_tag(f"B{int(action.args[1])}")
+        if s1 is not None and s2 is not None:
+            x1, y1 = _pt(s1)
+            x2, y2 = _pt(s2)
+            return [ExecutorCommand("drag", x1, y1, x2, y2, 380, label)]
+
+    btn_key = "ROLL" if op == "REFRESH" else op
+    if btn_key in som.buttons:
+        bx, by = _pt(som.buttons[btn_key])
+        return [ExecutorCommand("click", bx, by, description=label)]
+
+    return ground_vision_action(
+        VisualAction(op=op, args=action.args, label=label, raw=action.raw),
+        geom,
+        shop_count=max(1, len(som.shop)) if som.shop else 5,
+        hand_count=max(1, len(som.hand)) if som.hand else 4,
+        board_count=max(1, len(som.board)) if som.board else 4,
+        discover_count=max(1, len(som.discover)) if som.discover else 3,
+        hero_count=max(2, len(som.hero_choices)) if som.hero_choices else 4,
+    )
+
+
+def _extract_gold_from_coins(arr_f: np.ndarray) -> tuple[int | None, int | None]:
+    h, w = arr_f.shape[:2]
+    cy = int(round(_GOLD_COIN_Y * h))
+    if cy < 3 or cy >= h - 3:
+        return None, None
+    ry = max(2, int(round(0.007 * h)))
+    rx = max(2, int(round(0.004 * w)))
+    lit = 0
+    total = 0
+    blue_orbs = 0
+    for i in range(10):
+        cx = int(round((_GOLD_COIN_X0 + i * _GOLD_COIN_DX) * w))
+        if cx < rx or cx + rx >= w:
+            break
+        patch = arr_f[cy - ry : cy + ry + 1, cx - rx : cx + rx + 1]
+        r = float(patch[..., 0].mean())
+        g = float(patch[..., 1].mean())
+        b = float(patch[..., 2].mean())
+        if r > 142.0 and g > 96.0 and (r - b) > 72.0:
+            lit += 1
+            total += 1
+        elif b < 58.0 and (r - b) > 36.0 and r < 145.0:
+            total += 1
+        elif b > r + 8.0 and b > 70.0:
+            blue_orbs += 1
+    if blue_orbs > 0 and total == 0:
+        return blue_orbs, blue_orbs
+    if total == 0:
+        oval = _roi_slice(arr_f, 0.645, 0.905, 0.705, 0.950)
+        if float(oval.mean()) < 65.0:
+            return None, None
+        return 0, 0
+    return lit, total
+
+
+def _extract_tavern_tier_from_stars(arr_f: np.ndarray) -> int | None:
+    patch = _roi_slice(arr_f, 0.438, 0.180, 0.468, 0.249)
+    purple = (
+        (patch[..., 0] > 65.0)
+        & (patch[..., 2] > 55.0)
+        & (patch[..., 1] < patch[..., 0] * 0.78)
+    )
+    if float(purple.mean()) < 0.10:
+        return None
+    yellow = (
+        (patch[..., 0] > 165.0)
+        & (patch[..., 1] > 125.0)
+        & (patch[..., 2] < 95.0)
+        & ((patch[..., 0] - patch[..., 2]) > 85.0)
+    )
+    h, w = yellow.shape
+    vis = np.zeros((h, w), dtype=bool)
+    comps = 0
+    ys, xs = np.where(yellow)
+    for y_i, x_i in zip(ys, xs):
+        yi, xi = int(y_i), int(x_i)
+        if vis[yi, xi]:
+            continue
+        stack = [(yi, xi)]
+        vis[yi, xi] = True
+        sz = 0
+        while stack:
+            cy, cx = stack.pop()
+            sz += 1
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < h and 0 <= nx < w and yellow[ny, nx] and not vis[ny, nx]:
+                    vis[ny, nx] = True
+                    stack.append((ny, nx))
+        if sz >= 1:
+            comps += 1
+    y_frac = float(yellow.mean())
+    if comps >= 1 and comps <= 6:
+        if comps == 1 and y_frac > 0.045:
+            return min(6, max(2, int(round(y_frac / 0.018))))
+        return comps
+    if y_frac < 0.008:
+        return 1
+    return max(1, min(6, int(round(y_frac / 0.016))))
+
+
+def _detect_timer_rope(arr_f: np.ndarray) -> bool:
+    pill = _roi_slice(arr_f, 0.805, 0.432, 0.875, 0.484)
+    red_text = float(
+        ((pill[..., 0] > 170.0) & (pill[..., 1] < 95.0) & (pill[..., 2] < 95.0)).mean()
+    )
+    fuse = _roi_slice(arr_f, 0.24, 0.450, 0.78, 0.474)
+    spark = float(
+        (
+            (fuse[..., 0] > 210.0) & (fuse[..., 1] > 155.0) & (fuse[..., 2] < 110.0)
+        ).mean()
+    )
+    return red_text > 0.035 or spark > 0.045
+
+
+def _has_armor_shield(arr_f: np.ndarray) -> bool:
+    patch = _roi_slice(arr_f, 0.520, 0.742, 0.566, 0.798)
+    silver = (
+        (patch[..., 0] > 125.0)
+        & (patch[..., 1] > 125.0)
+        & (patch[..., 2] > 125.0)
+        & ((patch.max(axis=-1) - patch.min(axis=-1)) < 32.0)
+    )
+    return float(silver.mean()) > 0.16
+
+
+def _prepare_glyph_crop(
+    rgb: np.ndarray,
+    box: tuple[float, float, float, float],
+    *,
+    mode: Literal["white", "red_white", "green_white"],
+) -> Image.Image:
+    patch = _roi_slice(rgb.astype(np.float32), *box)
+    r, g, b = patch[..., 0], patch[..., 1], patch[..., 2]
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    mx = np.maximum(np.maximum(r, g), b)
+    mn = np.minimum(np.minimum(r, g), b)
+    sat = (mx - mn) / np.maximum(mx, 1.0)
+    white_fg = (lum > 170.0) & (sat < 0.35)
+    if mode == "red_white":
+        red_fg = (r > 165.0) & (g < 85.0) & (b < 85.0)
+        fg = white_fg | red_fg
+    elif mode == "green_white":
+        green_fg = (g > 155.0) & (r < 120.0) & (b < 110.0)
+        fg = white_fg | green_fg
+    else:
+        fg = white_fg
+    mask = np.where(fg, 0, 255).astype(np.uint8)
+    im = Image.fromarray(mask, mode="L").convert("RGB")
+    scale = max(3, int(math.ceil(72.0 / max(1, im.height))))
+    im = im.resize((im.width * scale, im.height * scale), Image.Resampling.BICUBIC)
+    return ImageOps.expand(im, border=20, fill=(255, 255, 255))
+
+
+def _ocr_int_from_results(
+    results: list[tuple[str, float]] | None,
+    *,
+    lo: int,
+    hi: int,
+) -> int | None:
+    if not results:
+        return None
+    for text, conf in sorted(results, key=lambda x: x[1], reverse=True):
+        if conf < 0.25:
+            continue
+        cleaned = (
+            text.replace("O", "0")
+            .replace("o", "0")
+            .replace("l", "1")
+            .replace("I", "1")
+            .replace("S", "5")
+            .replace("B", "8")
+        )
+        m = _INT_TOKEN_RE.search(cleaned)
+        if m:
+            val = int(m.group(0))
+            if lo <= val <= hi:
+                return val
+    return None
+
+
+def _ocr_gold_from_results(
+    results: list[tuple[str, float]] | None,
+) -> tuple[int | None, int | None]:
+    if not results:
+        return None, None
+    for text, conf in sorted(results, key=lambda x: x[1], reverse=True):
+        if conf < 0.25:
+            continue
+        cleaned = text.replace("O", "0").replace("o", "0").replace("l", "1")
+        m = _GOLD_SLASH_RE.search(cleaned)
+        if m:
+            c, mx = int(m.group(1)), int(m.group(2))
+            if 0 <= c <= 30 and 1 <= mx <= 30 and c <= mx + 10:
+                return c, mx
+    return None, None
+
+
+def extract_visual_hud(
+    image_rgb: np.ndarray | bytes,
+    *,
+    som: SomDetectionResult | None = None,
+    ocr_fn: Callable[[Any], list[tuple[str, float]] | None] | None = None,
+    enable_ocr: bool = True,
+) -> VisualHudState:
+    t0 = time.perf_counter()
+    raw_bytes = bytes(image_rgb) if isinstance(image_rgb, (bytes, bytearray)) else None
+    arr = decode_rgb_frame(image_rgb)
+    arr_f = arr.astype(np.float32)
+
+    phase = classify_visual_phase(arr_f, raw_bytes=raw_bytes)
+    det = som if som is not None else detect_som_slots(arr, phase_hint=phase)
+
+    gold_cur: int | None = None
+    gold_max: int | None = None
+    hp_cur: int | None = None
+    armor_cur: int | None = None
+    tavern_tier: int | None = None
+    upgrade_cost: int | None = None
+    placement: int | None = None
+    mmr: int | None = None
+    timer_rope_active = False
+
+    runner = ocr_fn if ocr_fn is not None else _ocr_pil_image_macos_vision
+
+    if phase in ("RECRUIT", "COMBAT", "DISCOVER"):
+        gold_cur, gold_max = _extract_gold_from_coins(arr_f)
+        tavern_tier = _extract_tavern_tier_from_stars(arr_f)
+        timer_rope_active = _detect_timer_rope(arr_f)
+        has_arm = _has_armor_shield(arr_f)
+        if not has_arm:
+            armor_cur = 0
+
+        if enable_ocr:
+            if gold_cur is None or (gold_max is not None and gold_max >= 10):
+                g_img = _prepare_glyph_crop(
+                    arr, (0.642, 0.905, 0.706, 0.952), mode="white"
+                )
+                oc, om = _ocr_gold_from_results(runner(g_img))
+                if oc is not None and om is not None:
+                    gold_cur, gold_max = oc, om
+            hp_img = _prepare_glyph_crop(
+                arr, (0.520, 0.795, 0.568, 0.858), mode="red_white"
+            )
+            hp_cur = _ocr_int_from_results(runner(hp_img), lo=0, hi=99)
+            if has_arm:
+                arm_img = _prepare_glyph_crop(
+                    arr, (0.520, 0.738, 0.568, 0.800), mode="white"
+                )
+                armor_cur = _ocr_int_from_results(runner(arm_img), lo=0, hi=99)
+            if phase == "RECRUIT":
+                upg_img = _prepare_glyph_crop(
+                    arr, (0.376, 0.110, 0.424, 0.168), mode="green_white"
+                )
+                upgrade_cost = _ocr_int_from_results(runner(upg_img), lo=0, hi=15)
+
+    elif phase == "GAME_OVER" and enable_ocr:
+        center = Image.fromarray(_roi_slice(arr, 0.25, 0.15, 0.75, 0.65), mode="RGB")
+        res = runner(center)
+        if res:
+            joined = " ".join(t for t, _ in res)
+            placement = extract_placement_from_text(joined)
+
+    elif phase == "BG_LOBBY" and enable_ocr:
+        jpeg = raw_bytes if raw_bytes is not None else _encode_jpeg(arr)
+        mmr = extract_bg_lobby_rating(jpeg, screen="BG_LOBBY", ocr_fn=ocr_fn)
+
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    return VisualHudState(
+        phase=phase,
+        gold_cur=gold_cur,
+        gold_max=gold_max,
+        hp_cur=hp_cur,
+        armor_cur=armor_cur,
+        tavern_tier=tavern_tier,
+        upgrade_cost=upgrade_cost,
+        shop_count=len(det.shop),
+        board_count=len(det.board),
+        hand_count=len(det.hand),
+        discover_count=len(det.discover),
+        hero_choice_count=len(det.hero_choices),
+        timer_rope_active=timer_rope_active,
+        placement=placement,
+        mmr=mmr,
+        latency_ms=dt_ms,
+    )
+
+
+def build_visual_feature_vector(
+    som: SomDetectionResult,
+    hud: VisualHudState,
+) -> tuple[float, ...]:
+    raw = hud.to_feature_vector() + som.to_feature_vector()
+    if len(raw) < VISUAL_STATE_DIM:
+        raw.extend([0.0] * (VISUAL_STATE_DIM - len(raw)))
+    return tuple(round(float(v), 5) for v in raw[:VISUAL_STATE_DIM])
+
+
+def build_dual_vision_prompt(
+    frame_ref: str,
+    *,
+    som: SomDetectionResult | None = None,
+    action_history: Sequence[str] = (),
+    frame_changed: bool | None = None,
+    history_window: int = 6,
+    system_prompt: str = DUAL_VISION_SYSTEM_PROMPT,
+    image_format: Literal["openai", "dataset"] = "openai",
+) -> list[dict[str, Any]]:
+    limit = max(0, int(history_window))
+    recent = [str(a).strip() for a in action_history if str(a).strip()]
+    recent = recent[-limit:] if limit > 0 else []
+    lines = ["Recent actions: " + (" -> ".join(recent) if recent else "none")]
+    if frame_changed is not None:
+        lines.append(f"Previous frame changed: {'yes' if frame_changed else 'no'}")
+    if som is not None:
+        lines.append(f"Detected marks: {som.summary_text()}")
+    lines.append(
+        "Inspect the SoM-annotated 960x540 screenshot and pick the next action."
+    )
+    user_text = "\n".join(lines)
+    if image_format == "dataset":
+        img_block: dict[str, Any] = {"type": "image", "image": frame_ref}
+    else:
+        img_block = {"type": "image_url", "image_url": {"url": frame_ref}}
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": [img_block, {"type": "text", "text": user_text}]},
+    ]
+
+
+class VisualFrontend:
+    def __init__(
+        self,
+        *,
+        width: int = VISUAL_FRONTEND_WIDTH,
+        height: int = VISUAL_FRONTEND_HEIGHT,
+        jpeg_quality: int = 82,
+        ocr_fn: Callable[[Any], list[tuple[str, float]] | None] | None = None,
+        enable_ocr: bool = True,
+    ):
+        self.width = max(160, int(width))
+        self.height = max(90, int(height))
+        self.jpeg_quality = max(30, min(95, int(jpeg_quality)))
+        self.ocr_fn = ocr_fn
+        self.enable_ocr = bool(enable_ocr)
+
+    def process_frame(
+        self,
+        image_or_bytes: Any,
+        *,
+        enable_ocr: bool | None = None,
+        render_overlay: bool = True,
+        phase_hint: str | None = None,
+    ) -> VisualFrontendOutput:
+        frame_rgb = decode_rgb_frame(
+            image_or_bytes, target_size=(self.width, self.height)
+        )
+        som = detect_som_slots(frame_rgb, phase_hint=phase_hint)
+        use_ocr = self.enable_ocr if enable_ocr is None else bool(enable_ocr)
+        hud = extract_visual_hud(
+            frame_rgb,
+            som=som,
+            ocr_fn=self.ocr_fn,
+            enable_ocr=use_ocr,
+        )
+        annotated_rgb = (
+            render_som_overlay(frame_rgb, som, target_size=(self.width, self.height))
+            if render_overlay
+            else frame_rgb
+        )
+        annotated_jpeg = _encode_jpeg(annotated_rgb, quality=self.jpeg_quality)
+        feat = build_visual_feature_vector(som, hud)
+        return VisualFrontendOutput(
+            frame_rgb=frame_rgb,
+            annotated_rgb=annotated_rgb,
+            annotated_jpeg=annotated_jpeg,
+            som=som,
+            hud=hud,
+            feature_vector=feat,
+        )
+
+
+@dataclass
+class _VisualStepRecord:
+    response_id: str
+    turn: int
+    step_idx: int
+    op: str
+    valid: bool
+    state_changed: bool
+    hud: VisualHudState
+
+
+class VisualRewardOracle:
+    def __init__(
+        self,
+        *,
+        gamma: float = 0.95,
+        process_reward_weight: float = 0.35,
+        ocr_fn: Callable[[Any], list[tuple[str, float]] | None] | None = None,
+        enable_ocr: bool = True,
+    ):
+        self.gamma = float(gamma)
+        self.process_reward_weight = float(process_reward_weight)
+        self.ocr_fn = ocr_fn
+        self.enable_ocr = bool(enable_ocr)
+        self._turn = 1
+        self._prev_hud: VisualHudState | None = None
+        self._records: list[_VisualStepRecord] = []
+        self._placement: int | None = None
+        self._mmr: int | None = None
+
+    def reset(self) -> None:
+        self._turn = 1
+        self._prev_hud = None
+        self._records.clear()
+        self._placement = None
+        self._mmr = None
+
+    def _hud_for_obs(self, obs: VisualObservation) -> VisualHudState:
+        if isinstance(obs.privileged_context, VisualHudState):
+            return obs.privileged_context
+        if isinstance(obs.privileged_context, dict):
+            vh = obs.privileged_context.get("visual_hud")
+            if isinstance(vh, VisualHudState):
+                return vh
+        return extract_visual_hud(
+            obs.frame_jpeg,
+            ocr_fn=self.ocr_fn,
+            enable_ocr=self.enable_ocr,
+        )
+
+    def _advance_turn_if_needed(self, hud: VisualHudState) -> None:
+        prev = self._prev_hud
+        if prev is None:
+            return
+        if prev.phase == "COMBAT" and hud.phase == "RECRUIT":
+            self._turn += 1
+        elif (
+            prev.phase == "RECRUIT"
+            and hud.phase == "RECRUIT"
+            and prev.gold_max is not None
+            and hud.gold_max is not None
+            and hud.gold_max > prev.gold_max
+        ):
+            self._turn += 1
+
+    def on_step(
+        self,
+        obs: VisualObservation,
+        action: VisualAction,
+        exec_result: ExecutionResult,
+    ) -> StepFeedback:
+        hud = self._hud_for_obs(obs)
+        self._advance_turn_if_needed(hud)
+        if hud.placement is not None:
+            self._placement = hud.placement
+        if hud.mmr is not None:
+            self._mmr = hud.mmr
+
+        state_changed = bool(obs.frame_changed)
+        if self._prev_hud is not None and not state_changed:
+            if (
+                hud.gold_cur != self._prev_hud.gold_cur
+                or hud.board_count != self._prev_hud.board_count
+                or hud.hand_count != self._prev_hud.hand_count
+                or hud.shop_count != self._prev_hud.shop_count
+                or hud.tavern_tier != self._prev_hud.tavern_tier
+                or hud.phase != self._prev_hud.phase
+            ):
+                state_changed = True
+
+        self._prev_hud = hud
+        done = hud.phase in ("GAME_OVER", "BG_LOBBY")
+        info: dict[str, float] = {
+            "shop_count": float(hud.shop_count),
+            "board_count": float(hud.board_count),
+            "hand_count": float(hud.hand_count),
+        }
+        if hud.gold_cur is not None:
+            info["gold"] = float(hud.gold_cur)
+        if hud.tavern_tier is not None:
+            info["tavern_tier"] = float(hud.tavern_tier)
+        eff_hp = hud.effective_hp()
+        if eff_hp is not None:
+            info["effective_hp"] = float(eff_hp)
+
+        return StepFeedback(
+            reward=0.0,
+            done=done,
+            state_changed=state_changed,
+            action_valid=bool(exec_result.ok),
+            turn=self._turn,
+            info=info,
+        )
+
+    def compute_visual_rewards(
+        self,
+        huds: Sequence[VisualHudState],
+        actions: Sequence[VisualAction],
+        response_ids: Sequence[str],
+        *,
+        turns: Sequence[int] | None = None,
+        state_changed: Sequence[bool] | None = None,
+        action_valid: Sequence[bool] | None = None,
+        placement: int | None = None,
+    ) -> tuple[dict[str, float], dict[str, dict[str, float]]]:
+        n = min(len(huds), len(actions), len(response_ids))
+        if n == 0:
+            return {}, {}
+
+        resolved_turns = list(turns[:n]) if turns is not None else []
+        if not resolved_turns:
+            cur_t = 1
+            for i in range(n):
+                if i > 0:
+                    prev, cur = huds[i - 1], huds[i]
+                    if (prev.phase == "COMBAT" and cur.phase == "RECRUIT") or (
+                        prev.gold_max is not None
+                        and cur.gold_max is not None
+                        and cur.gold_max > prev.gold_max
+                    ):
+                        cur_t += 1
+                resolved_turns.append(cur_t)
+
+        resolved_place = placement
+        if resolved_place is None:
+            for h in reversed(huds[:n]):
+                if h.placement is not None:
+                    resolved_place = h.placement
+                    break
+
+        terminal = placement_reward(resolved_place)
+        turn_groups: dict[int, list[int]] = {}
+        for i, t in enumerate(resolved_turns):
+            turn_groups.setdefault(t, []).append(i)
+        ordered_turns = sorted(turn_groups.keys())
+        max_turn = ordered_turns[-1]
+
+        turn_combat: dict[int, float] = {}
+        for ti, t in enumerate(ordered_turns):
+            idxs = turn_groups[t]
+            hp_end = next(
+                (
+                    huds[i].effective_hp()
+                    for i in reversed(idxs)
+                    if huds[i].effective_hp() is not None
+                ),
+                None,
+            )
+            if ti + 1 < len(ordered_turns):
+                next_idxs = turn_groups[ordered_turns[ti + 1]]
+                hp_next = next(
+                    (
+                        huds[i].effective_hp()
+                        for i in next_idxs
+                        if huds[i].effective_hp() is not None
+                    ),
+                    None,
+                )
+                if hp_end is not None and hp_next is not None:
+                    turn_combat[t] = combat_survival_shaping(
+                        hp_next - hp_end, survived_turn=True
+                    )
+                else:
+                    turn_combat[t] = 0.0
+            else:
+                turn_combat[t] = max(
+                    COMBAT_DELTA_MIN,
+                    min(
+                        COMBAT_DELTA_MAX,
+                        0.04
+                        if (resolved_place is not None and resolved_place <= 4)
+                        else 0.0,
+                    ),
+                )
+
+        turn_tempo: dict[int, float] = {}
+        awarded_tiers: set[int] = set()
+        prev_board = 0
+        prev_tier = 1
+        for t in ordered_turns:
+            idxs = turn_groups[t]
+            tiers = [
+                huds[i].tavern_tier for i in idxs if huds[i].tavern_tier is not None
+            ]
+            end_tier = max(tiers) if tiers else prev_tier
+            tier_bonus = 0.0
+            for tier in range(max(2, prev_tier + 1), min(6, end_tier) + 1):
+                if tier not in awarded_tiers:
+                    awarded_tiers.add(tier)
+                    max_timely = TIMELY_UPGRADE_MAX_TURN.get(tier, 12)
+                    tier_bonus += 0.12 if t <= max_timely else 0.05
+
+            end_board = max(huds[i].board_count for i in idxs)
+            board_gain = max(0, end_board - prev_board)
+            board_bonus = min(0.08, 0.03 * float(board_gain))
+
+            golds = [huds[i].gold_cur for i in idxs if huds[i].gold_cur is not None]
+            max_golds = [huds[i].gold_max for i in idxs if huds[i].gold_max is not None]
+            spend_bonus = 0.0
+            if golds and max_golds and max(max_golds) >= 3:
+                spent = max(0, max(golds) - golds[-1])
+                spend_bonus = min(0.06, 0.06 * (spent / float(max(1, max(max_golds)))))
+
+            turn_tempo[t] = max(
+                0.0, min(TEMPO_BONUS_MAX, tier_bonus + board_bonus + spend_bonus)
+            )
+            prev_board = end_board
+            prev_tier = max(prev_tier, end_tier)
+
+        rewards: dict[str, float] = {}
+        infos: dict[str, dict[str, float]] = {}
+        for i in range(n):
+            rid = response_ids[i]
+            t = resolved_turns[i]
+            op = actions[i].op.upper()
+            hud = huds[i]
+            valid = True if action_valid is None else bool(action_valid[i])
+            changed = True if state_changed is None else bool(state_changed[i])
+
+            term = terminal * (self.gamma ** max(0, max_turn - t))
+            cd = turn_combat[t]
+            tb = turn_tempo[t]
+
+            bp = 0.0
+            if not valid:
+                bp -= 0.15
+            if not changed and op not in ("END_TURN", "WAIT"):
+                bp -= 0.08
+            if op == "END_TURN" and t >= 2 and (hud.gold_cur or 0) >= 3:
+                bp -= 0.12
+            if op == "END_TURN" and hud.hand_count > 0 and hud.board_count < 7:
+                bp -= 0.10
+            if (
+                len(turn_groups[t]) == 1
+                and op in ("END_TURN", "WAIT")
+                and t >= 2
+                and (hud.gold_cur or 0) >= 3
+            ):
+                bp -= 0.10
+            bp = max(BLUNDER_PENALTY_MIN, min(0.0, bp))
+
+            proc = max(PROCESS_REWARD_MIN, min(PROCESS_REWARD_MAX, cd + tb + bp))
+            total = max(
+                TOTAL_REWARD_MIN,
+                min(TOTAL_REWARD_MAX, term + self.process_reward_weight * proc),
+            )
+            rewards[rid] = round(float(total), 6)
+            infos[rid] = {
+                "terminal_reward": round(float(term), 6),
+                "process_reward": round(float(proc), 6),
+                "combat_delta": round(float(cd), 6),
+                "tempo_bonus": round(float(tb), 6),
+                "blunder_penalty": round(float(bp), 6),
+            }
+        return rewards, infos
+
+    def on_episode_end(
+        self,
+        episode_id: str,
+        trajectory: Sequence[TrajectoryStep],
+    ) -> EpisodeOutcome:
+        if not trajectory:
+            return EpisodeOutcome(
+                episode_id=episode_id,
+                total_reward=0.0,
+                metrics={"steps": 0, "pure_vision": True},
+            )
+        huds = [self._hud_for_obs(step.observation) for step in trajectory]
+        actions = [step.action for step in trajectory]
+        rids = [step.response_id for step in trajectory]
+        turns = [step.turn for step in trajectory]
+        changed = [step.feedback.state_changed for step in trajectory]
+        valid = [
+            bool(step.parsed.valid and step.feedback.action_valid)
+            for step in trajectory
+        ]
+
+        step_rewards, step_info = self.compute_visual_rewards(
+            huds,
+            actions,
+            rids,
+            turns=turns,
+            state_changed=changed,
+            action_valid=valid,
+            placement=self._placement,
+        )
+        total_reward = (
+            placement_reward(self._placement)
+            if self._placement is not None
+            else (sum(step_rewards.values()) / max(1, len(step_rewards)))
+        )
+        outcome_tag = (
+            f"top4:p{self._placement}"
+            if self._placement is not None and self._placement <= 4
+            else (
+                f"bottom4:p{self._placement}" if self._placement is not None else None
+            )
+        )
+        return EpisodeOutcome(
+            episode_id=episode_id,
+            total_reward=round(float(total_reward), 6),
+            step_rewards=step_rewards,
+            step_info=step_info,
+            outcome_tag=outcome_tag,
+            metrics={
+                "placement": self._placement,
+                "mmr": self._mmr,
+                "steps": len(trajectory),
+                "turns_played": max(turns) if turns else 0,
+                "pure_vision": True,
+            },
+        )

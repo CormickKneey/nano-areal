@@ -220,6 +220,10 @@ def parse_vision_action(raw_text: str) -> ParsedAction:
 
     if op == "UNFREEZE":
         op = "FREEZE"
+    elif op == "ROLL":
+        op = "REFRESH"
+    elif op == "SWAP":
+        op = "REORDER"
 
     if op in PRIMITIVE_VISUAL_OPS:
         prim = parse_primitive_visual_action(

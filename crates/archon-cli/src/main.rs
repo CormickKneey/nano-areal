@@ -2,6 +2,7 @@ mod backends;
 mod bench;
 mod bench_engine;
 mod bench_train;
+mod jepa;
 mod parity;
 mod probe;
 mod rl;
@@ -34,6 +35,9 @@ enum Cmd {
     Rl(Box<rl::RlArgs>),
     #[command(about = "Multimodal cold-start Supervised Fine-Tuning (JSONL -> PEFT LoRA adapter)")]
     Sft(Box<sft::SftArgs>),
+    #[command(subcommand)]
+    #[command(about = "System 1 Action-Conditioned JEPA world model (train, eval, bench)")]
+    Jepa(Box<jepa::JepaCmd>),
 }
 
 fn main() -> ExitCode {
@@ -45,6 +49,7 @@ fn main() -> ExitCode {
         Cmd::Serve(a) => serve::run(*a),
         Cmd::Rl(a) => rl::run(*a),
         Cmd::Sft(a) => sft::run(*a),
+        Cmd::Jepa(c) => jepa::run(*c),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,

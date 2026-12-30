@@ -75,6 +75,14 @@ from skydive.vision_policy import (
     match_vision_action_to_legal,
     parse_vision_action,
 )
+from skydive.visual_frontend import (
+    DUAL_VISION_SYSTEM_PROMPT,
+    VISUAL_FRONTEND_HEIGHT,
+    VISUAL_FRONTEND_WIDTH,
+    VisualFrontend,
+    build_dual_vision_prompt,
+    resolve_som_action,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -532,12 +540,17 @@ class BattlegroundsAgent(AgentBase):
         self.action_history_window = max(0, int(action_history_window))
         self.attach_frames = (
             True
-            if self.policy_mode == "vision-only"
+            if self.policy_mode in ("vision-only", "dual-vision")
             else (
                 bool(self.duplex_enabled and self.multimodal_train)
                 if attach_frames is None
                 else bool(attach_frames)
             )
+        )
+        self._visual_frontend = (
+            VisualFrontend(width=VISUAL_FRONTEND_WIDTH, height=VISUAL_FRONTEND_HEIGHT)
+            if self.policy_mode == "dual-vision"
+            else None
         )
         self._vision_action_history: list[str] = []
         self._vision_diff_gate = FrameDiffGate(
@@ -1028,7 +1041,7 @@ class BattlegroundsAgent(AgentBase):
             raise RuntimeError(f"No legal actions in phase={state.phase!r}")
 
         controller = self._active_controller if self.duplex_enabled else None
-        if self.policy_mode == "vision-only":
+        if self.policy_mode in ("vision-only", "dual-vision"):
             return await self._decide_and_act_vision_only(
                 client=client,
                 state=state,
@@ -1218,29 +1231,53 @@ class BattlegroundsAgent(AgentBase):
         legal_actions: list[LegalAction],
         controller: DuplexStreamController | None,
     ) -> tuple[StepOutcome, LegalAction, dict[str, Any]]:
+        is_dual = self.policy_mode == "dual-vision"
+        cap_w = VISUAL_FRONTEND_WIDTH if is_dual else 640
+        cap_h = VISUAL_FRONTEND_HEIGHT if is_dual else 360
         frame = None
-        if controller is not None:
+        if controller is not None and not is_dual:
             buffered = await controller.ensure_latest_frame()
             if buffered is not None:
                 frame = buffered.frame
         if frame is None:
-            frame = await self.executor.capture_frame(width=640, height=360)
+            frame = await self.executor.capture_frame(width=cap_w, height=cap_h)
         if frame is None:
-            raise RuntimeError("vision-only mode requires a captured screenshot frame")
+            raise RuntimeError(
+                f"{self.policy_mode} mode requires a captured screenshot frame"
+            )
 
         diff_res = self._vision_diff_gate.evaluate(frame.jpeg_bytes)
         frame_changed = diff_res.reason != "static"
-        user_text = build_vision_only_user_text(
-            self._vision_action_history,
-            frame_changed=frame_changed,
-            history_window=self.action_history_window,
+        frontend_out = (
+            self._visual_frontend.process_frame(frame.jpeg_bytes)
+            if is_dual and self._visual_frontend is not None
+            else None
         )
-        messages = build_vision_only_prompt(
-            frame.data_url,
-            action_history=self._vision_action_history,
-            frame_changed=frame_changed,
-            history_window=self.action_history_window,
-        )
+        if frontend_out is not None:
+            messages = build_dual_vision_prompt(
+                frontend_out.data_url,
+                som=frontend_out.som,
+                action_history=self._vision_action_history,
+                frame_changed=frame_changed,
+                history_window=self.action_history_window,
+            )
+            user_text = str(messages[1]["content"][1]["text"])
+            active_sys_prompt = DUAL_VISION_SYSTEM_PROMPT
+            recorded_image_bytes = frontend_out.annotated_jpeg
+        else:
+            user_text = build_vision_only_user_text(
+                self._vision_action_history,
+                frame_changed=frame_changed,
+                history_window=self.action_history_window,
+            )
+            messages = build_vision_only_prompt(
+                frame.data_url,
+                action_history=self._vision_action_history,
+                frame_changed=frame_changed,
+                history_window=self.action_history_window,
+            )
+            active_sys_prompt = VISION_ONLY_SYSTEM_PROMPT
+            recorded_image_bytes = frame.jpeg_bytes
 
         t0 = time.monotonic()
         create_kwargs: dict[str, Any] = {
@@ -1314,7 +1351,12 @@ class BattlegroundsAgent(AgentBase):
             invalid = True
             hist_token = "INVALID"
 
-        cmds = ground_vision_action(vis_action, self.executor.geometry)
+        if frontend_out is not None:
+            cmds = resolve_som_action(
+                vis_action, frontend_out.som, self.executor.geometry
+            )
+        else:
+            cmds = ground_vision_action(vis_action, self.executor.geometry)
         if controller is not None:
             async with controller.action_guard():
                 exec_res = await self.executor.execute_commands(
@@ -1364,26 +1406,30 @@ class BattlegroundsAgent(AgentBase):
 
         unspent_gold = state.gold if vis_action.op == "END_TURN" else 0
         if self.dataset_recorder is not None:
+            extra_action: dict[str, Any] = {
+                **chosen.to_dict(),
+                "visual_action": vis_action.canonical_str(),
+                "policy_mode": self.policy_mode,
+            }
+            if frontend_out is not None:
+                extra_action["visual_hud"] = frontend_out.hud.to_dict()
+                extra_action["som_slots"] = frontend_out.som.to_dict()
             self.dataset_recorder.record_turn(
                 match_id=match_id,
                 turn=state.turn,
                 step_in_match=step_idx,
-                system_prompt=VISION_ONLY_SYSTEM_PROMPT,
+                system_prompt=active_sys_prompt,
                 user_prompt=user_text,
                 raw_response=content,
                 think_text=parsed.think_text,
-                action={
-                    **chosen.to_dict(),
-                    "visual_action": vis_action.canonical_str(),
-                    "policy_mode": "vision-only",
-                },
+                action=extra_action,
                 valid_action=not invalid,
                 phase=state.phase,
                 hero=state.hero,
                 board_state=state.snapshot(),
                 policy_version=self.policy_version,
                 adapter_path=self.adapter_path or None,
-                image_bytes=frame.jpeg_bytes,
+                image_bytes=recorded_image_bytes,
                 response_id=response.id,
             )
 

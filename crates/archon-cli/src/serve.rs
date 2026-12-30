@@ -5,6 +5,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use archon_core::{Backend, DType, Media, Model, RgbImage};
 use archon_engine::{EngineConfig, EngineHandle, MediaItem, Request, SamplingParams};
+use archon_jepa::{JepaApi, JepaConfig, JepaWorldModel, LossWeights};
 use archon_models::{GenerationConfig, LoadOptions, Processor, ProcessorOptions};
 use archon_rl::{
     AgentApi, EpisodeRecorder, RecorderConfig, ReloadingSftDataset, RunConfig, SftReplaySource, Truncation,
@@ -113,6 +114,12 @@ pub struct ServeArgs {
         help = "MLX keeps freed GPU buffers for reuse up to this much (MLX's default, the device's memory limit, lets the footprint grow far past the live working set)"
     )]
     mlx_cache_gib: f64,
+    #[arg(long)]
+    #[arg(help = "Enable System 1 JEPA HTTP routes (/v1/jepa/*) sharing the Engine frozen ViT encoder")]
+    enable_jepa: bool,
+    #[arg(long)]
+    #[arg(help = "Load System 1 JEPA checkpoint directory and mount /v1/jepa/* routes")]
+    jepa_checkpoint: Option<PathBuf>,
     #[command(flatten)]
     rl: TrainArgs,
 }
@@ -303,12 +310,37 @@ fn serve<B: Backend>(a: ServeArgs) -> Result<()> {
         if a.rl.train {
             return serve_train::<B>(listener, engine, processor, config, &a).await;
         }
+        let jepa_router = build_jepa_router::<B>(&a, engine.clone(), processor.clone(), false)?;
         let state = AppState::new(engine, processor, config)?;
         eprintln!("serving {} on http://{addr}", state.config.model_name);
-        archon_server::serve(listener, state, shutdown_signal()).await?;
+        archon_server::serve_with(listener, state, jepa_router, shutdown_signal()).await?;
         eprintln!("stopped");
         Ok(())
     })
+}
+
+fn build_jepa_router<B: Backend>(
+    a: &ServeArgs,
+    engine: EngineHandle,
+    processor: Arc<Processor>,
+    engine_uses_grad: bool,
+) -> Result<axum::Router> {
+    if !a.enable_jepa && a.jepa_checkpoint.is_none() {
+        return Ok(axum::Router::new());
+    }
+    let model = match &a.jepa_checkpoint {
+        Some(dir) => JepaWorldModel::<B>::load_checkpoint(dir)?,
+        None => JepaWorldModel::<B>::new(JepaConfig::system1_default(), a.seed)?,
+    };
+    let api = JepaApi::with_shared_vit(
+        model,
+        AdamWConfig { lr: 3e-4, ..AdamWConfig::default() },
+        LossWeights::default(),
+        engine,
+        processor,
+        engine_uses_grad,
+    )?;
+    Ok(api.router())
 }
 
 fn spawn<E: Backend>(cfg: EngineConfig, dir: PathBuf, opts: LoadOptions) -> Result<EngineHandle> {
@@ -343,6 +375,7 @@ async fn serve_train<B: Backend>(
         None if t.sft_replay_ratio > 0.0 => bail!("--sft-replay-ratio > 0 requires --sft-replay-jsonl"),
         None => None,
     };
+    let jepa_router = build_jepa_router::<B>(a, engine.clone(), processor.clone(), true)?;
     let state = AppState::with_sink(engine.clone(), processor, config, Some(sink))?;
 
     let train_cfg = TrainConfig {
@@ -459,8 +492,9 @@ async fn serve_train<B: Backend>(
     );
     let mut hooks = api.hooks(Some(Box::pin(until_stopped())));
     hooks.sft_replay = sft_replay;
+    let extra = api.router().merge(jepa_router);
     let runner = tokio::spawn(archon_rl::run_with::<B, _>(engine, init, api.clone(), None, run, hooks));
-    let server = tokio::spawn(archon_server::serve_with(listener, state, api.router(), until_stopped()));
+    let server = tokio::spawn(archon_server::serve_with(listener, state, extra, until_stopped()));
     let summary = runner.await.context("trainer panicked")?;
     api.close();
     stop.send_replace(true);

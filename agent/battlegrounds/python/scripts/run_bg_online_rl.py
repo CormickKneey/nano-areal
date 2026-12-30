@@ -344,7 +344,7 @@ async def run_online_rl(
     duplex_enabled = bool(getattr(args, "duplex", False))
     multimodal_train = bool(getattr(args, "multimodal_train", False))
     policy_mode = normalize_policy_mode(getattr(args, "policy_mode", "hybrid"))
-    attach_frames = multimodal_train or policy_mode == "vision-only"
+    attach_frames = multimodal_train or policy_mode in ("vision-only", "dual-vision")
     capture_hz = float(getattr(args, "capture_hz", 2.5))
     frame_diff_threshold = float(getattr(args, "frame_diff_threshold", 0.025))
     scene_cut_threshold = float(getattr(args, "scene_cut_threshold", 0.12))
@@ -380,7 +380,7 @@ async def run_online_rl(
                 multimodal_train=multimodal_train,
                 visual_mode=(
                     "visual"
-                    if policy_mode == "vision-only"
+                    if policy_mode in ("vision-only", "dual-vision")
                     else (
                         ("hybrid" if attach_frames else "text")
                         if duplex_enabled
@@ -958,11 +958,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=("vm", "local", "dry-run"), default="dry-run")
     parser.add_argument(
         "--policy-mode",
-        choices=("hybrid", "vision-only"),
+        choices=("hybrid", "vision-only", "dual-vision"),
         default="hybrid",
         help=(
-            "Policy observation mode: 'hybrid' (Power.log text + screenshot) or "
-            "'vision-only' (screenshot + rolling recent actions, zero Power.log text)"
+            "Policy observation mode: 'hybrid' (Power.log text + screenshot), "
+            "'vision-only' (screenshot + rolling recent actions, zero Power.log text), "
+            "or 'dual-vision' (960x540 SoM overlay + pure-vision HUD/reward oracle)"
         ),
     )
     parser.add_argument(
