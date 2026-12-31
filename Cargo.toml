@@ -24,6 +24,7 @@ archon-engine = { path = "crates/archon-engine" }
 archon-server = { path = "crates/archon-server" }
 archon-train = { path = "crates/archon-train" }
 archon-rl = { path = "crates/archon-rl" }
+archon-jepa = { path = "crates/archon-jepa" }
 
 anyhow = "1"
 thiserror = "2"

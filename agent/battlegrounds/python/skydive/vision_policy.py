@@ -176,7 +176,10 @@ def _extract_think(text: str, *, fallback_label: str) -> str:
 
 
 def _parse_int_arg(tok: str) -> int | None:
-    m = _INT_RE.match(tok)
+    cleaned = tok.strip().strip("[]").upper()
+    if len(cleaned) >= 2 and cleaned[0] in ("S", "B", "H", "D", "C"):
+        cleaned = cleaned[1:]
+    m = _INT_RE.match(cleaned)
     if not m:
         return None
     return int(m.group(1))
@@ -220,6 +223,10 @@ def parse_vision_action(raw_text: str) -> ParsedAction:
 
     if op == "UNFREEZE":
         op = "FREEZE"
+    elif op == "ROLL":
+        op = "REFRESH"
+    elif op == "SWAP":
+        op = "REORDER"
 
     if op in PRIMITIVE_VISUAL_OPS:
         prim = parse_primitive_visual_action(

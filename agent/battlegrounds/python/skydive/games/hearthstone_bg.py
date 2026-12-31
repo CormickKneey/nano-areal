@@ -43,6 +43,16 @@ from skydive.vision_policy import (
     match_vision_action_to_legal,
     parse_vision_action,
 )
+from skydive.visual_frontend import (
+    DUAL_VISION_SYSTEM_PROMPT,
+    SomDetectionResult,
+    VisualFrontend,
+    VisualHudState,
+    VisualRewardOracle,
+    build_dual_vision_prompt,
+    detect_som_slots,
+    resolve_som_action,
+)
 
 
 def _extract_state(privileged_context: Any) -> BattlegroundsState | None:
@@ -229,9 +239,18 @@ class HearthstoneBGPlugin:
             gamma=gamma,
             process_reward_weight=process_reward_weight,
         )
+        self._visual_oracle = VisualRewardOracle(
+            gamma=gamma,
+            process_reward_weight=process_reward_weight,
+        )
+        self._visual_frontend = VisualFrontend()
+        self._last_som: SomDetectionResult | None = None
+        self._last_hud: VisualHudState | None = None
 
     def system_prompt(self, policy_mode: PolicyMode) -> str:
         mode = normalize_policy_mode(policy_mode)
+        if mode == "dual-vision":
+            return DUAL_VISION_SYSTEM_PROMPT
         if mode == "vision-only":
             return VISION_ONLY_SYSTEM_PROMPT
         return SYSTEM_PROMPT
@@ -240,6 +259,18 @@ class HearthstoneBGPlugin:
         self, obs: VisualObservation, policy_mode: PolicyMode
     ) -> list[dict[str, Any]]:
         mode = normalize_policy_mode(policy_mode)
+        if mode == "dual-vision":
+            out = self._visual_frontend.process_frame(obs.frame_jpeg)
+            self._last_som = out.som
+            self._last_hud = out.hud
+            return build_dual_vision_prompt(
+                out.data_url,
+                som=out.som,
+                hud=out.hud,
+                action_history=obs.action_history,
+                frame_changed=obs.frame_changed,
+                history_window=self.action_history_window,
+            )
         if mode == "vision-only":
             return build_vision_only_prompt(
                 obs.data_url,
@@ -267,7 +298,7 @@ class HearthstoneBGPlugin:
         self, raw_text: str, obs: VisualObservation, policy_mode: PolicyMode
     ) -> ParsedAction:
         mode = normalize_policy_mode(policy_mode)
-        if mode == "vision-only":
+        if mode in ("vision-only", "dual-vision"):
             return parse_vision_action(raw_text)
 
         state = _extract_state(obs.privileged_context)
@@ -317,14 +348,24 @@ class HearthstoneBGPlugin:
             return action_to_commands(legal_act, state, geometry)
         if not parsed.valid or parsed.action is None:
             return []
+        som = self._last_som
+        if som is None and obs.frame_jpeg:
+            som = detect_som_slots(obs.frame_jpeg)
+        if som is not None:
+            return resolve_som_action(parsed.action, som, geometry)
         return ground_vision_action(parsed.action, geometry)
 
     def reward_oracle(self) -> HearthstoneBGRewardOracle:
         return self._oracle
 
+    def visual_reward_oracle(self) -> VisualRewardOracle:
+        return self._visual_oracle
+
     def is_episode_active(self, obs: VisualObservation) -> bool:
         state = _extract_state(obs.privileged_context)
         if state is None:
+            if self._last_hud is not None:
+                return self._last_hud.phase not in ("GAME_OVER", "BG_LOBBY")
             return True
         return state.phase != "game_over"
 

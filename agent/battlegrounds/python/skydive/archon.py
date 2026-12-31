@@ -162,13 +162,66 @@ class ArchonClient:
         id_list = [str(i) for i in ids]
         if not id_list:
             return 0
-        response = await self._request(
-            "POST", "/v1/rl/discard", json={"ids": id_list}
-        )
+        response = await self._request("POST", "/v1/rl/discard", json={"ids": id_list})
         return int(response.json().get("discarded", 0))
 
     async def status(self) -> dict[str, Any]:
         response = await self._request("GET", "/v1/rl/status")
+        return response.json()
+
+    async def jepa_status(self) -> dict[str, Any]:
+        response = await self._request("GET", "/v1/jepa/status")
+        return response.json()
+
+    async def jepa_encode(
+        self,
+        *,
+        hud_features: list[float],
+        image_base64: str | None = None,
+        vision_features: list[float] | None = None,
+        return_vision_features: bool = False,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "hud_features": hud_features,
+            "return_vision_features": bool(return_vision_features),
+        }
+        if image_base64 is not None:
+            body["image_base64"] = image_base64
+        if vision_features is not None:
+            body["vision_features"] = vision_features
+        response = await self._request("POST", "/v1/jepa/encode", json=body)
+        return response.json()
+
+    async def jepa_score(
+        self,
+        *,
+        candidates: list[dict[str, Any]],
+        latent: list[float] | None = None,
+        hud_features: list[float] | None = None,
+        image_base64: str | None = None,
+        vision_features: list[float] | None = None,
+        goal_embed: list[float] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"candidates": candidates}
+        if latent is not None:
+            body["latent"] = latent
+        if hud_features is not None:
+            body["hud_features"] = hud_features
+        if image_base64 is not None:
+            body["image_base64"] = image_base64
+        if vision_features is not None:
+            body["vision_features"] = vision_features
+        if goal_embed is not None:
+            body["goal_embed"] = goal_embed
+        response = await self._request("POST", "/v1/jepa/score", json=body)
+        return response.json()
+
+    async def jepa_train_step(
+        self, transitions: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        response = await self._request(
+            "POST", "/v1/jepa/train_step", json={"transitions": transitions}
+        )
         return response.json()
 
     async def aclose(self) -> None:

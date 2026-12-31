@@ -15,8 +15,8 @@ from skydive.executor import (
     normalized_to_pixel,
 )
 
-PolicyMode = Literal["hybrid", "vision-only"]
-VALID_POLICY_MODES: tuple[str, ...] = ("hybrid", "vision-only")
+PolicyMode = Literal["hybrid", "vision-only", "dual-vision"]
+VALID_POLICY_MODES: tuple[str, ...] = ("hybrid", "vision-only", "dual-vision")
 PRIMITIVE_VISUAL_OPS: frozenset[str] = frozenset({"CLICK", "DRAG", "KEY", "WAIT"})
 
 _UNIT_FLOAT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
@@ -32,6 +32,8 @@ def normalize_policy_mode(mode: str | None) -> PolicyMode:
         return "hybrid"
     if cleaned == "vision-only":
         return "vision-only"
+    if cleaned == "dual-vision":
+        return "dual-vision"
     raise ValueError(
         f"Unsupported policy_mode {mode!r}; expected one of {VALID_POLICY_MODES}"
     )

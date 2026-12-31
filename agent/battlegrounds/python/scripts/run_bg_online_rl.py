@@ -162,9 +162,7 @@ def build_match_steps(
         clean_info: dict[str, float] | None = None
         if isinstance(raw_info, Mapping) and raw_info:
             filtered = {
-                str(k): float(v)
-                for k, v in raw_info.items()
-                if math.isfinite(float(v))
+                str(k): float(v) for k, v in raw_info.items() if math.isfinite(float(v))
             }
             if filtered:
                 clean_info = filtered
@@ -328,10 +326,15 @@ async def run_online_rl(
         vm_token=args.vm_token,
         idle_guard_seconds=args.idle_guard_seconds,
     )
-    tailer = build_power_log_tailer(
-        args.mode,
-        args.power_log,
-        from_beginning=bool(getattr(args, "from_beginning", False)),
+    policy_mode = normalize_policy_mode(getattr(args, "policy_mode", "hybrid"))
+    tailer = (
+        None
+        if policy_mode == "dual-vision"
+        else build_power_log_tailer(
+            args.mode,
+            args.power_log,
+            from_beginning=bool(getattr(args, "from_beginning", False)),
+        )
     )
 
     owns_http = http_client is None
@@ -343,8 +346,7 @@ async def run_online_rl(
 
     duplex_enabled = bool(getattr(args, "duplex", False))
     multimodal_train = bool(getattr(args, "multimodal_train", False))
-    policy_mode = normalize_policy_mode(getattr(args, "policy_mode", "hybrid"))
-    attach_frames = multimodal_train or policy_mode == "vision-only"
+    attach_frames = multimodal_train or policy_mode in ("vision-only", "dual-vision")
     capture_hz = float(getattr(args, "capture_hz", 2.5))
     frame_diff_threshold = float(getattr(args, "frame_diff_threshold", 0.025))
     scene_cut_threshold = float(getattr(args, "scene_cut_threshold", 0.12))
@@ -380,7 +382,7 @@ async def run_online_rl(
                 multimodal_train=multimodal_train,
                 visual_mode=(
                     "visual"
-                    if policy_mode == "vision-only"
+                    if policy_mode in ("vision-only", "dual-vision")
                     else (
                         ("hybrid" if attach_frames else "text")
                         if duplex_enabled
@@ -588,9 +590,7 @@ async def run_online_rl(
                 avg_place,
                 fields["duration_seconds"],
             )
-            print(
-                json.dumps({"event": "training_step_complete", **row}), flush=True
-            )
+            print(json.dumps({"event": "training_step_complete", **row}), flush=True)
         elif steps > seen_steps:
             seen_steps = steps
         return status
@@ -665,6 +665,11 @@ async def run_online_rl(
             training_poll_interval_s=float(
                 getattr(args, "training_poll_interval_s", 15.0)
             ),
+            jepa_client=(
+                archon if policy_mode == "dual-vision" and not eval_only else None
+            ),
+            jepa_causal_filter=bool(getattr(args, "jepa_causal_filter", True)),
+            jepa_online_train=bool(getattr(args, "jepa_online_train", True)),
         )
         logger.info(
             "archon %s: policy v%d, %d steps; model=%r temperature=%.3f "
@@ -958,11 +963,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=("vm", "local", "dry-run"), default="dry-run")
     parser.add_argument(
         "--policy-mode",
-        choices=("hybrid", "vision-only"),
+        choices=("hybrid", "vision-only", "dual-vision"),
         default="hybrid",
         help=(
-            "Policy observation mode: 'hybrid' (Power.log text + screenshot) or "
-            "'vision-only' (screenshot + rolling recent actions, zero Power.log text)"
+            "Policy observation mode: 'hybrid' (Power.log text + screenshot), "
+            "'vision-only' (screenshot + rolling recent actions, zero Power.log text), "
+            "or 'dual-vision' (960x540 SoM overlay + pure-vision HUD/reward oracle)"
         ),
     )
     parser.add_argument(
@@ -1031,8 +1037,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help=(
-            "Trigger background OPD harvest every N completed matches "
-            "(0 = disabled)"
+            "Trigger background OPD harvest every N completed matches (0 = disabled)"
         ),
     )
     parser.add_argument(
@@ -1146,8 +1151,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("grpo", "dr_grpo", "drgrpo", "cispo", "gspo"),
         default="grpo",
         help=(
-            "Telemetry label only; the loss is archon's --loss and this must "
-            "match it"
+            "Telemetry label only; the loss is archon's --loss and this must match it"
         ),
     )
     parser.add_argument(
