@@ -19,10 +19,12 @@ from skydive.reward import (
     TOTAL_REWARD_MAX,
     TOTAL_REWARD_MIN,
     StepOutcome,
+    blend_jepa_gae_rewards,
     build_turn_group_ids,
     combat_delta_reward,
     combat_hp_reward,
     combat_survival_shaping,
+    compute_jepa_gae_returns,
     compute_step_rewards,
     compute_step_rewards_with_breakdown,
     detect_step_blunders,
@@ -575,3 +577,69 @@ def test_extract_board_metrics_handles_state_and_dict():
     assert from_obj["playable_hand_minions"] == 1
     assert from_obj["has_affordable_shop_buy"] is True
     assert from_obj["can_upgrade_tavern"] is True
+
+
+def test_compute_jepa_gae_returns_exact_td_and_gae_boundaries():
+    empty = compute_jepa_gae_returns([], [], terminal_reward=1.0)
+    assert empty.returns == [] and empty.advantages == [] and empty.td_errors == []
+
+    res_td0 = compute_jepa_gae_returns(
+        [0.1, 0.0, -0.05],
+        [0.2, 0.4, 0.5],
+        terminal_reward=1.0,
+        gamma=0.95,
+        gae_lambda=0.0,
+    )
+    assert res_td0.td_errors[0] == pytest.approx(0.1 + 0.95 * 0.4 - 0.2, abs=1e-5)
+    assert res_td0.td_errors[1] == pytest.approx(0.0 + 0.95 * 0.5 - 0.4, abs=1e-5)
+    assert res_td0.td_errors[2] == pytest.approx(-0.05 + 1.0 - 0.5, abs=1e-5)
+    assert res_td0.advantages == res_td0.td_errors
+    assert res_td0.returns[2] == pytest.approx(0.95, abs=1e-5)
+
+    res_mc = compute_jepa_gae_returns(
+        [0.0, 0.0, 0.0],
+        [0.2, 0.4, 0.5],
+        terminal_reward=1.0,
+        gamma=0.95,
+        gae_lambda=1.0,
+    )
+    assert res_mc.returns[2] == pytest.approx(1.0, abs=1e-5)
+    assert res_mc.returns[1] == pytest.approx(0.95, abs=1e-5)
+    assert res_mc.returns[0] == pytest.approx(0.95 * 0.95, abs=1e-5)
+
+    with pytest.raises(ValueError):
+        compute_jepa_gae_returns([0.1], [0.2, 0.3], terminal_reward=0.0)
+    with pytest.raises(ValueError):
+        compute_jepa_gae_returns([0.1], [0.2], terminal_reward=0.0, gamma=0.0)
+    with pytest.raises(ValueError):
+        compute_jepa_gae_returns([0.1], [0.2], terminal_reward=0.0, gae_lambda=1.5)
+
+
+def test_blend_jepa_gae_rewards_weight_zero_and_telemetry_propagation():
+    base = {"r1": 0.4, "r2": 0.6}
+    r_zero, info_zero = blend_jepa_gae_rewards(
+        base,
+        ["r1", "r2"],
+        [0.1, 0.2],
+        terminal_reward=1.0,
+        jepa_gae_weight=0.0,
+        extra_telemetry={"sys1_ratio": 0.75, "max_turn_apm": 12.0},
+    )
+    assert r_zero == base
+    assert info_zero["r1"]["sys1_ratio"] == pytest.approx(0.75)
+
+    r_blend, info_blend = blend_jepa_gae_rewards(
+        base,
+        ["r1", "r2"],
+        [0.2, 0.5],
+        terminal_reward=1.0,
+        jepa_gae_weight=0.5,
+        gamma=0.95,
+        gae_lambda=0.95,
+        extra_telemetry={"sys1_ratio": 0.8},
+    )
+    assert r_blend["r2"] == pytest.approx(0.5 * 0.6 + 0.5 * 1.0, abs=1e-5)
+    assert "jepa_v" in info_blend["r1"]
+    assert "jepa_td_err" in info_blend["r1"]
+    assert "jepa_gae_adv" in info_blend["r1"]
+    assert info_blend["r1"]["sys1_ratio"] == pytest.approx(0.8)

@@ -3,7 +3,7 @@ use std::time::Instant;
 use archon_core::Tensor;
 use archon_jepa::{
     ActionInput, EncodeRequest, JepaApi, JepaConfig, JepaTrainer, JepaTransition, JepaWorldModel, LossWeights,
-    ScoreRequest, ScoreWeights, TrainStepRequest, compute_auroc, evaluate_model,
+    ScoreRequest, ScoreWeights, TrainStepRequest, ValueRequest, compute_auroc, evaluate_model,
 };
 use archon_mlx::Mlx;
 use archon_reference::Reference;
@@ -59,6 +59,8 @@ fn synthetic_batch(cfg: &JepaConfig, n: usize) -> Vec<JepaTransition> {
             hp_delta: Some(if changed { 0.2 } else { -0.3 }),
             negative_action: Some(neg),
             goal_embed: None,
+            sample_weight: None,
+            advantage: None,
         });
     }
     out
@@ -247,21 +249,217 @@ async fn jepa_api_encode_score_train_status() {
     let scored = api
         .score(ScoreRequest {
             latent: Some(enc.latent.clone()),
-            vision_features: None,
-            image_base64: None,
-            hud_features: Vec::new(),
             candidates: sixteen_candidates(),
-            goal_embed: None,
-            weights: None,
+            ..ScoreRequest::default()
         })
         .await
         .expect("score");
     assert_eq!(scored.ranked.len(), 16);
+    let prob_sum: f32 = scored.ranked.iter().map(|c| c.fast_policy_prob).sum();
+    assert!((prob_sum - 1.0).abs() < 1e-4, "prob_sum={prob_sum}");
+    for c in &scored.ranked {
+        assert!((c.causal_prob - c.state_changed_prob).abs() < 1e-6);
+        assert!((1.0..=8.0).contains(&c.predicted_placement));
+        assert!((0.0..=1.0).contains(&c.combat_win_prob));
+        assert!((c.fast_policy_entropy - scored.fast_policy_entropy).abs() < 1e-6);
+    }
+
+    let val_from_lat = api
+        .value(ValueRequest { latent: Some(enc.latent.clone()), ..ValueRequest::default() })
+        .await
+        .expect("value latent");
+    let val_from_vis = api
+        .value(ValueRequest {
+            vision_features: Some(batch[0].vision_t.clone()),
+            hud_features: batch[0].hud_t.clone(),
+            ..ValueRequest::default()
+        })
+        .await
+        .expect("value vision");
+    assert!((val_from_lat.scalar_value - val_from_vis.scalar_value).abs() < 1e-5);
+    assert!((-1.0..=1.0).contains(&val_from_lat.scalar_value));
+    assert!((1.0..=8.0).contains(&val_from_lat.expected_placement));
+    assert!((0.0..=1.0).contains(&val_from_lat.combat_win_prob));
 
     let step = api.train_step(TrainStepRequest { transitions: batch }).expect("train_step");
     assert_eq!(step.step, 1);
     assert!(step.total_loss.is_finite());
     assert_eq!(api.status().steps, 1);
+}
+
+#[tokio::test]
+async fn goal_conditioned_fast_policy_training_and_escalation() {
+    let cfg = JepaConfig::tiny();
+    let model = JepaWorldModel::<Reference>::new(cfg.clone(), 73).expect("model");
+    let api = JepaApi::new(
+        model,
+        AdamWConfig { lr: 6e-3, max_grad_norm: Some(3.0), ..AdamWConfig::default() },
+        LossWeights::default(),
+    )
+    .expect("api");
+
+    let mut goal_upgrade = vec![0.0f32; 128];
+    goal_upgrade[0] = 1.0;
+    goal_upgrade[1] = 0.5;
+    let mut goal_buy = vec![0.0f32; 128];
+    goal_buy[2] = 1.0;
+    goal_buy[3] = -0.5;
+
+    let mut batch = Vec::new();
+    for i in 0..16 {
+        let is_upg = i % 2 == 0;
+        let phase = (i as f32) * 0.25;
+        let vision_t: Vec<f32> = (0..cfg.vision_dim)
+            .map(|j| ((phase + j as f32 * 0.17).sin()) * 0.5 + if is_upg { 0.3 } else { -0.3 })
+            .collect();
+        let hud_t: Vec<f32> = (0..cfg.hud_dim).map(|j| ((phase + j as f32 * 0.11).cos()) * 0.4).collect();
+        let vision_next: Vec<f32> =
+            vision_t.iter().enumerate().map(|(j, &x)| x + 0.35 * ((j % 3) as f32 - 1.0)).collect();
+        let hud_next: Vec<f32> = hud_t.iter().map(|&x| x + 0.1).collect();
+        let action = if is_upg {
+            ActionInput {
+                op: "UPGRADE".into(),
+                slot_index: -1,
+                target_slot_index: -1,
+                x1: 0.398,
+                y1: 0.18,
+                x2: 0.398,
+                y2: 0.18,
+                is_drag: false,
+                label: "UPGRADE".into(),
+            }
+        } else {
+            ActionInput {
+                op: "BUY".into(),
+                slot_index: 0,
+                target_slot_index: -1,
+                x1: 0.35,
+                y1: 0.36,
+                x2: 0.5,
+                y2: 0.9,
+                is_drag: true,
+                label: "BUY(0)".into(),
+            }
+        };
+        let neg = if is_upg {
+            ActionInput {
+                op: "BUY".into(),
+                slot_index: 0,
+                target_slot_index: -1,
+                x1: 0.35,
+                y1: 0.36,
+                x2: 0.5,
+                y2: 0.9,
+                is_drag: true,
+                label: "BUY(0)".into(),
+            }
+        } else {
+            ActionInput {
+                op: "UPGRADE".into(),
+                slot_index: -1,
+                target_slot_index: -1,
+                x1: 0.398,
+                y1: 0.18,
+                x2: 0.398,
+                y2: 0.18,
+                is_drag: false,
+                label: "UPGRADE".into(),
+            }
+        };
+        batch.push(JepaTransition {
+            match_id: format!("g-{}", i % 4),
+            vision_t,
+            hud_t,
+            action,
+            vision_next,
+            hud_next,
+            state_changed: true,
+            placement_norm: Some(0.85),
+            combat_win: Some(1.0),
+            hp_delta: Some(0.25),
+            negative_action: Some(neg),
+            goal_embed: Some(if is_upg { goal_upgrade.clone() } else { goal_buy.clone() }),
+            sample_weight: Some(if is_upg { 2.0 } else { 1.5 }),
+            advantage: Some(0.6),
+        });
+    }
+
+    let first = api.train_step(TrainStepRequest { transitions: batch.clone() }).expect("step 1");
+    let mut last = first;
+    for _ in 0..24 {
+        last = api.train_step(TrainStepRequest { transitions: batch.clone() }).expect("train step");
+    }
+    assert!(last.policy_loss < first.policy_loss * 0.5, "first={} last={}", first.policy_loss, last.policy_loss);
+    assert!(last.latent_std_mean > 0.25, "collapsed std_mean={}", last.latent_std_mean);
+    assert!(last.latent_std_min > 0.05, "collapsed std_min={}", last.latent_std_min);
+
+    let cands = vec![batch[0].action.clone(), batch[1].action.clone()];
+    let score_upg = api
+        .score(ScoreRequest {
+            vision_features: Some(batch[0].vision_t.clone()),
+            hud_features: batch[0].hud_t.clone(),
+            candidates: cands.clone(),
+            goal_embed: Some(goal_upgrade.clone()),
+            causal_weight: Some(0.2),
+            value_weight: Some(0.2),
+            policy_weight: Some(1.5),
+            entropy_threshold: Some(0.6),
+            causal_prob_floor: Some(0.3),
+            ..ScoreRequest::default()
+        })
+        .await
+        .expect("score upgrade");
+    assert_eq!(score_upg.ranked[0].op, "UPGRADE");
+    assert!(score_upg.ranked[0].fast_policy_prob > 0.7, "prob={}", score_upg.ranked[0].fast_policy_prob);
+    assert!(!score_upg.should_escalate_system2, "reason={:?}", score_upg.escalation_reason);
+
+    let score_buy = api
+        .score(ScoreRequest {
+            vision_features: Some(batch[1].vision_t.clone()),
+            hud_features: batch[1].hud_t.clone(),
+            candidates: cands.clone(),
+            goal_embed: Some(goal_buy.clone()),
+            causal_weight: Some(0.2),
+            value_weight: Some(0.2),
+            policy_weight: Some(1.5),
+            entropy_threshold: Some(0.6),
+            causal_prob_floor: Some(0.3),
+            ..ScoreRequest::default()
+        })
+        .await
+        .expect("score buy");
+    assert_eq!(score_buy.ranked[0].op, "BUY");
+    assert!(score_buy.ranked[0].fast_policy_prob > 0.7, "prob={}", score_buy.ranked[0].fast_policy_prob);
+
+    let escalate_ent = api
+        .score(ScoreRequest {
+            vision_features: Some(batch[0].vision_t.clone()),
+            hud_features: batch[0].hud_t.clone(),
+            candidates: cands.clone(),
+            goal_embed: Some(goal_upgrade.clone()),
+            entropy_threshold: Some(0.0001),
+            causal_prob_floor: Some(0.0),
+            ..ScoreRequest::default()
+        })
+        .await
+        .expect("escalate entropy");
+    assert!(escalate_ent.should_escalate_system2);
+    assert_eq!(escalate_ent.escalation_reason.as_deref(), Some("high_policy_entropy"));
+
+    let escalate_causal = api
+        .score(ScoreRequest {
+            vision_features: Some(batch[0].vision_t.clone()),
+            hud_features: batch[0].hud_t.clone(),
+            candidates: cands,
+            goal_embed: Some(goal_upgrade),
+            entropy_threshold: Some(10.0),
+            causal_prob_floor: Some(0.999999),
+            ..ScoreRequest::default()
+        })
+        .await
+        .expect("escalate causal");
+    assert!(escalate_causal.should_escalate_system2);
+    assert_eq!(escalate_causal.escalation_reason.as_deref(), Some("low_causal_prob"));
 }
 
 #[test]

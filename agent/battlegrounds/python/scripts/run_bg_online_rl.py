@@ -397,6 +397,10 @@ async def run_online_rl(
     eval_only = bool(getattr(args, "eval_only", False))
     process_reward_weight = float(getattr(args, "process_reward_weight", 0.0))
     return_gamma = float(getattr(args, "return_gamma", 1.0))
+    jepa_gae_weight = float(getattr(args, "jepa_gae_weight", 0.5))
+    gae_lambda = float(getattr(args, "gae_lambda", 0.95))
+    jepa_fast_exec = bool(getattr(args, "jepa_fast_exec", True))
+    hierarchical_plan_prompt = bool(getattr(args, "hierarchical_plan_prompt", False))
     opd_every_matches = int(getattr(args, "opd_every_matches", 0) or 0)
     opd_out_replay = getattr(args, "opd_out_replay_jsonl", None)
     opd_base_sft = getattr(args, "opd_base_sft_jsonl", None)
@@ -405,6 +409,14 @@ async def run_online_rl(
     opd_max_turns = int(getattr(args, "opd_max_turns", 40) or 40)
     opd_repeat = int(getattr(args, "opd_repeat", 2) or 2)
     opd_task: asyncio.Task[None] | None = None
+    vision_opd_every_matches = int(getattr(args, "vision_opd_every_matches", 0) or 0)
+    vision_opd_out_replay = getattr(args, "vision_opd_out_replay_jsonl", None)
+    vision_opd_base_sft = getattr(args, "vision_opd_base_sft_jsonl", None)
+    vision_opd_exclude = getattr(args, "vision_opd_exclude_jsonl", None)
+    vision_opd_teacher_env = getattr(args, "vision_opd_teacher_env_file", None)
+    vision_opd_max_turns = int(getattr(args, "vision_opd_max_turns", 40) or 40)
+    vision_opd_repeat = int(getattr(args, "vision_opd_repeat", 2) or 2)
+    vision_opd_task: asyncio.Task[None] | None = None
     use_ema_baseline = bool(getattr(args, "ema_baseline", False))
     ema_baseline = (
         CrossMatchEmaBaseline(alpha=float(getattr(args, "ema_alpha", 0.15)))
@@ -430,6 +442,9 @@ async def run_online_rl(
         "ema_baseline": use_ema_baseline,
         "process_reward_weight": process_reward_weight,
         "return_gamma": return_gamma,
+        "jepa_gae_weight": jepa_gae_weight,
+        "gae_lambda": gae_lambda,
+        "jepa_fast_exec": jepa_fast_exec,
         "algorithm": algorithm,
         "archon_url": archon.root_url,
         "model_name": None,
@@ -450,6 +465,7 @@ async def run_online_rl(
         "training_steps": [],
         "archon_status": None,
         "opd_runs_triggered": 0,
+        "vision_opd_runs_triggered": 0,
     }
 
     async def _run_opd_harvest_bg() -> None:
@@ -516,6 +532,71 @@ async def run_online_rl(
             return
         summary["opd_runs_triggered"] += 1
         opd_task = asyncio.create_task(_run_opd_harvest_bg())
+
+    async def _run_vision_opd_harvest_bg() -> None:
+        if vision_opd_out_replay is None:
+            return
+        script_path = Path(__file__).resolve().parent / "harvest_bg_vision_opd.py"
+        cmd = [
+            sys.executable,
+            "-u",
+            str(script_path),
+            "--turns-jsonl",
+            str(dataset_dir / "sft_turns.jsonl"),
+            "--dataset-dir",
+            str(dataset_dir),
+            "--out-replay-jsonl",
+            str(vision_opd_out_replay),
+            "--max-turns",
+            str(vision_opd_max_turns),
+            "--opd-repeat",
+            str(vision_opd_repeat),
+        ]
+        if vision_opd_base_sft is not None:
+            cmd.extend(["--base-sft-jsonl", str(vision_opd_base_sft)])
+        if vision_opd_exclude is not None:
+            cmd.extend(["--exclude-jsonl", str(vision_opd_exclude)])
+        if vision_opd_teacher_env is not None:
+            cmd.extend(["--teacher-env-file", str(vision_opd_teacher_env)])
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await proc.communicate()
+        except asyncio.CancelledError:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+            raise
+        if proc.returncode == 0:
+            logger.info(
+                "Background Vision OPD harvest completed: %s",
+                stdout.decode("utf-8", errors="replace").strip()[-400:],
+            )
+        else:
+            logger.warning(
+                "Background Vision OPD harvest exited with rc=%s: %s",
+                proc.returncode,
+                stderr.decode("utf-8", errors="replace").strip()[-400:],
+            )
+
+    def _maybe_trigger_vision_opd() -> None:
+        nonlocal vision_opd_task
+        if vision_opd_every_matches <= 0 or vision_opd_out_replay is None:
+            return
+        if summary["matches_completed"] <= 0:
+            return
+        if summary["matches_completed"] % vision_opd_every_matches != 0:
+            return
+        if vision_opd_task is not None and not vision_opd_task.done():
+            logger.info("Skipping Vision OPD trigger: prior harvest still running")
+            return
+        summary["vision_opd_runs_triggered"] += 1
+        vision_opd_task = asyncio.create_task(_run_vision_opd_harvest_bg())
 
     async def _discard(ids: Sequence[str]) -> None:
         if eval_only or not ids:
@@ -670,6 +751,10 @@ async def run_online_rl(
             ),
             jepa_causal_filter=bool(getattr(args, "jepa_causal_filter", True)),
             jepa_online_train=bool(getattr(args, "jepa_online_train", True)),
+            jepa_fast_exec=jepa_fast_exec,
+            jepa_gae_weight=jepa_gae_weight,
+            gae_lambda=gae_lambda,
+            hierarchical_plan_prompt=hierarchical_plan_prompt,
         )
         logger.info(
             "archon %s: policy v%d, %d steps; model=%r temperature=%.3f "
@@ -776,7 +861,7 @@ async def run_online_rl(
                 step_action_valid=getattr(ms, "step_action_valid", None),
                 step_info=(
                     getattr(ms, "step_info", None)
-                    if process_reward_weight > 0.0
+                    if (process_reward_weight > 0.0 or policy_mode == "dual-vision")
                     else None
                 ),
             )
@@ -858,6 +943,7 @@ async def run_online_rl(
 
             await _poll_status()
             _maybe_trigger_opd()
+            _maybe_trigger_vision_opd()
 
             groups_per_step = int(getattr(args, "groups_per_step", 0) or 0)
             poll_interval = float(getattr(args, "training_poll_interval_s", 15.0))
@@ -933,6 +1019,14 @@ async def run_online_rl(
                 pass
             except Exception:
                 logger.debug("Cancelled OPD harvest task raised", exc_info=True)
+        if vision_opd_task is not None and not vision_opd_task.done():
+            vision_opd_task.cancel()
+            try:
+                await vision_opd_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.debug("Cancelled Vision OPD harvest task raised", exc_info=True)
         for sig in installed_signals:
             try:
                 loop.remove_signal_handler(sig)
@@ -1030,6 +1124,93 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Discount factor gamma in (0, 1] for terminal return credit assignment "
             "(default: 1.0 for backwards compatibility; recommended live: 0.95)"
+        ),
+    )
+    parser.add_argument(
+        "--jepa-gae-weight",
+        type=float,
+        default=0.5,
+        help=(
+            "Blending weight in [0, 1] for JEPA Value-Bootstrapped TD-lambda/GAE "
+            "returns in dual-vision mode (default: 0.5)"
+        ),
+    )
+    parser.add_argument(
+        "--gae-lambda",
+        type=float,
+        default=0.95,
+        help="GAE lambda in [0, 1] for JEPA value bootstrapping (default: 0.95)",
+    )
+    parser.add_argument(
+        "--jepa-fast-exec",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Enable System 1 JEPA millisecond fast execution between "
+            "System 2 triggers"
+        ),
+    )
+    parser.add_argument(
+        "--hierarchical-plan-prompt",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Prompt System 2 for structured <plan>{...}</plan> TurnPlans "
+            "(default: false for seamless fallback)"
+        ),
+    )
+    parser.add_argument(
+        "--vision-opd-every-matches",
+        type=int,
+        default=0,
+        help=(
+            "Trigger pure-vision Strategic OPD harvest every N completed "
+            "matches (0 = disabled)"
+        ),
+    )
+    parser.add_argument(
+        "--vision-opd-out-replay-jsonl",
+        type=Path,
+        default=None,
+        help="Atomic replay JSONL output path for periodic pure-vision Strategic OPD",
+    )
+    parser.add_argument(
+        "--vision-opd-base-sft-jsonl",
+        type=Path,
+        default=None,
+        help=(
+            "Optional base SFT JSONL merged into periodic pure-vision OPD "
+            "replay output"
+        ),
+    )
+    parser.add_argument(
+        "--vision-opd-exclude-jsonl",
+        type=Path,
+        default=None,
+        help=(
+            "Optional validation JSONL whose match_ids are excluded from "
+            "Vision OPD harvest"
+        ),
+    )
+    parser.add_argument(
+        "--vision-opd-teacher-env-file",
+        type=Path,
+        default=None,
+        help="Optional Teacher credentials .env file for periodic pure-vision OPD",
+    )
+    parser.add_argument(
+        "--vision-opd-max-turns",
+        type=int,
+        default=40,
+        help="Max new candidate turns per pure-vision OPD harvest invocation",
+    )
+    parser.add_argument(
+        "--vision-opd-repeat",
+        type=int,
+        default=2,
+        help=(
+            "Upweight repetition factor for Vision OPD corrections in "
+            "merged replay JSONL"
         ),
     )
     parser.add_argument(
@@ -1276,8 +1457,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--process-reward-weight must be >= 0")
     if not 0.0 < args.return_gamma <= 1.0:
         parser.error("--return-gamma must be in (0, 1]")
+    if not 0.0 <= args.jepa_gae_weight <= 1.0:
+        parser.error("--jepa-gae-weight must be in [0, 1]")
+    if not 0.0 <= args.gae_lambda <= 1.0:
+        parser.error("--gae-lambda must be in [0, 1]")
     if args.opd_every_matches < 0:
         parser.error("--opd-every-matches must be >= 0")
+    if args.vision_opd_every_matches < 0:
+        parser.error("--vision-opd-every-matches must be >= 0")
     logger.info(
         "Starting Battlegrounds online RL driver: mode=%s archon=%s algorithm=%s "
         "duplex=%s multimodal_train=%s max_matches=%d",

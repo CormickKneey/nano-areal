@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 pub const JEPA_ACTION_OPS: usize = 16;
 pub const JEPA_ACTION_CONT_DIM: usize = 8;
 pub const JEPA_HUD_DIM: usize = 64;
+pub const DEFAULT_CAUSAL_PROB_FLOOR: f32 = 0.35;
+pub const DEFAULT_NORMALIZED_ENTROPY_THRESHOLD: f32 = 0.90;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -156,18 +158,79 @@ impl Default for LossWeights {
     }
 }
 
+fn default_value_placement() -> f32 {
+    1.0
+}
+
+fn default_value_combat() -> f32 {
+    0.6
+}
+
+fn default_value_hp_delta() -> f32 {
+    0.3
+}
+
+fn default_causal_prob() -> f32 {
+    0.8
+}
+
+fn default_fast_policy() -> f32 {
+    0.35
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScoreWeights {
+    #[serde(default = "default_value_placement")]
     pub value_placement: f32,
+    #[serde(default = "default_value_combat")]
     pub value_combat: f32,
+    #[serde(default = "default_value_hp_delta")]
     pub value_hp_delta: f32,
+    #[serde(default = "default_causal_prob")]
     pub causal_prob: f32,
+    #[serde(default = "default_fast_policy")]
     pub fast_policy: f32,
 }
 
 impl Default for ScoreWeights {
     fn default() -> Self {
-        Self { value_placement: 1.0, value_combat: 0.6, value_hp_delta: 0.3, causal_prob: 0.8, fast_policy: 0.35 }
+        Self {
+            value_placement: default_value_placement(),
+            value_combat: default_value_combat(),
+            value_hp_delta: default_value_hp_delta(),
+            causal_prob: default_causal_prob(),
+            fast_policy: default_fast_policy(),
+        }
+    }
+}
+
+impl ScoreWeights {
+    pub fn with_overrides(
+        mut self,
+        causal_weight: Option<f32>,
+        value_weight: Option<f32>,
+        policy_weight: Option<f32>,
+    ) -> Self {
+        if let Some(cw) = causal_weight {
+            self.causal_prob = cw;
+        }
+        if let Some(vw) = value_weight {
+            let base_sum = self.value_placement + self.value_combat + self.value_hp_delta;
+            if base_sum > 1e-6 {
+                let scale = vw / base_sum;
+                self.value_placement *= scale;
+                self.value_combat *= scale;
+                self.value_hp_delta *= scale;
+            } else {
+                self.value_placement = vw * 0.6;
+                self.value_combat = vw * 0.25;
+                self.value_hp_delta = vw * 0.15;
+            }
+        }
+        if let Some(pw) = policy_weight {
+            self.fast_policy = pw;
+        }
+        self
     }
 }
 
@@ -224,6 +287,19 @@ pub struct ValueEstimate {
     pub expected_hp_delta: f32,
 }
 
+impl ValueEstimate {
+    pub fn expected_placement(&self) -> f32 {
+        8.0 - 7.0 * self.expected_placement_norm.clamp(0.0, 1.0)
+    }
+
+    pub fn scalar_value(&self) -> f32 {
+        let place = 2.0 * self.expected_placement_norm.clamp(0.0, 1.0) - 1.0;
+        let combat = 2.0 * self.combat_win_prob.clamp(0.0, 1.0) - 1.0;
+        let hp = self.expected_hp_delta.clamp(-1.0, 1.0);
+        (0.60 * place + 0.25 * combat + 0.15 * hp).clamp(-1.0, 1.0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CandidateScore {
     pub candidate_index: usize,
@@ -232,7 +308,13 @@ pub struct CandidateScore {
     pub total_score: f32,
     pub state_changed_logit: f32,
     pub state_changed_prob: f32,
+    pub causal_prob: f32,
+    pub predicted_placement: f32,
+    pub combat_win_prob: f32,
+    pub expected_hp_delta: f32,
     pub fast_policy_logit: f32,
+    pub fast_policy_prob: f32,
+    pub fast_policy_entropy: f32,
     pub next_value: ValueEstimate,
 }
 
@@ -256,6 +338,10 @@ pub struct JepaTransition {
     pub negative_action: Option<ActionInput>,
     #[serde(default)]
     pub goal_embed: Option<Vec<f32>>,
+    #[serde(default)]
+    pub sample_weight: Option<f32>,
+    #[serde(default)]
+    pub advantage: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]

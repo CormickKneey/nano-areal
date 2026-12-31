@@ -15,7 +15,8 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    ActionInput, CandidateScore, JepaConfig, JepaStepMetrics, JepaTransition, LossWeights, ScoreWeights, ValueEstimate,
+    ActionInput, CandidateScore, DEFAULT_CAUSAL_PROB_FLOOR, DEFAULT_NORMALIZED_ENTROPY_THRESHOLD, JepaConfig,
+    JepaStepMetrics, JepaTransition, LossWeights, ScoreWeights, ValueEstimate,
 };
 use crate::model::{JepaWorldModel, sigmoid_f32};
 use crate::train::JepaTrainer;
@@ -41,7 +42,30 @@ pub struct EncodeResponse {
     pub vision_features: Option<Vec<f32>>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ValueRequest {
+    #[serde(default)]
+    pub latent: Option<Vec<f32>>,
+    #[serde(default)]
+    pub vision_features: Option<Vec<f32>>,
+    #[serde(default)]
+    pub image_base64: Option<String>,
+    #[serde(default)]
+    pub hud_features: Vec<f32>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ValueResponse {
+    pub expected_placement: f32,
+    pub expected_placement_norm: f32,
+    pub combat_win_prob: f32,
+    pub combat_win_logit: f32,
+    pub expected_hp_delta: f32,
+    pub scalar_value: f32,
+    pub latency_ms: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ScoreRequest {
     #[serde(default)]
     pub latent: Option<Vec<f32>>,
@@ -56,11 +80,26 @@ pub struct ScoreRequest {
     pub goal_embed: Option<Vec<f32>>,
     #[serde(default)]
     pub weights: Option<ScoreWeights>,
+    #[serde(default)]
+    pub causal_weight: Option<f32>,
+    #[serde(default)]
+    pub value_weight: Option<f32>,
+    #[serde(default)]
+    pub policy_weight: Option<f32>,
+    #[serde(default)]
+    pub entropy_threshold: Option<f32>,
+    #[serde(default)]
+    pub causal_prob_floor: Option<f32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScoreResponse {
     pub ranked: Vec<CandidateScore>,
+    pub fast_policy_entropy: f32,
+    pub max_causal_prob: f32,
+    pub should_escalate_system2: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_reason: Option<String>,
     pub latency_ms: f64,
 }
 
@@ -167,6 +206,7 @@ impl<B: Backend> JepaApi<B> {
         Router::new()
             .route("/v1/jepa/encode", post(handle_encode::<B>))
             .route("/v1/jepa/score", post(handle_score::<B>))
+            .route("/v1/jepa/value", post(handle_value::<B>))
             .route("/v1/jepa/train_step", post(handle_train_step::<B>))
             .route("/v1/jepa/status", get(handle_status::<B>))
             .with_state(self.clone())
@@ -248,7 +288,7 @@ impl<B: Backend> JepaApi<B> {
         })
     }
 
-    pub async fn score(&self, req: ScoreRequest) -> ApiResult<ScoreResponse> {
+    pub async fn value(&self, req: ValueRequest) -> ApiResult<ValueResponse> {
         let t0 = Instant::now();
         let (vis_dim, hud_dim, lat_dim) = {
             let guard = self.trainer.lock().unwrap_or_else(|p| p.into_inner());
@@ -275,17 +315,98 @@ impl<B: Backend> JepaApi<B> {
             let ht = Tensor::<B>::from_f32(&hud, &[1, hud_dim]).map_err(map_core_err)?;
             guard.model.encode(&vt, &ht).map_err(map_core_err)?
         };
-        let weights = req.weights.unwrap_or_default();
-        let ranked = guard
-            .model
-            .score_candidates(&z_t, &req.candidates, req.goal_embed.as_deref(), &weights)
-            .map_err(map_core_err)?;
-        Ok(ScoreResponse { ranked, latency_ms: t0.elapsed().as_secs_f64() * 1000.0 })
+        let v = guard.model.predict_value(&z_t).map_err(map_core_err)?;
+        B::eval(&[v.inner()]).map_err(map_core_err)?;
+        let vh = v.to_vec_f32().map_err(map_core_err)?;
+        let est = ValueEstimate {
+            expected_placement_norm: vh[0],
+            combat_win_logit: vh[1],
+            combat_win_prob: sigmoid_f32(vh[1]),
+            expected_hp_delta: vh[2],
+        };
+        Ok(ValueResponse {
+            expected_placement: est.expected_placement(),
+            expected_placement_norm: est.expected_placement_norm,
+            combat_win_prob: est.combat_win_prob,
+            combat_win_logit: est.combat_win_logit,
+            expected_hp_delta: est.expected_hp_delta,
+            scalar_value: est.scalar_value(),
+            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
     }
 
-    pub fn train_step(&self, req: TrainStepRequest) -> ApiResult<JepaStepMetrics> {
+    pub async fn score(&self, req: ScoreRequest) -> ApiResult<ScoreResponse> {
+        let t0 = Instant::now();
+        let (vis_dim, hud_dim, lat_dim, goal_dim) = {
+            let guard = self.trainer.lock().unwrap_or_else(|p| p.into_inner());
+            (guard.model.cfg.vision_dim, guard.model.cfg.hud_dim, guard.model.cfg.latent_dim, guard.model.cfg.goal_dim)
+        };
+        let vision_opt = match (req.latent.is_some(), req.vision_features, req.image_base64) {
+            (true, _, _) => None,
+            (false, Some(v), _) => Some(fit_feature_dim(v, vis_dim)),
+            (false, None, Some(b64)) => Some(self.extract_vit_pooled(&b64, vis_dim).await?),
+            (false, None, None) => {
+                return Err(ApiError::invalid("provide latent, vision_features, or image_base64"));
+            }
+        };
+        let guard = self.trainer.lock().unwrap_or_else(|p| p.into_inner());
+        let z_t = if let Some(lat) = req.latent {
+            if lat.len() != lat_dim {
+                return Err(ApiError::invalid(format!("latent len {} != {}", lat.len(), lat_dim)));
+            }
+            Tensor::<B>::from_f32(&lat, &[1, lat_dim]).map_err(map_core_err)?
+        } else {
+            let vis = vision_opt.expect("checked");
+            let hud = fit_feature_dim(req.hud_features, hud_dim);
+            let vt = Tensor::<B>::from_f32(&vis, &[1, vis_dim]).map_err(map_core_err)?;
+            let ht = Tensor::<B>::from_f32(&hud, &[1, hud_dim]).map_err(map_core_err)?;
+            guard.model.encode(&vt, &ht).map_err(map_core_err)?
+        };
+        let fitted_goal = req.goal_embed.filter(|g| !g.is_empty()).map(|g| fit_feature_dim(g, goal_dim));
+        let weights =
+            req.weights.unwrap_or_default().with_overrides(req.causal_weight, req.value_weight, req.policy_weight);
+        let ranked = guard
+            .model
+            .score_candidates(&z_t, &req.candidates, fitted_goal.as_deref(), &weights)
+            .map_err(map_core_err)?;
+        let fast_policy_entropy = ranked.first().map_or(0.0, |c| c.fast_policy_entropy);
+        let max_causal_prob = ranked.iter().map(|c| c.causal_prob).fold(0.0f32, f32::max);
+        let causal_floor = req.causal_prob_floor.unwrap_or(DEFAULT_CAUSAL_PROB_FLOOR);
+        let k = ranked.len();
+        let ent_thresh = match req.entropy_threshold {
+            Some(t) => t,
+            None if k > 1 => DEFAULT_NORMALIZED_ENTROPY_THRESHOLD * (k as f32).ln(),
+            None => f32::INFINITY,
+        };
+        let escalation_reason = if ranked.is_empty() {
+            Some("no_candidates".to_string())
+        } else if max_causal_prob < causal_floor {
+            Some("low_causal_prob".to_string())
+        } else if k > 1 && fast_policy_entropy > ent_thresh {
+            Some("high_policy_entropy".to_string())
+        } else {
+            None
+        };
+        let should_escalate_system2 = escalation_reason.is_some();
+        Ok(ScoreResponse {
+            ranked,
+            fast_policy_entropy,
+            max_causal_prob,
+            should_escalate_system2,
+            escalation_reason,
+            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    pub fn train_step(&self, mut req: TrainStepRequest) -> ApiResult<JepaStepMetrics> {
         let metrics = {
             let mut guard = self.trainer.lock().unwrap_or_else(|p| p.into_inner());
+            let goal_dim = guard.model.cfg.goal_dim;
+            for tr in &mut req.transitions {
+                if let Some(g) = tr.goal_embed.take() {
+                    tr.goal_embed = Some(fit_feature_dim(g, goal_dim));
+                }
+            }
             let m = guard.train_step(&req.transitions).map_err(map_core_err)?;
             *self.last_step.lock().unwrap_or_else(|p| p.into_inner()) = Some(m);
             m
@@ -340,6 +461,14 @@ async fn handle_score<B: Backend>(
 ) -> ApiResult<Json<ScoreResponse>> {
     let req: ScoreRequest = serde_json::from_slice(&body)?;
     Ok(Json(api.score(req).await?))
+}
+
+async fn handle_value<B: Backend>(
+    State(api): State<Arc<JepaApi<B>>>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<ValueResponse>> {
+    let req: ValueRequest = serde_json::from_slice(&body)?;
+    Ok(Json(api.value(req).await?))
 }
 
 async fn handle_train_step<B: Backend>(
