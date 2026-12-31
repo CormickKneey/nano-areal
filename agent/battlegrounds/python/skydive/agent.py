@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import logging
 import math
 import random
@@ -600,6 +601,7 @@ class BattlegroundsAgent(AgentBase):
         self._dual_telemetry = DualSystemTelemetry()
         self.last_dual_telemetry: dict[str, float] = {}
         self._jepa_prev_step: dict[str, Any] | None = None
+        self._jepa_turn_vision: tuple[str, int, list[float]] | None = None
         self._jepa_online_buffer: list[dict[str, Any]] = []
         self._jepa_online_pos: list[dict[str, Any]] = []
         self._jepa_online_neg: list[dict[str, Any]] = []
@@ -1402,6 +1404,7 @@ class BattlegroundsAgent(AgentBase):
         frame_jpeg: bytes,
         frame_changed: bool,
         goal_embed: list[float] | None = None,
+        turn: int = 0,
     ) -> tuple[VisualAction, dict[str, Any]]:
         if self.jepa_client is None:
             return vis_action, {}
@@ -1411,10 +1414,12 @@ class BattlegroundsAgent(AgentBase):
             enc = await self.jepa_client.jepa_encode(
                 image_base64=b64,
                 hud_features=hud_features,
-                return_vision_features=self.jepa_online_train,
+                return_vision_features=self.jepa_online_train or self.jepa_fast_exec,
             )
             latent = enc.get("latent")
             vision_feats = enc.get("vision_features")
+            if isinstance(vision_feats, list) and vision_feats:
+                self._jepa_turn_vision = (match_id, int(turn), vision_feats)
             meta["encode_ms"] = round(float(enc.get("latency_ms", 0.0)), 2)
 
             if isinstance(latent, list) and latent:
@@ -1710,6 +1715,22 @@ class BattlegroundsAgent(AgentBase):
             )
             return vis_action, {"error": type(exc).__name__}
 
+    @staticmethod
+    def _downscale_jpeg_fast(
+        frame_jpeg: bytes,
+        size: tuple[int, int] = (224, 140),
+    ) -> bytes:
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(frame_jpeg)) as img:
+                resized = img.convert("RGB").resize(size, Image.Resampling.BILINEAR)
+                buf = io.BytesIO()
+                resized.save(buf, format="JPEG", quality=80)
+                return buf.getvalue()
+        except Exception:
+            return frame_jpeg
+
     async def _decide_and_act_system1_fast(
         self,
         *,
@@ -1750,14 +1771,33 @@ class BattlegroundsAgent(AgentBase):
             if self._dual_state.goal_embed
             else encode_turn_plan_goal(plan, hud, som)
         )
-        b64 = base64.b64encode(frame_jpeg).decode("ascii")
-        enc = await self.jepa_client.jepa_encode(
-            image_base64=b64,
-            hud_features=list(frontend_out.feature_vector),
-            return_vision_features=self.jepa_online_train,
-        )
+        cached_vis: list[float] | None = None
+        if (
+            self._jepa_turn_vision is not None
+            and self._jepa_turn_vision[0] == match_id
+            and self._jepa_turn_vision[1] == int(turn)
+            and not self._dual_state.post_roll_pending
+        ):
+            cached_vis = self._jepa_turn_vision[2]
+        if cached_vis is not None:
+            enc = await self.jepa_client.jepa_encode(
+                vision_features=cached_vis,
+                hud_features=list(frontend_out.feature_vector),
+                return_vision_features=False,
+            )
+            vision_feats = None
+        else:
+            fast_jpeg = self._downscale_jpeg_fast(frame_jpeg)
+            b64 = base64.b64encode(fast_jpeg).decode("ascii")
+            enc = await self.jepa_client.jepa_encode(
+                image_base64=b64,
+                hud_features=list(frontend_out.feature_vector),
+                return_vision_features=self.jepa_online_train,
+            )
+            vision_feats = enc.get("vision_features")
+            if isinstance(vision_feats, list) and vision_feats:
+                self._jepa_turn_vision = (match_id, int(turn), vision_feats)
         latent = enc.get("latent")
-        vision_feats = enc.get("vision_features")
         cand_dicts = [self._visual_action_to_jepa_candidate(a, som) for a in candidates]
         score_res = await self.jepa_client.jepa_score(
             latent=latent,
@@ -2048,6 +2088,7 @@ class BattlegroundsAgent(AgentBase):
                 frame_jpeg=recorded_image_bytes,
                 frame_changed=frame_changed,
                 goal_embed=step_goal_embed,
+                turn=state.turn,
             )
             if jepa_meta.get("reranked"):
                 hist_token = vis_action.canonical_str()
@@ -4152,6 +4193,20 @@ class BattlegroundsAgent(AgentBase):
                         step_info[rid]["jepa_td_err"] = final_telem["jepa_td_err"]
                         step_info[rid]["jepa_v_mean"] = final_telem["jepa_v_mean"]
             self.last_dual_telemetry = self._dual_telemetry.summary()
+            logger.info(
+                "[dual-vision] telemetry match=%s sys1=%d sys2=%d "
+                "sys1_ratio=%.3f sys1_p50=%.1fms sys1_p95=%.1fms "
+                "max_apm=%d jepa_v=%.4f td_err=%.4f",
+                match_id,
+                int(self.last_dual_telemetry.get("sys1_actions", 0)),
+                int(self.last_dual_telemetry.get("sys2_calls", 0)),
+                float(self.last_dual_telemetry.get("sys1_ratio", 0.0)),
+                float(self.last_dual_telemetry.get("sys1_latency_ms_p50", 0.0)),
+                float(self.last_dual_telemetry.get("sys1_latency_ms_p95", 0.0)),
+                int(self.last_dual_telemetry.get("max_turn_apm", 0)),
+                float(self.last_dual_telemetry.get("jepa_v_mean", 0.0)),
+                float(self.last_dual_telemetry.get("jepa_td_err", 0.0)),
+            )
             return await self._finalize_dual_vision_match(
                 match_id=match_id,
                 started_at=started_at,

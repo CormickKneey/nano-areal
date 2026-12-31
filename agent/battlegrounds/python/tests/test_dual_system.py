@@ -445,7 +445,13 @@ def test_agent_dual_vision_runs_system1_fast_exec_and_jepa_value_gae():
         _make_gameover_frame(),
     ]
     executor = _SequenceExecutor(frames)
-    jepa_calls: dict[str, int] = {"encode": 0, "score": 0, "value": 0, "chat": 0}
+    jepa_calls: dict[str, int] = {
+        "encode": 0,
+        "encode_cached_vision": 0,
+        "score": 0,
+        "value": 0,
+        "chat": 0,
+    }
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -472,6 +478,8 @@ def test_agent_dual_vision_runs_system1_fast_exec_and_jepa_value_gae():
             )
         if path == "/v1/jepa/encode":
             jepa_calls["encode"] += 1
+            if "vision_features" in body and "image_base64" not in body:
+                jepa_calls["encode_cached_vision"] += 1
             return httpx.Response(
                 200,
                 json={
@@ -554,6 +562,7 @@ def test_agent_dual_vision_runs_system1_fast_exec_and_jepa_value_gae():
     assert jepa_calls["chat"] == 1
     assert jepa_calls["value"] >= 1
     assert jepa_calls["score"] >= 2
+    assert jepa_calls["encode_cached_vision"] >= 1
     assert agent.last_dual_telemetry["sys1_actions"] >= 1.0
     assert agent.last_dual_telemetry["sys1_ratio"] > 0.0
     assert agent.last_match_summary is not None
