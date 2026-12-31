@@ -574,3 +574,46 @@ def test_agent_dual_vision_runs_system1_fast_exec_and_jepa_value_gae():
         assert "max_turn_apm" in info
         assert "jepa_v_mean" in info
         assert "jepa_td_err" in info
+
+
+def test_select_system1_action_prefers_high_causal_queued_over_low_causal_noop():
+    cands = [
+        VisualAction(op="BUY", args=(0,)),
+        VisualAction(op="END_TURN"),
+    ]
+    score_resp = {
+        "ranked": [
+            {
+                "candidate_index": 0,
+                "causal_prob": 0.90,
+                "fast_policy_prob": 0.05,
+                "fast_policy_entropy": 2.0,
+                "predicted_placement": 4.5,
+                "combat_win_prob": 0.5,
+                "expected_hp_delta": 0.0,
+            },
+            {
+                "candidate_index": 1,
+                "causal_prob": 0.25,
+                "fast_policy_prob": 0.20,
+                "fast_policy_entropy": 2.0,
+                "predicted_placement": 4.5,
+                "combat_win_prob": 0.5,
+                "expected_hp_delta": 0.0,
+            },
+        ],
+        "fast_policy_entropy": 2.0,
+        "max_causal_prob": 0.90,
+        "should_escalate_system2": True,
+        "escalation_reason": "high_policy_entropy",
+        "latency_ms": 4.2,
+    }
+    dec = select_system1_action(
+        score_resp,
+        cands,
+        plan_queue=[VisualAction(op="BUY", args=(0,))],
+        causal_floor=0.35,
+    )
+    assert dec.action == VisualAction(op="BUY", args=(0,))
+    assert dec.matched_queue is True
+    assert dec.should_escalate is False

@@ -774,13 +774,19 @@ def select_system1_action(
         ent = float(entry.get("fast_policy_entropy", policy_entropy))
         policy_entropy = ent
         v_psi = _candidate_scalar_value(entry)
+        v_pos = 0.5 * (v_psi + 1.0)
+        log_floor = math.log(1e-4)
+        p_pos = max(0.0, min(1.0, (math.log(p_prob) - log_floor) / (-log_floor)))
         q_match, matched_queue = _plan_queue_match_score(
             act,
             plan_queue=plan_queue,
             keep_slots=keep_slots,
             sell_priority=sell_priority,
         )
-        combined = c_prob * (w_v * v_psi + w_p * math.log(p_prob) + w_q * q_match)
+        utility = max(0.0, w_v * v_pos + w_p * p_pos + w_q * max(0.0, q_match))
+        if q_match < 0.0:
+            utility = max(0.0, utility + w_q * q_match)
+        combined = c_prob * utility
         if combined > best_score:
             best_score = combined
             best_decision = System1Decision(
