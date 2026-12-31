@@ -76,15 +76,31 @@ HIERARCHICAL_PLAN_SYSTEM_PROMPT: str = (
     "overlaid on every interactive slot: [S0]..[S6] tavern offers, [B0]..[B6] "
     "board minions, [H0]..[H9] hand cards, [D0]..[D2] discover picks, "
     "[C0]..[C3] hero portraits, and [UPG]/[ROLL]/[FRZ]/[HP]/[END] buttons. "
-    "Output concise visual reasoning inside <think>...</think> followed by a "
-    "structured JSON TurnPlan inside <plan>...</plan>:\n"
+    "Allowed queue ops: PICK_HERO(Ci), BUY(Si), PLAY(Hi), PLAY(Hi, Bj), "
+    "SELL(Bi), REORDER(Bi, Bj), DISCOVER(Di), UPGRADE, REFRESH, FREEZE, "
+    "HERO_POWER, END_TURN. "
+    "Output ONLY brief visual reasoning inside <think>...</think> followed by "
+    "a structured JSON TurnPlan inside <plan>...</plan>:\n"
     '<plan>{"mode":"TEMPO_STABILIZE|LEVEL_GREED|ROLL_FOR_ENGINE|TRIPLE_HUNT|'
     'ENDGAME_SCAM","target_tribe":"NONE|BEAST|DEMON|DRAGON|ELEMENTAL|MECH|'
     'MURLOC|NAGA|PIRATE|QUILBOAR|UNDEAD|MENAGERIE","queue":["UPGRADE",'
     '"BUY(S1)","PLAY(H0)"],"roll_budget":1,"keep_slots":["B0"],'
     '"sell_priority":["B2"]}</plan>\n'
-    "Only reference visible SoM tags in queue, keep_slots, and sell_priority."
+    "Example:\n"
+    "<think>Turn 3 with 5 coins; upgrading tavern then buying S0 and playing "
+    "H0 maximizes tempo.</think>\n"
+    '<plan>{"mode":"LEVEL_GREED","target_tribe":"NONE","queue":["UPGRADE",'
+    '"BUY(S0)","PLAY(H0)"],"roll_budget":0,"keep_slots":["B0"],'
+    '"sell_priority":[]}</plan>'
 )
+
+_QUEUE_OP_ALIASES: dict[str, str] = {
+    "END": "END_TURN",
+    "UPG": "UPGRADE",
+    "FRZ": "FREEZE",
+    "HP": "HERO_POWER",
+    "ROLL": "REFRESH",
+}
 
 
 @dataclass(frozen=True)
@@ -280,7 +296,20 @@ def _extract_think_text(text: str) -> str:
     m = _THINK_RE.search(text)
     if m and m.group(1).strip():
         return m.group(1).strip()
+    close_idx = text.lower().find("</think>")
+    if close_idx > 0:
+        head = re.sub(r"<[^>]+>", "", text[:close_idx]).strip(" .\n\t")
+        if head:
+            return head[:400]
     return ""
+
+
+def _normalize_queue_item(raw: Any) -> str:
+    s = str(raw or "").strip().strip("[]")
+    upper = s.upper()
+    if upper in _QUEUE_OP_ALIASES:
+        return _QUEUE_OP_ALIASES[upper]
+    return s
 
 
 def parse_turn_plan(raw_text: str) -> ParsedTurnPlan:
@@ -341,7 +370,7 @@ def parse_turn_plan(raw_text: str) -> ParsedTurnPlan:
         queue_labels: list[str] = []
         if isinstance(raw_queue, (list, tuple)):
             for item in raw_queue:
-                s = str(item or "").strip()
+                s = _normalize_queue_item(item)
                 if not s:
                     continue
                 parsed_item = parse_vision_action(f"<action>{s}</action>")

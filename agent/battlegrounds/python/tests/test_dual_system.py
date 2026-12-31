@@ -150,6 +150,20 @@ def test_parse_turn_plan_structured_and_action_fallback():
     assert invalid.valid is False
     assert invalid.plan is None
 
+    alias_raw = (
+        "<think>Upgrade, roll, freeze, hp, end.</think>\n"
+        '<plan>{"mode":"TEMPO_STABILIZE","queue":["UPG","ROLL","FRZ","HP","END"]}</plan>'
+    )
+    aliased = parse_turn_plan(alias_raw)
+    assert aliased.valid is True and aliased.plan is not None
+    assert aliased.plan.queue == (
+        "UPGRADE",
+        "REFRESH",
+        "FREEZE",
+        "HERO_POWER",
+        "END_TURN",
+    )
+
 
 def test_hierarchical_prompt_has_zero_power_log_leakage():
     som = _sample_som()

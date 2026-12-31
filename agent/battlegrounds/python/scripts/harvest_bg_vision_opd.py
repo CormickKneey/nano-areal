@@ -434,6 +434,7 @@ async def harvest_vision_opd(
     teacher_base_url: str | None = None,
     teacher_api_key: str | None = None,
     teacher_model: str | None = None,
+    teacher_extra_headers: Mapping[str, str] | None = None,
     min_placement: int = 5,
     max_turns: int = 40,
     opd_repeat: int = 2,
@@ -528,7 +529,12 @@ async def harvest_vision_opd(
                 "or TEACHER_BASE_URL/TEACHER_API_KEY) unless --dry-run"
             )
         sem = asyncio.Semaphore(max(1, int(concurrency)))
-        async with httpx.AsyncClient(trust_env=False, timeout=90.0) as http_client:
+        extra_hdrs = {
+            str(k): str(v) for k, v in (teacher_extra_headers or {}).items()
+        }
+        async with httpx.AsyncClient(
+            trust_env=False, timeout=90.0, headers=extra_hdrs
+        ) as http_client:
             client = AsyncOpenAI(
                 base_url=base_url,
                 api_key=api_key,
@@ -650,6 +656,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--teacher-base-url", type=str, default=None)
     p.add_argument("--teacher-api-key", type=str, default=None)
     p.add_argument("--teacher-model", type=str, default=None)
+    p.add_argument(
+        "--archon-base-teacher",
+        action="store_true",
+        default=False,
+        help="Send x-archon-adapter=base and x-archon-record=0 headers",
+    )
     p.add_argument("--min-placement", type=int, default=5)
     p.add_argument("--max-turns", type=int, default=40)
     p.add_argument("--opd-repeat", type=int, default=2)
@@ -679,6 +691,11 @@ def main(argv: list[str] | None = None) -> int:
             teacher_base_url=args.teacher_base_url,
             teacher_api_key=args.teacher_api_key,
             teacher_model=args.teacher_model,
+            teacher_extra_headers=(
+                {"x-archon-adapter": "base", "x-archon-record": "0"}
+                if args.archon_base_teacher
+                else None
+            ),
             min_placement=args.min_placement,
             max_turns=args.max_turns,
             opd_repeat=args.opd_repeat,
