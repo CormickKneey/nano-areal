@@ -689,15 +689,33 @@ impl<B: Backend> JepaWorldModel<B> {
         let v_host = next_vals.to_vec_f32()?;
         let p_host = policy_logits.to_vec_f32()?;
 
+        let max_p = p_host.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = p_host.iter().map(|&x| (x - max_p).exp()).collect();
+        let sum_exp = exps.iter().sum::<f32>().max(1e-12);
+        let probs: Vec<f32> = exps.iter().map(|&e| e / sum_exp).collect();
+        let policy_entropy = if k <= 1 {
+            0.0
+        } else {
+            probs.iter().map(|&p| if p > 1e-12 { -p * p.ln() } else { 0.0 }).sum::<f32>().max(0.0)
+        };
+
         let mut scored = Vec::with_capacity(k);
         for (i, cand) in candidates.iter().enumerate() {
             let c_logit = c_host[i];
             let c_prob = sigmoid_f32(c_logit);
             let p_logit = p_host[i];
+            let p_prob = probs[i];
             let place_norm = v_host[3 * i];
             let combat_logit = v_host[3 * i + 1];
             let combat_prob = sigmoid_f32(combat_logit);
             let hp_delta = v_host[3 * i + 2];
+            let next_value = ValueEstimate {
+                expected_placement_norm: place_norm,
+                combat_win_logit: combat_logit,
+                combat_win_prob: combat_prob,
+                expected_hp_delta: hp_delta,
+            };
+            let predicted_placement = next_value.expected_placement();
 
             let total = weights.value_placement * place_norm
                 + weights.value_combat * combat_prob
@@ -712,13 +730,14 @@ impl<B: Backend> JepaWorldModel<B> {
                 total_score: total,
                 state_changed_logit: c_logit,
                 state_changed_prob: c_prob,
+                causal_prob: c_prob,
+                predicted_placement,
+                combat_win_prob: combat_prob,
+                expected_hp_delta: hp_delta,
                 fast_policy_logit: p_logit,
-                next_value: ValueEstimate {
-                    expected_placement_norm: place_norm,
-                    combat_win_logit: combat_logit,
-                    combat_win_prob: combat_prob,
-                    expected_hp_delta: hp_delta,
-                },
+                fast_policy_prob: p_prob,
+                fast_policy_entropy: policy_entropy,
+                next_value,
             });
         }
         scored.sort_by(|a, b| b.total_score.total_cmp(&a.total_score));

@@ -21,6 +21,8 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "signal"] }
 
 [dev-dependencies]
+archon-jepa.workspace = true
 archon-reference.workspace = true
+archon-train.workspace = true
 png.workspace = true
 reqwest = { workspace = true, features = ["json"] }

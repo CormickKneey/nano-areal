@@ -192,6 +192,26 @@ class ArchonClient:
         response = await self._request("POST", "/v1/jepa/encode", json=body)
         return response.json()
 
+    async def jepa_value(
+        self,
+        *,
+        latent: list[float] | None = None,
+        hud_features: list[float] | None = None,
+        image_base64: str | None = None,
+        vision_features: list[float] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if latent is not None:
+            body["latent"] = latent
+        if hud_features is not None:
+            body["hud_features"] = hud_features
+        if image_base64 is not None:
+            body["image_base64"] = image_base64
+        if vision_features is not None:
+            body["vision_features"] = vision_features
+        response = await self._request("POST", "/v1/jepa/value", json=body)
+        return response.json()
+
     async def jepa_score(
         self,
         *,
@@ -201,6 +221,11 @@ class ArchonClient:
         image_base64: str | None = None,
         vision_features: list[float] | None = None,
         goal_embed: list[float] | None = None,
+        causal_weight: float | None = None,
+        value_weight: float | None = None,
+        policy_weight: float | None = None,
+        entropy_threshold: float | None = None,
+        causal_prob_floor: float | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {"candidates": candidates}
         if latent is not None:
@@ -213,6 +238,16 @@ class ArchonClient:
             body["vision_features"] = vision_features
         if goal_embed is not None:
             body["goal_embed"] = goal_embed
+        if causal_weight is not None:
+            body["causal_weight"] = float(causal_weight)
+        if value_weight is not None:
+            body["value_weight"] = float(value_weight)
+        if policy_weight is not None:
+            body["policy_weight"] = float(policy_weight)
+        if entropy_threshold is not None:
+            body["entropy_threshold"] = float(entropy_threshold)
+        if causal_prob_floor is not None:
+            body["causal_prob_floor"] = float(causal_prob_floor)
         response = await self._request("POST", "/v1/jepa/score", json=body)
         return response.json()
 

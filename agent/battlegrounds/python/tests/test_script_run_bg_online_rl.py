@@ -784,9 +784,7 @@ def test_eval_only_teacher_mode_skips_archon_endpoints_and_headers(tmp_path):
         return httpx.Response(404, json={"error": "not found"})
 
     async def scenario():
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(handler)
-        ) as client:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             args = build_arg_parser().parse_args(
                 [
                     "--mode",
@@ -891,3 +889,30 @@ def test_build_group_episodes_includes_info_when_present():
     episodes = build_group_episodes(steps, placement=4)
     assert episodes[0]["info"]["tempo_bonus"] == pytest.approx(0.10)
     assert "info" not in episodes[1]
+
+
+def test_phase2_jepa_gae_and_vision_opd_cli_defaults():
+    defaults = build_arg_parser().parse_args([])
+    assert defaults.jepa_gae_weight == pytest.approx(0.5)
+    assert defaults.gae_lambda == pytest.approx(0.95)
+    assert defaults.jepa_fast_exec is True
+    assert defaults.hierarchical_plan_prompt is False
+    assert defaults.vision_opd_every_matches == 0
+
+    parsed = build_arg_parser().parse_args(
+        [
+            "--jepa-gae-weight",
+            "0.4",
+            "--gae-lambda",
+            "0.9",
+            "--no-jepa-fast-exec",
+            "--hierarchical-plan-prompt",
+            "--vision-opd-every-matches",
+            "5",
+        ]
+    )
+    assert parsed.jepa_gae_weight == pytest.approx(0.4)
+    assert parsed.gae_lambda == pytest.approx(0.9)
+    assert parsed.jepa_fast_exec is False
+    assert parsed.hierarchical_plan_prompt is True
+    assert parsed.vision_opd_every_matches == 5

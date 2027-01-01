@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import logging
 import math
 import random
@@ -19,6 +20,19 @@ from openai import AsyncOpenAI
 from skydive.archon import ArchonClient, sampling_extra_body
 from skydive.base import AgentBase
 from skydive.dataset import BattlegroundsSFTDatasetRecorder
+from skydive.dual_system import (
+    HIERARCHICAL_PLAN_SYSTEM_PROMPT,
+    DualSystemState,
+    DualSystemTelemetry,
+    System1Decision,
+    build_dual_system_prompt,
+    build_feasible_candidates,
+    encode_turn_plan_goal,
+    parse_turn_plan,
+    select_system1_action,
+    should_invoke_system2,
+    som_shop_signature,
+)
 from skydive.duplex import (
     GAME_OVER_CONTINUE_COORDS,
     DuplexStreamController,
@@ -55,6 +69,7 @@ from skydive.power_log import (
 )
 from skydive.reward import (
     StepOutcome,
+    blend_jepa_gae_rewards,
     compute_step_rewards_with_breakdown,
     extract_board_metrics,
     placement_reward,
@@ -519,6 +534,12 @@ class BattlegroundsAgent(AgentBase):
         jepa_client: ArchonClient | None = None,
         jepa_causal_filter: bool = True,
         jepa_online_train: bool = True,
+        jepa_fast_exec: bool = True,
+        jepa_gae_weight: float = 0.5,
+        gae_lambda: float = 0.95,
+        jepa_causal_floor: float = 0.35,
+        jepa_entropy_threshold: float | None = None,
+        hierarchical_plan_prompt: bool = False,
     ):
         self.executor = executor or DryRunExecutor()
         self.tailer = tailer
@@ -568,7 +589,19 @@ class BattlegroundsAgent(AgentBase):
         self.jepa_client = jepa_client
         self.jepa_causal_filter = bool(jepa_causal_filter)
         self.jepa_online_train = bool(jepa_online_train)
+        self.jepa_fast_exec = bool(jepa_fast_exec)
+        self.jepa_gae_weight = max(0.0, min(1.0, float(jepa_gae_weight)))
+        self.gae_lambda = max(0.0, min(1.0, float(gae_lambda)))
+        self.jepa_causal_floor = max(0.0, min(1.0, float(jepa_causal_floor)))
+        self.jepa_entropy_threshold = (
+            None if jepa_entropy_threshold is None else float(jepa_entropy_threshold)
+        )
+        self.hierarchical_plan_prompt = bool(hierarchical_plan_prompt)
+        self._dual_state = DualSystemState()
+        self._dual_telemetry = DualSystemTelemetry()
+        self.last_dual_telemetry: dict[str, float] = {}
         self._jepa_prev_step: dict[str, Any] | None = None
+        self._jepa_turn_vision: tuple[str, int, list[float]] | None = None
         self._jepa_online_buffer: list[dict[str, Any]] = []
         self._jepa_online_pos: list[dict[str, Any]] = []
         self._jepa_online_neg: list[dict[str, Any]] = []
@@ -1370,6 +1403,8 @@ class BattlegroundsAgent(AgentBase):
         hud_features: list[float],
         frame_jpeg: bytes,
         frame_changed: bool,
+        goal_embed: list[float] | None = None,
+        turn: int = 0,
     ) -> tuple[VisualAction, dict[str, Any]]:
         if self.jepa_client is None:
             return vis_action, {}
@@ -1379,11 +1414,29 @@ class BattlegroundsAgent(AgentBase):
             enc = await self.jepa_client.jepa_encode(
                 image_base64=b64,
                 hud_features=hud_features,
-                return_vision_features=self.jepa_online_train,
+                return_vision_features=self.jepa_online_train or self.jepa_fast_exec,
             )
             latent = enc.get("latent")
             vision_feats = enc.get("vision_features")
+            if isinstance(vision_feats, list) and vision_feats:
+                self._jepa_turn_vision = (match_id, int(turn), vision_feats)
             meta["encode_ms"] = round(float(enc.get("latency_ms", 0.0)), 2)
+
+            if isinstance(latent, list) and latent:
+                try:
+                    val_res = await self.jepa_client.jepa_value(latent=latent)
+                    scalar_v = float(val_res.get("scalar_value", 0.0))
+                    meta["jepa_value"] = round(scalar_v, 6)
+                    meta["jepa_expected_placement"] = round(
+                        float(val_res.get("expected_placement", 4.5)), 4
+                    )
+                    meta["jepa_combat_win_prob"] = round(
+                        float(val_res.get("combat_win_prob", 0.5)), 4
+                    )
+                    meta["value_ms"] = round(float(val_res.get("latency_ms", 0.0)), 2)
+                    self._dual_telemetry.record_value(scalar_v)
+                except Exception:
+                    pass
 
             if (
                 self.jepa_online_train
@@ -1433,6 +1486,8 @@ class BattlegroundsAgent(AgentBase):
                         -1.0, min(1.0, 0.15 * board_gain + 0.25 * tier_gain)
                     ),
                 }
+                if prev.get("goal_embed") is not None:
+                    item["goal_embed"] = prev["goal_embed"]
                 if causal_changed:
                     self._jepa_online_pos.append(item)
                     if len(self._jepa_online_pos) > 256:
@@ -1535,13 +1590,23 @@ class BattlegroundsAgent(AgentBase):
                 self._visual_action_to_jepa_candidate(a, som) for a in cand_actions
             ]
             score_res = await self.jepa_client.jepa_score(
-                latent=latent, candidates=cand_dicts
+                latent=latent,
+                candidates=cand_dicts,
+                goal_embed=goal_embed,
+                causal_prob_floor=self.jepa_causal_floor,
+                entropy_threshold=self.jepa_entropy_threshold,
             )
             self.jepa_score_calls += 1
             ranked = score_res.get("ranked") or []
             meta["score_ms"] = round(float(score_res.get("latency_ms", 0.0)), 2)
             meta["candidates"] = len(cand_dicts)
             meta["vlm_feasible"] = bool(vlm_feasible)
+            meta["fast_policy_entropy"] = round(
+                float(score_res.get("fast_policy_entropy", 0.0)), 4
+            )
+            meta["should_escalate_system2"] = bool(
+                score_res.get("should_escalate_system2", False)
+            )
             if not vlm_feasible:
                 meta["infeasible_reason"] = infeasible_reason
 
@@ -1551,7 +1616,11 @@ class BattlegroundsAgent(AgentBase):
                 (r for r in ranked if int(r.get("candidate_index", -1)) == 0), None
             )
             vlm_p = (
-                float(vlm_entry.get("state_changed_prob", 0.5))
+                float(
+                    vlm_entry.get(
+                        "causal_prob", vlm_entry.get("state_changed_prob", 0.5)
+                    )
+                )
                 if vlm_entry is not None
                 else 0.5
             )
@@ -1574,7 +1643,9 @@ class BattlegroundsAgent(AgentBase):
                     ]
                     best = non_end[0] if non_end else feasible_ranked[0]
                     best_idx = int(best["candidate_index"])
-                    best_p = float(best.get("state_changed_prob", 0.0))
+                    best_p = float(
+                        best.get("causal_prob", best.get("state_changed_prob", 0.0))
+                    )
                     chosen_action = cand_actions[best_idx]
                     chosen_dict = cand_dicts[best_idx]
                     self.jepa_causal_reranks += 1
@@ -1600,7 +1671,9 @@ class BattlegroundsAgent(AgentBase):
                 ):
                     best = feasible_ranked[0]
                     best_idx = int(best["candidate_index"])
-                    best_p = float(best.get("state_changed_prob", 0.0))
+                    best_p = float(
+                        best.get("causal_prob", best.get("state_changed_prob", 0.0))
+                    )
                     if best_p >= 0.65:
                         chosen_action = cand_actions[best_idx]
                         chosen_dict = cand_dicts[best_idx]
@@ -1628,6 +1701,7 @@ class BattlegroundsAgent(AgentBase):
                     "hud_features": hud_features,
                     "som": som,
                     "action_dict": chosen_dict,
+                    "goal_embed": goal_embed,
                     "actual_changed": None,
                 }
             return chosen_action, meta
@@ -1640,6 +1714,191 @@ class BattlegroundsAgent(AgentBase):
                 exc,
             )
             return vis_action, {"error": type(exc).__name__}
+
+    @staticmethod
+    def _downscale_jpeg_fast(
+        frame_jpeg: bytes,
+        size: tuple[int, int] = (224, 140),
+    ) -> bytes:
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(frame_jpeg)) as img:
+                resized = img.convert("RGB").resize(size, Image.Resampling.BILINEAR)
+                buf = io.BytesIO()
+                resized.save(buf, format="JPEG", quality=80)
+                return buf.getvalue()
+        except Exception:
+            return frame_jpeg
+
+    async def _decide_and_act_system1_fast(
+        self,
+        *,
+        match_id: str,
+        turn: int,
+        frontend_out: VisualFrontendOutput,
+        frame_jpeg: bytes,
+        controller: DuplexStreamController | None,
+    ) -> tuple[VisualAction | None, System1Decision, dict[str, Any]]:
+        t0 = time.monotonic()
+        som = frontend_out.som
+        hud = frontend_out.hud
+        plan = self._dual_state.active_plan
+        keep_slots = plan.keep_slots if plan is not None else ()
+        sell_priority = plan.sell_priority if plan is not None else ()
+        candidates = build_feasible_candidates(
+            som,
+            hud,
+            plan_queue=self._dual_state.plan_queue,
+            max_candidates=16,
+        )
+        if not candidates or self.jepa_client is None:
+            empty_dec = System1Decision(
+                action=VisualAction(op="END_TURN"),
+                should_escalate=True,
+                escalation_reason="no_candidates",
+                total_score=0.0,
+                causal_prob=0.0,
+                fast_policy_prob=0.0,
+                fast_policy_entropy=0.0,
+                matched_queue=False,
+                latency_ms=(time.monotonic() - t0) * 1000.0,
+            )
+            return None, empty_dec, {}
+
+        goal_embed = (
+            self._dual_state.goal_embed
+            if self._dual_state.goal_embed
+            else encode_turn_plan_goal(plan, hud, som)
+        )
+        cached_vis: list[float] | None = None
+        if (
+            self._jepa_turn_vision is not None
+            and self._jepa_turn_vision[0] == match_id
+            and self._jepa_turn_vision[1] == int(turn)
+            and not self._dual_state.post_roll_pending
+        ):
+            cached_vis = self._jepa_turn_vision[2]
+        if cached_vis is not None:
+            enc = await self.jepa_client.jepa_encode(
+                vision_features=cached_vis,
+                hud_features=list(frontend_out.feature_vector),
+                return_vision_features=False,
+            )
+            vision_feats = None
+        else:
+            fast_jpeg = self._downscale_jpeg_fast(frame_jpeg)
+            b64 = base64.b64encode(fast_jpeg).decode("ascii")
+            enc = await self.jepa_client.jepa_encode(
+                image_base64=b64,
+                hud_features=list(frontend_out.feature_vector),
+                return_vision_features=self.jepa_online_train,
+            )
+            vision_feats = enc.get("vision_features")
+            if isinstance(vision_feats, list) and vision_feats:
+                self._jepa_turn_vision = (match_id, int(turn), vision_feats)
+        latent = enc.get("latent")
+        cand_dicts = [self._visual_action_to_jepa_candidate(a, som) for a in candidates]
+        score_res = await self.jepa_client.jepa_score(
+            latent=latent,
+            candidates=cand_dicts,
+            goal_embed=goal_embed,
+            causal_prob_floor=self.jepa_causal_floor,
+            entropy_threshold=self.jepa_entropy_threshold,
+        )
+        self.jepa_score_calls += 1
+        decision = select_system1_action(
+            score_res,
+            candidates,
+            plan_queue=self._dual_state.plan_queue,
+            keep_slots=keep_slots,
+            sell_priority=sell_priority,
+            causal_floor=self.jepa_causal_floor,
+            entropy_threshold=self.jepa_entropy_threshold,
+        )
+        total_ms = (time.monotonic() - t0) * 1000.0
+        meta: dict[str, Any] = {
+            "system": "system1",
+            "encode_ms": round(float(enc.get("latency_ms", 0.0)), 2),
+            "score_ms": round(float(score_res.get("latency_ms", 0.0)), 2),
+            "sys1_total_ms": round(total_ms, 2),
+            "causal_prob": decision.causal_prob,
+            "fast_policy_prob": decision.fast_policy_prob,
+            "fast_policy_entropy": decision.fast_policy_entropy,
+            "matched_queue": decision.matched_queue,
+            "should_escalate_system2": decision.should_escalate,
+            "escalation_reason": decision.escalation_reason,
+        }
+        if decision.should_escalate:
+            return None, decision, meta
+
+        vis_action = decision.action
+        cmds = resolve_som_action(vis_action, som, self.executor.geometry)
+        if controller is not None:
+            async with controller.action_guard():
+                await self.executor.execute_commands(
+                    cmds,
+                    label=vis_action.canonical_str(),
+                    pickup_drop=not vis_action.is_primitive,
+                )
+        else:
+            await self.executor.execute_commands(
+                cmds,
+                label=vis_action.canonical_str(),
+                pickup_drop=not vis_action.is_primitive,
+            )
+
+        if self._dual_state.plan_queue:
+            if (
+                self._dual_state.plan_queue[0].canonical_str()
+                == vis_action.canonical_str()
+            ):
+                self._dual_state.plan_queue.pop(0)
+            else:
+                for q_i, q_act in enumerate(self._dual_state.plan_queue):
+                    if q_act.canonical_str() == vis_action.canonical_str():
+                        self._dual_state.plan_queue.pop(q_i)
+                        break
+
+        op_u = vis_action.op.upper()
+        self._dual_state.last_action_op = op_u
+        self._dual_state.last_phase = hud.phase
+        self._dual_state.last_gold = hud.gold_cur
+        self._dual_state.last_board_count = len(som.board)
+        self._dual_state.last_hand_count = len(som.hand)
+        self._dual_state.last_shop_count = len(som.shop)
+        self._dual_state.last_shop_signature = som_shop_signature(som)
+        if op_u == "REFRESH":
+            self._dual_state.rolls_used_in_turn += 1
+            self._dual_state.post_roll_pending = True
+        else:
+            self._dual_state.post_roll_pending = False
+
+        if self.action_history_window > 0:
+            self._vision_action_history.append(vis_action.canonical_str())
+            if len(self._vision_action_history) > self.action_history_window:
+                self._vision_action_history = self._vision_action_history[
+                    -self.action_history_window :
+                ]
+
+        if self.jepa_online_train and isinstance(vision_feats, list):
+            chosen_dict = self._visual_action_to_jepa_candidate(vis_action, som)
+            self._jepa_prev_step = {
+                "match_id": match_id,
+                "vision": vision_feats,
+                "hud": hud,
+                "hud_features": list(frontend_out.feature_vector),
+                "som": som,
+                "action_dict": chosen_dict,
+                "goal_embed": goal_embed,
+                "actual_changed": None,
+            }
+
+        self._dual_telemetry.record_sys1(turn, total_ms)
+        self._last_frontend_out = frontend_out
+        self._last_visual_action = vis_action
+        self._last_jepa_meta = dict(meta)
+        return vis_action, decision, meta
 
     async def _decide_and_act_vision_only(
         self,
@@ -1677,16 +1936,27 @@ class BattlegroundsAgent(AgentBase):
             else None
         )
         if frontend_out is not None:
-            messages = build_dual_vision_prompt(
-                frontend_out.data_url,
-                som=frontend_out.som,
-                hud=frontend_out.hud,
-                action_history=self._vision_action_history,
-                frame_changed=frame_changed,
-                history_window=self.action_history_window,
-            )
+            if self.hierarchical_plan_prompt:
+                messages = build_dual_system_prompt(
+                    frontend_out.data_url,
+                    som=frontend_out.som,
+                    hud=frontend_out.hud,
+                    action_history=self._vision_action_history,
+                    frame_changed=frame_changed,
+                    history_window=self.action_history_window,
+                )
+                active_sys_prompt = HIERARCHICAL_PLAN_SYSTEM_PROMPT
+            else:
+                messages = build_dual_vision_prompt(
+                    frontend_out.data_url,
+                    som=frontend_out.som,
+                    hud=frontend_out.hud,
+                    action_history=self._vision_action_history,
+                    frame_changed=frame_changed,
+                    history_window=self.action_history_window,
+                )
+                active_sys_prompt = DUAL_VISION_SYSTEM_PROMPT
             user_text = str(messages[1]["content"][1]["text"])
-            active_sys_prompt = DUAL_VISION_SYSTEM_PROMPT
             recorded_image_bytes = frontend_out.annotated_jpeg
         else:
             user_text = build_vision_only_user_text(
@@ -1722,7 +1992,18 @@ class BattlegroundsAgent(AgentBase):
         content = choice.message.content or ""
         finish_reason = getattr(choice, "finish_reason", None)
         truncated = finish_reason in ("length", "max_tokens")
-        parsed = parse_vision_action(content)
+        parsed_plan = parse_turn_plan(content) if is_dual else None
+        if (
+            parsed_plan is not None
+            and parsed_plan.valid
+            and parsed_plan.first_action is not None
+        ):
+            parsed = parse_vision_action(
+                f"<think>{parsed_plan.think_text}</think>\n"
+                f"<action>{parsed_plan.first_action.canonical_str()}</action>"
+            )
+        else:
+            parsed = parse_vision_action(content)
         self._last_think = parsed.think_text
         if controller is not None:
             controller.last_think = parsed.think_text
@@ -1775,6 +2056,28 @@ class BattlegroundsAgent(AgentBase):
             invalid = True
             hist_token = "INVALID"
 
+        step_goal_embed: list[float] | None = None
+        if (
+            frontend_out is not None
+            and parsed_plan is not None
+            and parsed_plan.valid
+            and parsed_plan.plan is not None
+        ):
+            self._dual_state.active_plan = parsed_plan.plan
+            self._dual_state.plan_turn = state.turn
+            self._dual_state.plan_queue = list(parsed_plan.queue_actions[1:])
+            step_goal_embed = encode_turn_plan_goal(
+                parsed_plan.plan, frontend_out.hud, frontend_out.som
+            )
+            self._dual_state.goal_embed = step_goal_embed
+            self._dual_state.sys2_calls_in_turn += 1
+            self._dual_state.last_phase = frontend_out.hud.phase
+            self._dual_state.last_gold = frontend_out.hud.gold_cur
+            self._dual_state.last_board_count = len(frontend_out.som.board)
+            self._dual_state.last_hand_count = len(frontend_out.som.hand)
+            self._dual_state.last_shop_count = len(frontend_out.som.shop)
+            self._dual_state.last_shop_signature = som_shop_signature(frontend_out.som)
+
         if frontend_out is not None and self.jepa_client is not None:
             vis_action, jepa_meta = await self._apply_jepa_dual_vision_step(
                 match_id=match_id,
@@ -1784,11 +2087,25 @@ class BattlegroundsAgent(AgentBase):
                 hud_features=list(frontend_out.feature_vector),
                 frame_jpeg=recorded_image_bytes,
                 frame_changed=frame_changed,
+                goal_embed=step_goal_embed,
+                turn=state.turn,
             )
             if jepa_meta.get("reranked"):
                 hist_token = vis_action.canonical_str()
         else:
             jepa_meta = {}
+
+        if is_dual:
+            op_u = vis_action.op.upper()
+            self._dual_state.last_action_op = op_u
+            if op_u == "REFRESH":
+                self._dual_state.rolls_used_in_turn += 1
+                self._dual_state.post_roll_pending = True
+            else:
+                self._dual_state.post_roll_pending = False
+            if parsed_plan is not None and parsed_plan.plan is not None:
+                jepa_meta["turn_plan"] = parsed_plan.plan.to_dict()
+            self._dual_telemetry.record_sys2(state.turn, latency_ms)
 
         self._last_frontend_out = frontend_out
         self._last_visual_action = vis_action
@@ -2143,7 +2460,6 @@ class BattlegroundsAgent(AgentBase):
         finally:
             if started_controller and controller is not None:
                 await controller.stop()
-
 
     async def _run_live(
         self, client: AsyncOpenAI, config: dict[str, Any]
@@ -3345,7 +3661,11 @@ class BattlegroundsAgent(AgentBase):
         vis_turns: list[int] = []
         vis_changed: list[bool] = []
         vis_valid: list[bool] = []
+        sys2_values: list[float | None] = []
         turn_combat_deltas: dict[int, int] = {}
+        self._dual_state = DualSystemState()
+        self._dual_telemetry = DualSystemTelemetry()
+        last_sys1_escalate = False
 
         match_active = False
         registered = False
@@ -3477,9 +3797,7 @@ class BattlegroundsAgent(AgentBase):
 
                     post_match_confirms = 0
                     if controller is not None and self.visual_ui_grounding:
-                        ui_phase = (
-                            "game_over" if hud.phase == "GAME_OVER" else "lobby"
-                        )
+                        ui_phase = "game_over" if hud.phase == "GAME_OVER" else "lobby"
                         ui_hint = (
                             "Navigate Hearthstone menus (MAIN_MENU 酒馆战棋, "
                             "BG_INTRO 出发！, BG_LOBBY 开始/Play, or dismiss "
@@ -3537,8 +3855,10 @@ class BattlegroundsAgent(AgentBase):
                     await asyncio.sleep(1.2)
                     continue
 
-                if hud.phase == "COMBAT" and not match_active and (
-                    hud.leaderboard_rank is None
+                if (
+                    hud.phase == "COMBAT"
+                    and not match_active
+                    and (hud.leaderboard_rank is None)
                 ):
                     await asyncio.sleep(1.0)
                     continue
@@ -3558,6 +3878,8 @@ class BattlegroundsAgent(AgentBase):
                     visual_turn += 1
                     steps_in_turn = 0
                     self._vision_action_history.clear()
+                    self._dual_state.reset_for_turn(visual_turn)
+                    last_sys1_escalate = False
 
                 if hud.gold_max is not None:
                     prev_gold_max = hud.gold_max
@@ -3614,6 +3936,87 @@ class BattlegroundsAgent(AgentBase):
                     await asyncio.sleep(1.0)
                     continue
 
+                if self.jepa_fast_exec and self.jepa_client is not None:
+                    invoke_s2, _trigger = should_invoke_system2(
+                        self._dual_state,
+                        hud,
+                        fe_out.som,
+                        current_turn=visual_turn,
+                        last_escalate=last_sys1_escalate,
+                    )
+                    if not invoke_s2:
+                        try:
+                            (
+                                sys1_act,
+                                sys1_dec,
+                                sys1_meta,
+                            ) = await self._decide_and_act_system1_fast(
+                                match_id=match_id,
+                                turn=visual_turn,
+                                frontend_out=fe_out,
+                                frame_jpeg=fe_out.annotated_jpeg,
+                                controller=controller,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            logger.warning(
+                                "[dual-vision] System 1 fast exec failed; "
+                                "escalating: %s",
+                                exc,
+                            )
+                            sys1_act = None
+                            sys1_dec = None
+                            sys1_meta = {}
+                        if sys1_act is not None:
+                            last_sys1_escalate = False
+                            await asyncio.sleep(min(self.action_settle_s, 0.25))
+                            after_frame = await self.executor.capture_frame(
+                                width=VISUAL_FRONTEND_WIDTH,
+                                height=VISUAL_FRONTEND_HEIGHT,
+                                quality=85,
+                            )
+                            if after_frame is not None:
+                                after_out = frontend.process_frame(
+                                    after_frame.jpeg_bytes
+                                )
+                                if after_out.hud.leaderboard_rank is not None:
+                                    last_leaderboard_rank = (
+                                        after_out.hud.leaderboard_rank
+                                    )
+                                changed = self._visual_transition_changed(
+                                    frame.jpeg_bytes,
+                                    after_frame.jpeg_bytes,
+                                    fe_out.hud,
+                                    after_out.hud,
+                                )
+                            else:
+                                changed = False
+                            if (
+                                self._jepa_prev_step is not None
+                                and self._jepa_prev_step.get("match_id") == match_id
+                            ):
+                                self._jepa_prev_step["actual_changed"] = bool(changed)
+                            step_idx += 1
+                            steps_in_turn += 1
+                            logger.info(
+                                "[dual-vision] SYS1 match=%s turn=%d step=%d "
+                                "act=%s total=%.1fms p=%.3f ent=%.3f q=%s changed=%s",
+                                match_id,
+                                visual_turn,
+                                step_idx,
+                                sys1_act.canonical_str(),
+                                float(sys1_meta.get("sys1_total_ms", 0.0)),
+                                float(sys1_dec.causal_prob) if sys1_dec else 0.0,
+                                float(sys1_dec.fast_policy_entropy)
+                                if sys1_dec
+                                else 0.0,
+                                bool(sys1_dec.matched_queue) if sys1_dec else False,
+                                changed,
+                            )
+                            continue
+                        last_sys1_escalate = True
+
                 legal_actions = [
                     LegalAction(
                         action_id=0,
@@ -3623,15 +4026,17 @@ class BattlegroundsAgent(AgentBase):
                     )
                 ]
                 try:
-                    outcome, _chosen, turn_record = (
-                        await self._decide_and_act_vision_only(
-                            client=client,
-                            state=vis_state,
-                            match_id=match_id,
-                            step_idx=step_idx,
-                            legal_actions=legal_actions,
-                            controller=controller,
-                        )
+                    (
+                        outcome,
+                        _chosen,
+                        turn_record,
+                    ) = await self._decide_and_act_vision_only(
+                        client=client,
+                        state=vis_state,
+                        match_id=match_id,
+                        step_idx=step_idx,
+                        legal_actions=legal_actions,
+                        controller=controller,
                     )
                     consecutive_errors = 0
                 except asyncio.CancelledError:
@@ -3693,6 +4098,9 @@ class BattlegroundsAgent(AgentBase):
                 vis_turns.append(visual_turn)
                 vis_changed.append(bool(changed))
                 vis_valid.append(not bool(outcome.invalid_action))
+                raw_v = step_jepa.get("jepa_value")
+                sys2_values.append(float(raw_v) if raw_v is not None else None)
+                last_sys1_escalate = False
                 step_idx += 1
                 steps_in_turn += 1
 
@@ -3750,6 +4158,54 @@ class BattlegroundsAgent(AgentBase):
                 state_changed=vis_changed,
                 action_valid=vis_valid,
                 placement=observed_placement,
+            )
+            term_val = (
+                placement_reward(observed_placement)
+                if observed_placement is not None
+                else (sum(step_rewards.values()) / max(1, len(step_rewards)))
+            )
+            step_proc = [
+                float(step_info.get(rid, {}).get("process_reward", 0.0))
+                for rid in vis_rids
+            ]
+            step_rewards, step_info = blend_jepa_gae_rewards(
+                step_rewards,
+                vis_rids,
+                sys2_values,
+                terminal_reward=term_val,
+                step_process_rewards=step_proc,
+                gamma=self.gamma,
+                gae_lambda=self.gae_lambda,
+                jepa_gae_weight=self.jepa_gae_weight,
+                base_info=step_info,
+                extra_telemetry=self._dual_telemetry.summary(),
+            )
+            td_errs = [
+                float(step_info[rid]["jepa_td_err"])
+                for rid in vis_rids
+                if rid in step_info and "jepa_td_err" in step_info[rid]
+            ]
+            if td_errs:
+                self._dual_telemetry.record_td_errors(td_errs)
+                final_telem = self._dual_telemetry.summary()
+                for rid in vis_rids:
+                    if rid in step_info:
+                        step_info[rid]["jepa_td_err"] = final_telem["jepa_td_err"]
+                        step_info[rid]["jepa_v_mean"] = final_telem["jepa_v_mean"]
+            self.last_dual_telemetry = self._dual_telemetry.summary()
+            logger.info(
+                "[dual-vision] telemetry match=%s sys1=%d sys2=%d "
+                "sys1_ratio=%.3f sys1_p50=%.1fms sys1_p95=%.1fms "
+                "max_apm=%d jepa_v=%.4f td_err=%.4f",
+                match_id,
+                int(self.last_dual_telemetry.get("sys1_actions", 0)),
+                int(self.last_dual_telemetry.get("sys2_calls", 0)),
+                float(self.last_dual_telemetry.get("sys1_ratio", 0.0)),
+                float(self.last_dual_telemetry.get("sys1_latency_ms_p50", 0.0)),
+                float(self.last_dual_telemetry.get("sys1_latency_ms_p95", 0.0)),
+                int(self.last_dual_telemetry.get("max_turn_apm", 0)),
+                float(self.last_dual_telemetry.get("jepa_v_mean", 0.0)),
+                float(self.last_dual_telemetry.get("jepa_td_err", 0.0)),
             )
             return await self._finalize_dual_vision_match(
                 match_id=match_id,
@@ -3816,17 +4272,13 @@ class BattlegroundsAgent(AgentBase):
             )
 
         resolved_mmr_before = (
-            mmr_before_override
-            if mmr_before_override is not None
-            else self.current_mmr
+            mmr_before_override if mmr_before_override is not None else self.current_mmr
         )
         resolved_mmr_after = mmr_after_override
         if resolved_mmr_after is not None:
             self.current_mmr = int(resolved_mmr_after)
 
-        match_persisted = bool(steps) and not (
-            skip_match_upsert_if_empty and not steps
-        )
+        match_persisted = bool(steps) and not (skip_match_upsert_if_empty and not steps)
         if self.telemetry is not None:
             for outcome, rec in zip(steps, turn_records):
                 delta = turn_combat_deltas.get(outcome.turn, 0)

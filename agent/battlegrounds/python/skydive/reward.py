@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 PLACEMENT_REWARDS: dict[int, float] = {
     1: 1.0,
@@ -153,9 +154,7 @@ def extract_board_metrics(state: Any) -> dict[str, Any]:
             min_shop_cost = min(costs)
 
     has_affordable_shop_buy = min_shop_cost is not None and gold >= min_shop_cost
-    can_upgrade_tavern = (
-        tavern_tier < 6 and upgrade_cost > 0 and gold >= upgrade_cost
-    )
+    can_upgrade_tavern = tavern_tier < 6 and upgrade_cost > 0 and gold >= upgrade_cost
     return {
         "effective_hp": effective_hp,
         "tavern_tier": tavern_tier,
@@ -348,11 +347,7 @@ def compute_step_rewards_with_breakdown(
         if next_start_tier is not None:
             end_tier = max(end_tier, next_start_tier)
         for s in t_steps:
-            if (
-                s.action_type == "UPGRADE"
-                and not s.invalid_action
-                and s.state_changed
-            ):
+            if s.action_type == "UPGRADE" and not s.invalid_action and s.state_changed:
                 end_tier = max(end_tier, min(6, s.tavern_tier + 1))
 
         tier_bonus = 0.0
@@ -469,3 +464,122 @@ def build_turn_group_ids(
     prefix: str = "bg",
 ) -> list[str]:
     return [f"{prefix}:{turn_bucket(t)}" for t in turns]
+
+
+class JepaGaeResult(NamedTuple):
+    returns: list[float]
+    advantages: list[float]
+    td_errors: list[float]
+
+
+def compute_jepa_gae_returns(
+    turn_rewards: Sequence[float],
+    turn_values: Sequence[float],
+    terminal_reward: float,
+    *,
+    gamma: float = 0.95,
+    gae_lambda: float = 0.95,
+) -> JepaGaeResult:
+    if len(turn_rewards) != len(turn_values):
+        raise ValueError(
+            f"turn_rewards len {len(turn_rewards)} != "
+            f"turn_values len {len(turn_values)}"
+        )
+    if not 0.0 < gamma <= 1.0:
+        raise ValueError(f"gamma must be in (0, 1], got {gamma}")
+    if not 0.0 <= gae_lambda <= 1.0:
+        raise ValueError(f"gae_lambda must be in [0, 1], got {gae_lambda}")
+    n = len(turn_rewards)
+    if n == 0:
+        return JepaGaeResult(returns=[], advantages=[], td_errors=[])
+    term = float(terminal_reward) if math.isfinite(terminal_reward) else 0.0
+    rewards = [float(r) if math.isfinite(r) else 0.0 for r in turn_rewards]
+    values = [float(v) if math.isfinite(v) else 0.0 for v in turn_values]
+
+    deltas = [0.0] * n
+    for t in range(n):
+        if t + 1 < n:
+            deltas[t] = rewards[t] + gamma * values[t + 1] - values[t]
+        else:
+            deltas[t] = rewards[t] + term - values[t]
+
+    advantages = [0.0] * n
+    returns = [0.0] * n
+    gae = 0.0
+    for t in range(n - 1, -1, -1):
+        gae = deltas[t] + gamma * gae_lambda * gae
+        advantages[t] = round(float(gae), 6)
+        returns[t] = round(float(gae + values[t]), 6)
+        deltas[t] = round(float(deltas[t]), 6)
+    return JepaGaeResult(returns=returns, advantages=advantages, td_errors=deltas)
+
+
+def blend_jepa_gae_rewards(
+    base_rewards: Mapping[str, float],
+    response_ids: Sequence[str],
+    step_values: Sequence[float | None],
+    *,
+    terminal_reward: float,
+    step_process_rewards: Sequence[float] | None = None,
+    gamma: float = 0.95,
+    gae_lambda: float = 0.95,
+    jepa_gae_weight: float = 0.5,
+    base_info: Mapping[str, Mapping[str, float]] | None = None,
+    extra_telemetry: Mapping[str, float] | None = None,
+) -> tuple[dict[str, float], dict[str, dict[str, float]]]:
+    weight = max(0.0, min(1.0, float(jepa_gae_weight)))
+    out_rewards: dict[str, float] = {str(k): float(v) for k, v in base_rewards.items()}
+    out_info: dict[str, dict[str, float]] = {
+        str(k): dict(v) for k, v in (base_info or {}).items()
+    }
+    if not response_ids:
+        return out_rewards, out_info
+
+    valid_indices = [
+        i
+        for i, v in enumerate(step_values)
+        if v is not None and math.isfinite(float(v))
+    ]
+    if valid_indices and weight > 0.0:
+        seq_vals = [float(step_values[i]) for i in valid_indices]
+        if step_process_rewards is not None and len(step_process_rewards) == len(
+            response_ids
+        ):
+            seq_proc = [float(step_process_rewards[i]) for i in valid_indices]
+        else:
+            seq_proc = [0.0 for _ in valid_indices]
+        gae_res = compute_jepa_gae_returns(
+            seq_proc,
+            seq_vals,
+            terminal_reward,
+            gamma=gamma,
+            gae_lambda=gae_lambda,
+        )
+        v_mean = sum(seq_vals) / len(seq_vals)
+        td_abs_mean = sum(abs(d) for d in gae_res.td_errors) / len(gae_res.td_errors)
+        for pos, idx in enumerate(valid_indices):
+            rid = str(response_ids[idx])
+            base_r = out_rewards.get(rid, 0.0)
+            blended = (1.0 - weight) * base_r + weight * gae_res.returns[pos]
+            blended = max(TOTAL_REWARD_MIN, min(TOTAL_REWARD_MAX, blended))
+            out_rewards[rid] = round(float(blended), 6)
+            info = out_info.setdefault(rid, {})
+            info["jepa_v"] = round(float(seq_vals[pos]), 6)
+            info["jepa_td_err"] = round(float(gae_res.td_errors[pos]), 6)
+            info["jepa_gae_adv"] = round(float(gae_res.advantages[pos]), 6)
+            info["jepa_gae_return"] = round(float(gae_res.returns[pos]), 6)
+            info["jepa_v_mean"] = round(float(v_mean), 6)
+            info["jepa_td_err_mean"] = round(float(td_abs_mean), 6)
+
+    if extra_telemetry:
+        clean_extra = {
+            str(k): round(float(v), 6)
+            for k, v in extra_telemetry.items()
+            if math.isfinite(float(v))
+        }
+        if clean_extra:
+            for rid in response_ids:
+                info = out_info.setdefault(str(rid), {})
+                info.update(clean_extra)
+
+    return out_rewards, out_info

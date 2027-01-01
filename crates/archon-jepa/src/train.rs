@@ -6,8 +6,8 @@ use archon_core::{Backend, DType, Error, Result, Tensor};
 use archon_train::{AdamW, AdamWConfig, Grad, Tape, lift};
 
 use crate::config::{
-    ActionInput, EvalMetrics, JEPA_ACTION_CONT_DIM, JepaConfig, JepaStepMetrics, JepaTransition, LossWeights,
-    ScoreWeights,
+    ActionInput, EvalMetrics, JEPA_ACTION_CONT_DIM, JEPA_ACTION_OPS, JepaConfig, JepaStepMetrics, JepaTransition,
+    LossWeights, ScoreWeights,
 };
 use crate::model::{JepaWorldModel, sigmoid_f32};
 
@@ -190,6 +190,8 @@ impl<B: Backend> JepaTrainer<B> {
         let mut neg_cont = Vec::with_capacity(n * JEPA_ACTION_CONT_DIM);
         let mut has_neg_any = false;
         let mut neg_mask_vec = Vec::with_capacity(n);
+        let mut direct_mask_vec = Vec::with_capacity(n);
+        let mut sample_weights = Vec::with_capacity(n);
         let mut goal_vec = Vec::with_capacity(n * cfg.goal_dim);
 
         let mut causal_y = Vec::with_capacity(n);
@@ -200,22 +202,52 @@ impl<B: Backend> JepaTrainer<B> {
         let mut hp_y = Vec::with_capacity(n);
         let mut hp_m = Vec::with_capacity(n);
 
-        for tr in batch {
+        for (idx, tr) in batch.iter().enumerate() {
             v_t.extend_from_slice(&pad_or_check(&tr.vision_t, cfg.vision_dim, "vision_t")?);
             h_t.extend_from_slice(&pad_or_check(&tr.hud_t, cfg.hud_dim, "hud_t")?);
             v_n.extend_from_slice(&pad_or_check(&tr.vision_next, cfg.vision_dim, "vision_next")?);
             h_n.extend_from_slice(&pad_or_check(&tr.hud_next, cfg.hud_dim, "hud_next")?);
-            op_ids.push(tr.action.op_id());
+            let op_id = tr.action.op_id();
+            op_ids.push(op_id);
             cont.extend_from_slice(&tr.action.cont_features());
+            let sw = match tr.sample_weight {
+                Some(w) if w.is_finite() && w > 0.0 => w.clamp(0.05, 5.0),
+                _ => match tr.advantage {
+                    Some(adv) if adv.is_finite() => (adv * 0.5).exp().clamp(0.25, 3.0),
+                    _ => 1.0,
+                },
+            };
+            sample_weights.push(sw);
             if let Some(neg) = &tr.negative_action {
                 has_neg_any = true;
                 neg_op_ids.push(neg.op_id());
                 neg_cont.extend_from_slice(&neg.cont_features());
-                neg_mask_vec.push(1.0f32);
+                neg_mask_vec.push(sw);
+                direct_mask_vec.push(0.0f32);
+            } else if tr.state_changed {
+                has_neg_any = true;
+                let alt_op = ((op_id.max(0) as usize + 1 + (idx % (JEPA_ACTION_OPS - 1))) % JEPA_ACTION_OPS) as i32;
+                let alt_slot = if tr.action.slot_index >= 0 { (tr.action.slot_index + 1) % 7 } else { 0 };
+                let alt = ActionInput {
+                    op: String::new(),
+                    slot_index: alt_slot,
+                    target_slot_index: -1,
+                    x1: (1.0 - tr.action.x1).clamp(0.0, 1.0),
+                    y1: (1.0 - tr.action.y1).clamp(0.0, 1.0),
+                    x2: 0.5,
+                    y2: 0.5,
+                    is_drag: !tr.action.is_drag,
+                    label: String::new(),
+                };
+                neg_op_ids.push(alt_op);
+                neg_cont.extend_from_slice(&alt.cont_features());
+                neg_mask_vec.push(sw);
+                direct_mask_vec.push(0.0f32);
             } else {
-                neg_op_ids.push(tr.action.op_id());
+                neg_op_ids.push(op_id);
                 neg_cont.extend_from_slice(&tr.action.cont_features());
                 neg_mask_vec.push(0.0f32);
+                direct_mask_vec.push(sw);
             }
             if let Some(g) = &tr.goal_embed {
                 goal_vec.extend_from_slice(&pad_or_check(g, cfg.goal_dim, "goal_embed")?);
@@ -334,22 +366,34 @@ impl<B: Backend> JepaTrainer<B> {
         }
 
         let pos_pol_g = online_g.predict_policy(&z_t_g, &a_emb_g, &lift(&goal_b))?;
+        let total_sw: f64 = sample_weights.iter().map(|&x| f64::from(x)).sum::<f64>().max(1e-6);
+        let direct_sum: f64 = direct_mask_vec.iter().map(|&x| f64::from(x)).sum();
         let policy_loss_g = if has_neg_any {
             let neg_op_b = Tensor::<B>::from_i32(&neg_op_ids, &[n])?;
             let neg_cont_b = Tensor::<B>::from_f32(&neg_cont, &[n, JEPA_ACTION_CONT_DIM])?;
             let neg_m_b = Tensor::<B>::from_f32(&neg_mask_vec, &[n, 1])?;
-            let neg_cnt: f64 = neg_mask_vec.iter().map(|&x| f64::from(x)).sum();
             let neg_emb_g = online_g.action_encoder.forward(&lift(&neg_op_b), &lift(&neg_cont_b))?;
             let neg_pol_g = online_g.predict_policy(&z_t_g, &neg_emb_g, &lift(&goal_b))?;
             let margin = pos_pol_g.sub(&neg_pol_g)?;
             let ones = Tensor::<Grad<B>>::full(&[n, 1], 1.0, DType::F32)?;
-            stable_bce(&margin, &ones)?
-                .mul(&lift(&neg_m_b))?
-                .sum(0, false)?
-                .sum(0, false)?
-                .mul_scalar(1.0 / neg_cnt.max(1.0))?
+            let pair_sum = stable_bce(&margin, &ones)?.mul(&lift(&neg_m_b))?.sum(0, false)?.sum(0, false)?;
+            if direct_sum > 0.0 {
+                let direct_m_b = Tensor::<B>::from_f32(&direct_mask_vec, &[n, 1])?;
+                let direct_loss = stable_bce(&pos_pol_g, &lift(&causal_y_b))?
+                    .mul(&lift(&direct_m_b))?
+                    .sum(0, false)?
+                    .sum(0, false)?;
+                pair_sum.add(&direct_loss)?.mul_scalar(1.0 / total_sw)?
+            } else {
+                pair_sum.mul_scalar(1.0 / total_sw)?
+            }
         } else {
-            stable_bce(&pos_pol_g, &lift(&causal_y_b))?.mean(0, false)?.mean(0, false)?
+            let sw_b = Tensor::<B>::from_f32(&sample_weights, &[n, 1])?;
+            stable_bce(&pos_pol_g, &lift(&causal_y_b))?
+                .mul(&lift(&sw_b))?
+                .sum(0, false)?
+                .sum(0, false)?
+                .mul_scalar(1.0 / total_sw)?
         };
 
         let lw = &self.loss_weights;
